@@ -272,7 +272,7 @@ terminal coalescing.
 |---|---|
 | Prompt/queue | UI composer/inbox → engine command → OpenCode client → SSE → core projection → `EngineUpdate` → transcript |
 | File save/conflict | editor view → `Documents` → engine file command → recovery/observation → `FileSaved`/conflict → editor |
-| Settings | UI settings → `apply_settings` → normalized snapshot + atomic save → `SettingsApplied` |
+| Settings | UI settings → engine command → normalized snapshot → coalesced engine-owned writer (250 ms quiet window, 2 s max, one writer, flushed on shutdown) → `SettingsApplied` |
 | Provider connect/OAuth | UI form → engine lease → OpenCode client → update → provider UI |
 | Terminal | UI key/selection → engine → PTY → relay → emulator → UI |
 | Workspace rename/remove | explorer UI → document reservation → engine filesystem transaction → `EntryRenamed`/`EntryRemoved` → documents/explorer |

@@ -415,6 +415,9 @@ struct TranscriptScrollView {
 
 struct PromptRailCache {
     active: usize,
+    /// Selected and unselected tick colors. A theme change must rebuild the
+    /// cached ticks even though neither the rows nor the active index moved.
+    theme: (gpui::Rgba, gpui::Rgba),
     entity: gpui::Entity<PromptRail>,
 }
 
@@ -497,9 +500,15 @@ impl TranscriptUi {
             .as_ref()
             .is_some_and(|cached| cached.ptr_eq(&Arc::downgrade(rows)));
         if !same {
-            self.prompts = Arc::from(prompt_row_indices(rows).into_boxed_slice());
+            let prompts: Arc<[usize]> = Arc::from(prompt_row_indices(rows).into_boxed_slice());
             self.prompts_rows = Some(Arc::downgrade(rows));
-            self.prompt_rail = None;
+            // Streaming replaces the row list on every delta. The rail only
+            // cares about prompt indices, so keep the built view while those
+            // are unchanged.
+            if self.prompts.as_ref() != prompts.as_ref() {
+                self.prompts = prompts;
+                self.prompt_rail = None;
+            }
         }
         self.prompts.clone()
     }
@@ -586,10 +595,11 @@ impl TranscriptUi {
         }
         let focus = cx.focus_handle();
         let row_key = row.id.clone();
+        let blur_row = row_key.clone();
         let session = session.to_owned();
         let blur_session = session.clone();
         cx.on_focus(&focus, window, move |app, _, cx| {
-            app.row_cache.invalidate_session(&session);
+            app.row_cache.invalidate_row(&session, &row_key);
             if let Some(index) = app
                 .rows_for(&session)
                 .iter()
@@ -602,7 +612,7 @@ impl TranscriptUi {
         })
         .detach();
         cx.on_blur(&focus, window, move |app, _, cx| {
-            app.row_cache.invalidate_session(&blur_session);
+            app.row_cache.invalidate_row(&blur_session, &blur_row);
             cx.notify();
         }).detach();
         self.text_focus.insert(id.clone(), focus.clone());
@@ -1600,7 +1610,7 @@ impl VelaApp {
                 .find(|panel| panel.session == session)
                 .is_some_and(|panel| panel.stick)
         };
-        let selected = is_active.then_some(self.prompt_nav_selected).flatten();
+        let selected = if is_active { self.prompt_nav_selected } else { None };
         let ui = self.transcript_ui_mut(session)?;
         let prompts = ui.prompt_positions(&rows);
         let active = selected
@@ -1707,18 +1717,27 @@ impl VelaApp {
                 let padding = app.conversation_scroll_padding(&session);
                 let down = crate::scroll::list_distance_from_bottom(&list, padding);
                 let up = (-list.scroll_px_offset_for_scrollbar().y).max(px(0.));
-                list.scroll_by(step.clamp(-up, down));
+                let moved = step.clamp(-up, down);
+                list.scroll_by(moved);
+                let mut needs_frame = moved != px(0.);
                 if step > px(0.) && step >= down {
-                    app.observe_conversation_scroll(&session);
+                    needs_frame |= app.observe_conversation_scroll(&session);
                 } else if step < px(0.) && -step >= up
                     && let Some(ui) = app.transcript_ui_mut(&session)
                 {
                     ui.cancel_wheel_scroll();
                 }
-                if app.ui_for(&session).is_some_and(|ui| ui.wheel_motion.is_running()) {
+                let running = app
+                    .ui_for(&session)
+                    .is_some_and(|ui| ui.wheel_motion.is_running());
+                if running {
                     Self::animate_transcript_wheel(owner.clone(), session, token, window);
                 }
-                cx.notify();
+                // Idle easing frames change nothing on screen; only keep the
+                // frame clock running when the animation still has work.
+                if needs_frame || running {
+                    cx.notify();
+                }
             });
         });
     }
@@ -1881,11 +1900,13 @@ impl VelaApp {
             .prompt_nav_selected
             .filter(|selected| *selected < prompts.len())
             .unwrap_or_else(|| active_prompt_position(&prompts, scroll));
+        let theme = Theme::default();
+        let colors = (theme.text, theme.faint.opacity(0.65));
         let cached = self
             .transcript_ui
             .prompt_rail
             .as_ref()
-            .filter(|cache| cache.active == active)
+            .filter(|cache| cache.active == active && cache.theme == colors)
             .map(|cache| cache.entity.clone());
         let entity = cached.unwrap_or_else(|| {
             let owner = cx.weak_entity();
@@ -1896,6 +1917,7 @@ impl VelaApp {
             });
             self.transcript_ui.prompt_rail = Some(PromptRailCache {
                 active,
+                theme: colors,
                 entity: entity.clone(),
             });
             entity
@@ -2017,13 +2039,14 @@ impl VelaApp {
         };
         let key: SharedString = format!("{session}:{key}").into();
         let row_key = row.id.clone();
+        let blur_row = row_key.clone();
         let target_session = session.to_owned();
         let focus = if let Some(focus) = ui.focus.get(&key) {
             focus.clone()
         } else {
             let focus = cx.focus_handle().tab_stop(true);
             cx.on_focus(&focus, window, move |app, _, cx| {
-                app.row_cache.invalidate_session(&target_session);
+                app.row_cache.invalidate_row(&target_session, &row_key);
                 if let Some(index) = app
                     .rows_for(&target_session)
                     .iter()
@@ -2037,7 +2060,7 @@ impl VelaApp {
             .detach();
             let blur_session = session.to_owned();
             cx.on_blur(&focus, window, move |app, _, cx| {
-                app.row_cache.invalidate_session(&blur_session);
+                app.row_cache.invalidate_row(&blur_session, &blur_row);
                 cx.notify();
             }).detach();
             ui.focus.insert(key.clone(), focus.clone());

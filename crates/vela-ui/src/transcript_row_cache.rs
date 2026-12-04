@@ -256,15 +256,6 @@ impl TranscriptRowCache {
         }
     }
 
-    pub(super) fn invalidate_session(&mut self, session: &str) {
-        if let Some(state) = self.sessions.get_mut(session) {
-            for entry in state.entries.values_mut() {
-                entry.measured = None;
-                entry.pending_measurement = None;
-            }
-        }
-    }
-
     /// Request a one-frame repaint of the session's realized rows without
     /// discarding their measurements. This is the mutable-UI default: a new
     /// hover/decode/copy state usually paints differently but measures the
