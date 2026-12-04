@@ -69,6 +69,56 @@ fn line_indent_width(line: &str) -> usize {
     width
 }
 
+const INDENT_SIZE: usize = 4;
+
+fn indentation_columns(line: &str) -> Option<usize> {
+    let mut width = 0;
+    let mut saw_content = false;
+    for ch in line.chars() {
+        match ch {
+            ' ' => width += 1,
+            '\t' => width = width - width % INDENT_SIZE + INDENT_SIZE,
+            _ => {
+                saw_content = true;
+                break;
+            }
+        }
+    }
+    saw_content.then_some(width)
+}
+
+fn whitespace_guide_level(above: Option<usize>, below: Option<usize>) -> usize {
+    match (above, below) {
+        (Some(above), Some(below)) if above < below => 1 + above / INDENT_SIZE,
+        (Some(above), Some(below)) if above == below => {
+            below.div_ceil(INDENT_SIZE)
+        }
+        (Some(_), Some(below)) => 1 + below / INDENT_SIZE,
+        _ => 0,
+    }
+}
+
+/// Monaco's line guide count: content lines use their indentation level;
+/// whitespace lines inherit from the nearest content lines above and below.
+fn indent_guide_levels(text: &str) -> Vec<usize> {
+    let lines = text.split('\n').collect::<Vec<_>>();
+    let indents = lines
+        .iter()
+        .map(|line| indentation_columns(line))
+        .collect::<Vec<_>>();
+    let mut levels = vec![0usize; lines.len()];
+    for (index, indent) in indents.iter().enumerate() {
+        if let Some(indent) = indent {
+            levels[index] = indent.div_ceil(INDENT_SIZE);
+            continue;
+        }
+        let above = (0..index).rev().find_map(|line| indents[line]);
+        let below = (index + 1..lines.len()).find_map(|line| indents[line]);
+        levels[index] = whitespace_guide_level(above, below);
+    }
+    levels
+}
+
 /// Keep the caret on the same code position after indentation changes. The
 /// formatter only edits whitespace, so mapping the old line and the column
 /// relative to its first non-space character is sufficient.
@@ -713,6 +763,8 @@ pub struct CodeEditor {
     syntax_spans: std::sync::Arc<Vec<crate::syntax::Span>>,
     /// Spans bucketed per logical line so painting a line never scans the file.
     syntax_lines: LineSpans,
+    /// Monaco-style indentation guide count per logical line.
+    indent_guides: std::sync::Arc<Vec<usize>>,
     /// Colors of the most recently painted line. The rendered tests use this to
     /// prove syntax highlighting actually reaches the glyph runs.
     last_painted_runs: Vec<gpui::Rgba>,
@@ -743,6 +795,7 @@ pub struct CodeEditor {
     goto_input: Entity<crate::input::TextInput>,
     _goto_subscription: Subscription,
     palette_open: bool,
+    context_menu: Option<Point<Pixels>>,
     palette_query: Entity<crate::input::TextInput>,
     palette_selected: usize,
     _palette_subscription: Subscription,
@@ -2948,6 +3001,7 @@ impl CodeEditor {
             syntax_language,
             syntax_spans: std::sync::Arc::new(Vec::new()),
             syntax_lines: std::sync::Arc::new(Vec::new()),
+            indent_guides: std::sync::Arc::new(Vec::new()),
             last_painted_runs: Vec::new(),
             rename_open: false,
             rename_input,
@@ -2976,6 +3030,7 @@ impl CodeEditor {
             goto_input,
             _goto_subscription: goto_subscription,
             palette_open: false,
+            context_menu: None,
             palette_query,
             palette_selected: 0,
             _palette_subscription: palette_subscription,
@@ -3513,6 +3568,130 @@ impl CodeEditor {
         menu.on_key_down(cx.listener(Self::on_palette_key))
             .into_any_element()
     }
+    fn render_context_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let point = self.context_menu?;
+        let theme = Theme::default();
+        let width = 214.;
+        let root = self.bounds;
+        let max_x = root
+            .map(|bounds| f32::from(bounds.size.width) - width)
+            .unwrap_or(f32::from(window.viewport_size().width) - width);
+        let max_y = root
+            .map(|bounds| f32::from(bounds.size.height) - 250.)
+            .unwrap_or(f32::from(window.viewport_size().height) - 250.);
+        let left = f32::from(point.x).min(max_x).max(0.);
+        let top = f32::from(point.y).min(max_y).max(0.);
+        let item = |label: &'static str, selector: &'static str| {
+            div()
+                .id(SharedString::from(selector))
+                .debug_selector(move || selector.into())
+                .role(Role::MenuItem)
+                .aria_label(label)
+                .h(px(27.))
+                .px(px(8.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .text_size(px(12.))
+                .text_color(theme.text)
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.selected))
+                .child(label)
+        };
+        let separator = || {
+            div()
+                .mx(px(6.))
+                .my(px(3.))
+                .h(px(1.))
+                .bg(theme.border)
+        };
+        Some(
+            div()
+                .id("editor-context-menu")
+                .debug_selector(|| "editor-context-menu".into())
+                .role(Role::Menu)
+                .aria_label("Editor actions")
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(width))
+                .p(px(4.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border_strong)
+                .bg(theme.panel)
+                .shadow(theme.large_shadow())
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                }))
+                .child(
+                    item("Format Document", "editor-format-document")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.context_menu = None;
+                            this.format_document(cx);
+                        })),
+                )
+                .child(
+                    item("Format Selection", "editor-format-selection")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.context_menu = None;
+                            this.format_selection(cx);
+                        })),
+                )
+                .child(separator())
+                .child(
+                    item("Cut", "editor-context-cut")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.context_menu = None;
+                            this.menu_key("x", false, window, cx);
+                        })),
+                )
+                .child(
+                    item("Copy", "editor-context-copy")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.context_menu = None;
+                            this.menu_key("c", false, window, cx);
+                        })),
+                )
+                .child(
+                    item("Paste", "editor-context-paste")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.context_menu = None;
+                            this.menu_key("v", false, window, cx);
+                        })),
+                )
+                .child(
+                    item("Select All", "editor-context-select-all")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.context_menu = None;
+                            this.menu_key("a", false, window, cx);
+                        })),
+                )
+                .child(separator())
+                .child(
+                    item("Go to Line/Column…", "editor-context-goto")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.context_menu = None;
+                            this.open_goto_line(window, cx);
+                        })),
+                )
+                .child(
+                    item("Command Palette…", "editor-context-palette")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.context_menu = None;
+                            this.open_palette(window, cx);
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn open_goto_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.goto_open = true;
         self.goto_input.update(cx, |input, cx| {
@@ -4397,6 +4576,7 @@ impl CodeEditor {
             syntax_lines,
             bracket_lines,
             aria_text,
+            indent_guides,
             revision,
             diagnostics,
         ) = {
@@ -4474,6 +4654,7 @@ impl CodeEditor {
                 std::sync::Arc::new(syntax_lines),
                 std::sync::Arc::new(bracket_lines),
                 SharedString::from(text.to_owned()),
+                std::sync::Arc::new(indent_guide_levels(text)),
                 buffer.revision(),
                 diagnostics,
             )
@@ -4486,6 +4667,7 @@ impl CodeEditor {
         self.syntax_spans = syntax_spans;
         self.syntax_lines = syntax_lines;
         self.aria_text = aria_text;
+        self.indent_guides = indent_guides;
         self.diagnostics = diagnostics;
         self.folded
             .retain(|start| self.folds.iter().any(|range| range.start == *start));
@@ -6349,6 +6531,12 @@ impl CodeEditor {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.is_some() && event.keystroke.key == "escape" {
+            self.context_menu = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         self.completion_generation = self.completion_generation.wrapping_add(1);
         if self.hover_popup.take().is_some() {
             cx.notify();
@@ -7549,6 +7737,33 @@ impl Element for CodeLine {
             )
         });
         let theme = Theme::default();
+        let guide_levels = editor.indent_guides.get(self.index).copied().unwrap_or(0);
+        if guide_levels > 0 {
+            let indent_width = if self.text.len() >= INDENT_SIZE {
+                line.layout.unwrapped_layout.x_for_index(INDENT_SIZE)
+            } else {
+                let style = window.text_style();
+                window
+                    .text_system()
+                    .shape_line(
+                        "    ".into(),
+                        style.font_size.to_pixels(window.rem_size()),
+                        &[style.to_run(4)],
+                        None,
+                    )
+                    .width()
+            };
+            for level in 0..guide_levels {
+                let x = px(f32::from(indent_width) * level as f32);
+                window.paint_quad(fill(
+                    Bounds::new(
+                        bounds.origin + point(x, px(0.)),
+                        size(px(1.), px(LINE_HEIGHT)),
+                    ),
+                    theme.faint.opacity(0.22),
+                ));
+            }
+        }
         if let Some((selection, caret, marked, extras, occurrences, brackets, caret_opacity)) = state {
             if caret >= line.start && caret <= line.end {
                 window.paint_quad(fill(bounds, editor_selection_fill(&theme)));
@@ -7835,6 +8050,7 @@ impl Render for CodeEditor {
         let find_panel = self.find_open.then(|| self.render_find(cx));
         let goto_panel = self.goto_open.then(|| self.render_goto_line(cx));
         let palette_panel = self.palette_open.then(|| self.render_palette(cx));
+        let context_menu = self.render_context_menu(window, cx);
         let completion = self.completion_open.then(|| self.render_completion(cx));
         let symbols_panel = self.symbols_open.then(|| self.render_symbols(cx));
         let workspace_symbols_panel = self
@@ -8018,8 +8234,11 @@ impl Render for CodeEditor {
         // Monaco reserves at least three digit cells plus the 16px folding
         // lane. Four-digit files grow that lane without moving the caret math.
         let number_width =
-            (self.starts.len().to_string().len().max(3) as f32 * digit_width).round();
-        let gutter = number_width + 16.;
+            (self.starts.len().to_string().len().max(3) as f32 * digit_width).ceil();
+        // Folding lane + number cells + the right breathing room Monaco keeps
+        // between the number and the code. Without the extra cell the last
+        // digit wraps at three-digit line counts.
+        let gutter = number_width + 22.;
         if self.reveal_caret
             && let Some(caret) = self.read(|b| b.caret())
         {
@@ -8081,8 +8300,34 @@ impl Render for CodeEditor {
             .on_action(cx.listener(|this, _: &Undo, w, cx| this.menu_key("z", false, w, cx)))
             .on_action(cx.listener(|this, _: &Redo, w, cx| this.menu_key("z", true, w, cx)))
             .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    let index = this.index_at(event.position);
+                    let inside_selection = this
+                        .read(|buffer| {
+                            let selection = buffer.selection();
+                            !selection.is_empty()
+                                && selection.start <= index
+                                && index <= selection.end
+                        })
+                        .unwrap_or(false);
+                    if !inside_selection {
+                        this.edit(|b| b.move_to(index, false), cx);
+                    }
+                    this.context_menu = Some(
+                        this.bounds
+                            .map(|bounds| event.position - bounds.origin)
+                            .unwrap_or(event.position),
+                    );
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.context_menu = None;
                     window.focus(&this.focus, cx);
                     this.hover_popup = None;
                     this.close_completion(cx);
@@ -8301,6 +8546,7 @@ impl Render for CodeEditor {
                                         .flex_1()
                                         .min_w_0()
                                         .pr(px(4.))
+                                        .whitespace_nowrap()
                                         .text_right()
                                         .text_size(px(13.))
                                         .text_color(if current_line {
@@ -8381,6 +8627,7 @@ impl Render for CodeEditor {
             .when_some(find_panel, |editor, panel| editor.child(panel))
             .when_some(goto_panel, |editor, panel| editor.child(panel))
             .when_some(palette_panel, |editor, panel| editor.child(panel))
+            .when_some(context_menu, |editor, menu| editor.child(menu))
             .when_some(completion, |editor, popup| editor.child(popup))
             .when_some(symbols_panel, |editor, panel| editor.child(panel))
             .when_some(workspace_symbols_panel, |editor, panel| editor.child(panel))
@@ -15556,6 +15803,195 @@ mod tests {
         draw(cx);
         assert!(cx.debug_bounds("editor-current-line-number-2").is_some());
         assert!(cx.debug_bounds("editor-current-line-number-1").is_none());
+    }
+
+    #[test]
+    fn indentation_guide_levels_match_monaco_counts() {
+        use super::*;
+        let text = "<body>\n    <div>\n        <svg>\n            fill\n            stroke\n        </svg>\n    </div>\n</body>";
+        assert_eq!(indent_guide_levels(text), vec![0, 1, 2, 3, 3, 2, 1, 0]);
+        assert_eq!(indent_guide_levels("    one\n\n        two"), vec![1, 2, 2]);
+        assert_eq!(indent_guide_levels("\n    one"), vec![0, 1]);
+    }
+
+    #[gpui::test]
+    fn right_click_opens_the_editor_actions_menu(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let key = DocumentKey::new("/fixture".into(), "actions.html".into());
+        let documents = Rc::new(RefCell::new(Documents::default()));
+        documents.borrow_mut().open(1, key.clone(), true);
+        documents.borrow_mut().finish_load(
+            1,
+            &key.rel,
+            Some("<div>\n<span>x</span>\n</div>\n".into()),
+        );
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let editor = CodeEditor::new(key.clone(), documents.clone(), cx);
+            window.focus(&editor.focus, cx);
+            editor
+        });
+        cx.simulate_resize(size(px(675.), px(320.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(675.), px(320.)), |_, _| {
+                editor.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        cx.simulate_mouse_down(
+            point(px(100.), px(40.)),
+            gpui::MouseButton::Right,
+            gpui::Modifiers::default(),
+        );
+        draw(cx);
+        assert!(cx.debug_bounds("editor-context-menu").is_some());
+        assert!(cx.debug_bounds("editor-format-document").is_some());
+        assert!(cx.debug_bounds("editor-context-paste").is_some());
+    }
+
+    #[gpui::test]
+    fn editor_context_menu_actions_execute(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let key = DocumentKey::new("/fixture".into(), "actions.html".into());
+        let documents = Rc::new(RefCell::new(Documents::default()));
+        documents.borrow_mut().open(1, key.clone(), true);
+        documents.borrow_mut().finish_load(
+            1,
+            &key.rel,
+            Some("<div>\n<span>x</span>\n</div>".into()),
+        );
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let editor = CodeEditor::new(key.clone(), documents.clone(), cx);
+            window.focus(&editor.focus, cx);
+            editor
+        });
+        cx.simulate_resize(size(px(675.), px(320.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(675.), px(320.)), |_, _| {
+                editor.clone().into_any_element()
+            });
+        };
+        let open_menu = |cx: &mut gpui::VisualTestContext, position: Point<Pixels>| {
+            cx.simulate_mouse_down(
+                position,
+                gpui::MouseButton::Right,
+                gpui::Modifiers::default(),
+            );
+            draw(cx);
+            for selector in [
+                "editor-format-document",
+                "editor-format-selection",
+                "editor-context-cut",
+                "editor-context-copy",
+                "editor-context-paste",
+                "editor-context-select-all",
+                "editor-context-goto",
+                "editor-context-palette",
+            ] {
+                assert!(
+                    cx.debug_bounds(selector).is_some(),
+                    "missing context action {selector}"
+                );
+            }
+        };
+        let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let bounds = cx.debug_bounds(selector).expect(selector);
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            draw(cx);
+        };
+
+        let before = documents.borrow().get(&key).unwrap().buffer.text().to_owned();
+        open_menu(cx, point(px(100.), px(40.)));
+        click(cx, "editor-format-document");
+        let formatted = documents.borrow().get(&key).unwrap().buffer.text().to_owned();
+        assert_ne!(formatted, before, "Format Document did not change the buffer");
+        assert!(cx.debug_bounds("editor-context-menu").is_none());
+
+        open_menu(cx, point(px(100.), px(40.)));
+        click(cx, "editor-context-select-all");
+        let text = documents.borrow().get(&key).unwrap().buffer.text().to_owned();
+        let selection = documents.borrow().get(&key).unwrap().buffer.selection();
+        assert_eq!(selection, 0..text.len());
+
+        open_menu(cx, point(px(100.), px(40.)));
+        click(cx, "editor-context-copy");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some(text.as_str())
+        );
+        documents
+            .borrow_mut()
+            .edit(&key, |buffer| buffer.move_to(text.len(), false));
+        draw(cx);
+        let end = editor
+            .read_with(cx, |editor, _| editor.position_at(text.len()))
+            .expect("end of document position");
+        open_menu(cx, end + point(px(2.), px(4.)));
+        click(cx, "editor-context-paste");
+        let pasted = documents.borrow().get(&key).unwrap().buffer.text().to_owned();
+        assert_eq!(pasted, format!("{text}{text}"));
+
+        open_menu(cx, point(px(100.), px(40.)));
+        click(cx, "editor-context-select-all");
+        open_menu(cx, point(px(100.), px(40.)));
+        click(cx, "editor-context-cut");
+        assert!(
+            documents.borrow().get(&key).unwrap().buffer.text().is_empty(),
+            "Cut did not remove the selection"
+        );
+
+        open_menu(cx, point(px(100.), px(40.)));
+        click(cx, "editor-context-goto");
+        editor.read_with(cx, |editor, _| assert!(editor.goto_open));
+
+        open_menu(cx, point(px(100.), px(40.)));
+        click(cx, "editor-context-palette");
+        editor.read_with(cx, |editor, _| assert!(editor.palette_open));
+    }
+
+    #[gpui::test]
+    fn three_digit_line_numbers_do_not_wrap(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let key = DocumentKey::new("/fixture".into(), "long.html".into());
+        let documents = Rc::new(RefCell::new(Documents::default()));
+        let text = (1..=140)
+            .map(|line| format!("<div class=\"row\">{line}</div>\n"))
+            .collect::<String>();
+        documents.borrow_mut().open(1, key.clone(), true);
+        documents
+            .borrow_mut()
+            .finish_load(1, &key.rel, Some(text.clone()));
+        let caret = text.find(">100<").unwrap();
+        documents
+            .borrow_mut()
+            .edit(&key, |buffer| buffer.move_to(caret, false));
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let editor = CodeEditor::new(key.clone(), documents.clone(), cx);
+            window.focus(&editor.focus, cx);
+            editor
+        });
+        cx.simulate_resize(size(px(675.), px(320.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(675.), px(320.)), |_, _| {
+                editor.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        editor.update(cx, |editor, cx| {
+            editor.list.scroll_to(ListOffset {
+                item_ix: 94,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        draw(cx);
+        let number = cx
+            .debug_bounds("editor-current-line-number-99")
+            .expect("three-digit current line number");
+        assert!(
+            f32::from(number.size.height) <= 24.,
+            "line number wrapped to multiple rows: {number:?}"
+        );
     }
 
     #[gpui::test]

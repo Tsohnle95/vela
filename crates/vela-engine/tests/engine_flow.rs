@@ -211,6 +211,69 @@ async fn canonical_history_client_accepts_raw_arrays_and_continuation_pages() {
 }
 
 #[tokio::test]
+async fn draft_workspace_opens_without_a_session_and_supports_file_creation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let engine = Engine::spawn(
+        EngineConfig {
+            data_dir: Some(temp.path().to_path_buf()),
+            ..Default::default()
+        },
+        &tokio::runtime::Handle::current(),
+    );
+    let mut updates = engine.subscribe();
+    engine.open_draft_workspace(root.to_string_lossy().into_owned());
+    let draft_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineUpdate::DraftWorkspaceOpened { id, directory }) = updates.recv().await {
+                assert_eq!(directory, root.to_string_lossy());
+                return id;
+            }
+        }
+    })
+    .await
+    .expect("draft workspace opens");
+    assert!(
+        engine.sessions().is_empty(),
+        "opening a draft workspace must not add a session"
+    );
+    assert!(engine.view(&draft_id).is_some());
+
+    let request = vela_engine::files::CreateEntryRequest {
+        id: 7,
+        session: draft_id.clone(),
+        workspace: root.to_string_lossy().into_owned(),
+        parent: String::new(),
+        name: "index.html".into(),
+        is_dir: false,
+    };
+    engine.create_entry(request.clone());
+    let (rel, error) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineUpdate::EntryCreated {
+                request: done,
+                rel,
+                error,
+            }) = updates.recv().await
+                && done.id == request.id
+            {
+                return (rel, error);
+            }
+        }
+    })
+    .await
+    .expect("entry creation finishes");
+    assert_eq!(rel.as_deref(), Some("index.html"));
+    assert_eq!(error, None);
+    assert!(root.join("index.html").is_file());
+    assert!(
+        engine.sessions().is_empty(),
+        "file creation in a draft workspace must not create a session"
+    );
+    engine.shutdown_and_wait().await;
+}
+
+#[tokio::test]
 async fn settings_handoff_persists_and_updates_engine_warm_limits() {
     let temp = tempfile::tempdir().unwrap();
     let engine = Engine::spawn(
@@ -222,7 +285,7 @@ async fn settings_handoff_persists_and_updates_engine_warm_limits() {
     );
     let mut updates = engine.subscribe();
     let mut settings = engine.settings();
-    settings.appearance = "classic".into();
+    settings.appearance = "midnight".into();
     settings.shell = "classic".into();
     settings.warm_sessions = 3;
     settings.warm_bytes = 9 * 1024 * 1024;
@@ -238,11 +301,11 @@ async fn settings_handoff_persists_and_updates_engine_warm_limits() {
     .await
     .expect("settings handoff finishes");
 
-    assert_eq!(engine.settings().appearance, "classic");
+    assert_eq!(engine.settings().appearance, "midnight");
     assert_eq!(engine.settings().shell, "classic");
     assert_eq!(engine.warm_limits(), (3, 9 * 1024 * 1024));
     let loaded = Settings::load(Some(temp.path()));
-    assert_eq!(loaded.appearance, "classic");
+    assert_eq!(loaded.appearance, "midnight");
     assert_eq!(loaded.warm_sessions, 3);
     assert!(loaded.favorite_models.contains("provider:model"));
 

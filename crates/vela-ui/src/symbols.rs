@@ -266,6 +266,7 @@ pub(super) fn references(text: &str, name: &str) -> Vec<SymbolLocation> {
     found
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;

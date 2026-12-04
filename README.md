@@ -37,12 +37,13 @@ cargo run -p vela -- --workspace /path/to/your/repo
 If you'd rather have an app to double-click than a terminal session:
 
 ```sh
-bash scripts/install-dev-app.sh
+bash scripts/release-app.sh
 ```
 
-That builds and installs "Vela Dev" into `~/Applications` with its own isolated
-profile, so it can't touch your real Vela data. Quit it with Cmd+Q before you
-re-run the installer.
+That builds the optimized app and reveals `Vela Native.app` in Finder. Drag it
+into **Applications**, then onto the Dock. For quick iteration after a change,
+`bash scripts/dev-app.sh` builds and opens a debug app with its own isolated
+profile, so it can't touch your real Vela data.
 
 Checks: `bash scripts/verify.sh`. Builds land in the sibling `build-junk/`
 directory, which you can delete whenever you like.

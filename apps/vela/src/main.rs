@@ -1,9 +1,22 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use vela_engine::{Engine, EngineConfig, Settings};
-use vela_ui::run;
+use vela_ui::{LaunchQueue, run};
+
+mod instance;
+
+/// A bare directory argument opens that workspace. Bare file arguments are
+/// launch files (Source `collectLaunchPaths`), not workspaces.
+fn directory_argument(arg: &str) -> Option<String> {
+    if arg.starts_with('-') {
+        return None;
+    }
+    let path = PathBuf::from(arg);
+    path.is_dir().then(|| normalize(path))
+}
 
 fn workspace_arg() -> Option<String> {
     let mut args = std::env::args().skip(1);
@@ -14,8 +27,8 @@ fn workspace_arg() -> Option<String> {
         if let Some(path) = arg.strip_prefix("--workspace=") {
             return Some(normalize(PathBuf::from(path)));
         }
-        if !arg.starts_with('-') {
-            return Some(normalize(PathBuf::from(arg)));
+        if let Some(directory) = directory_argument(&arg) {
+            return Some(directory);
         }
     }
     std::env::var_os("VELA_WORKSPACE").map(|path| normalize(PathBuf::from(path)))
@@ -56,10 +69,12 @@ fn ensure_comparison_isolation(
 }
 
 fn main() -> anyhow::Result<()> {
+    vela_ui::startup::init();
     // A GUI automation rebind can launch a stopped app without shell variables.
     // Refuse that QA launch before reading settings, importing data or starting
     // any service. Normal developer/installed app launches retain their behavior.
     ensure_comparison_isolation(&std::env::current_exe()?, |key| std::env::var_os(key))?;
+    vela_ui::startup::mark("isolation_checked");
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -67,15 +82,35 @@ fn main() -> anyhow::Result<()> {
         )
         .with_writer(std::io::stderr)
         .init();
+    vela_ui::startup::mark("logging_ready");
+
+    // A later launch forwards its files to the running window instead of
+    // opening a second engine over the same profile.
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let executable = std::env::current_exe().ok();
+    let launch_paths =
+        instance::collect_launch_paths(instance::file_arguments(&args), executable.as_deref());
+    let data_dir = vela_engine::persist::default_data_dir();
+    let launch_queue = Arc::new(LaunchQueue::new());
+    let socket = instance::socket_path(data_dir.as_deref());
+    let _instance = match instance::claim(&socket, &launch_paths, launch_queue.clone()) {
+        instance::Claim::Forwarded => return Ok(()),
+        instance::Claim::Broken(message) => anyhow::bail!(message),
+        instance::Claim::Owner(guard) => guard,
+    };
+    launch_queue.push(launch_paths, false);
+    vela_ui::startup::mark("paths_ready");
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()?;
+    vela_ui::startup::mark("runtime_ready");
 
-    let data_dir = vela_engine::persist::default_data_dir();
     let mut settings = Settings::load(data_dir.as_deref());
+    vela_ui::startup::mark("settings_loaded");
     let migration = vela_engine::migration::import_legacy(&mut settings);
+    vela_ui::startup::mark("legacy_imported");
     if migration.ambiguous > 0 {
         tracing::warn!(
             count = migration.ambiguous,
@@ -87,6 +122,7 @@ fn main() -> anyhow::Result<()> {
     {
         tracing::warn!(%error, "could not import legacy Sass preferences (source preserved)");
     }
+    vela_ui::startup::mark("sass_imported");
     if let (Some((width, height)), Some(directory)) = (migration.window, data_dir.as_deref())
         && let Some(size) =
             vela_engine::window_state::WindowSize::new(f64::from(width), f64::from(height))
@@ -94,6 +130,7 @@ fn main() -> anyhow::Result<()> {
     {
         tracing::warn!(%error, "could not import legacy session window dimensions");
     }
+    vela_ui::startup::mark("window_state_imported");
     if migration.imported > 0 || migration.pins_scanned {
         if let Some(directory) = data_dir.as_deref()
             && let Err(error) = settings.save(Some(directory))
@@ -121,9 +158,11 @@ fn main() -> anyhow::Result<()> {
         opencode_binary: std::env::var_os("VELA_OPENCODE_BINARY").map(PathBuf::from),
     };
     let engine = Engine::spawn(config, runtime.handle());
+    vela_ui::startup::mark("engine_spawned");
     let workspace = workspace_arg();
 
-    run(engine.clone(), settings, workspace);
+    vela_ui::startup::mark("ui_run");
+    run(engine.clone(), settings, workspace, Some(launch_queue));
 
     runtime.block_on(engine.shutdown_and_wait());
     runtime.shutdown_timeout(Duration::from_secs(2));
@@ -165,6 +204,19 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn bare_file_arguments_are_launches_not_workspaces() {
+        let root = std::env::temp_dir().join(format!("vela-argv-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("main.ts");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(directory_argument(&root.to_string_lossy()), Some(normalize(root.clone())));
+        assert_eq!(directory_argument(&file.to_string_lossy()), None);
+        assert_eq!(directory_argument("relative-dir"), None);
+        assert_eq!(directory_argument("--workspace=/tmp"), None);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     #[test]
     fn ordinary_app_does_not_require_comparison_configuration() {
         for name in ["vela", "Vela Native"] {

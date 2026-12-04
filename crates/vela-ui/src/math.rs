@@ -404,7 +404,7 @@ fn strike(value: &str) -> String {
     out
 }
 
-fn blackboard(value: &str) -> String {
+pub(crate) fn blackboard(value: &str) -> String {
     value
         .chars()
         .map(|ch| match ch {
@@ -447,7 +447,7 @@ fn script(value: &str, superscript: bool) -> String {
     }
 }
 
-fn symbol(name: &str) -> Option<&'static str> {
+pub(crate) fn symbol(name: &str) -> Option<&'static str> {
     Some(match name {
         "alpha" => "α",
         "beta" => "β",

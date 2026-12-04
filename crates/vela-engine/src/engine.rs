@@ -101,6 +101,13 @@ pub enum EngineUpdate {
         directory: String,
         result: Result<String, String>,
     },
+    /// A project was opened without creating an OpenCode session. File and
+    /// editor operations work against this transient workspace view; the first
+    /// prompt promotes it to a real session.
+    DraftWorkspaceOpened {
+        id: String,
+        directory: String,
+    },
     Session(String),
     SessionRemoved(String),
     SessionDeleteFinished {
@@ -285,6 +292,18 @@ pub enum EngineUpdate {
         session_id: String,
         state: crate::SassWatchState,
     },
+    AppUpdate {
+        request_id: u64,
+        status: crate::app_update::AppUpdateStatus,
+    },
+    MobileStatus {
+        request_id: u64,
+        status: crate::mobile::MobileStatus,
+    },
+    MobilePairing {
+        request_id: u64,
+        result: Result<crate::mobile::MobilePairing, String>,
+    },
     Error(String),
 }
 
@@ -416,6 +435,7 @@ fn history_delta_overlap(
 
 struct Inner {
     settings: RwLock<Settings>,
+    settings_writer: crate::persist::SettingsWriter,
     message_queues: std::sync::Mutex<crate::message_queue::MessageQueues>,
     store: RwLock<Store>,
     updates: broadcast::Sender<EngineUpdate>,
@@ -432,6 +452,7 @@ struct Inner {
     session_loads: std::sync::Mutex<HashMap<String, SessionLoad>>,
     forms: std::sync::Mutex<HashMap<String, Vec<FormRequest>>>,
     validation_cancels: std::sync::Mutex<HashMap<u64, CancellationToken>>,
+    mobile: crate::mobile::MobileServer,
 }
 
 #[derive(Clone)]
@@ -491,8 +512,12 @@ enum Command {
     },
     LoadRuntimeInfo(u64),
     ApplySettings(Settings),
+    /// Recency bookkeeping from a session switch; coalesced in the background.
+    RecordSession(String),
     SaveWindowSize(crate::window_state::WindowSize),
     OpenDirectory(String),
+    OpenDraftWorkspace(String),
+    CloseDraftWorkspace(String),
     OpenFileWorkspace {
         file: String,
         reply: tokio::sync::oneshot::Sender<Result<crate::FileWorkspace, String>>,
@@ -569,6 +594,15 @@ enum Command {
         session_id: String,
         path: String,
         content: String,
+    },
+    CheckAppUpdate {
+        request_id: u64,
+    },
+    CheckMobile {
+        request_id: u64,
+    },
+    RequestMobilePairing {
+        request_id: u64,
     },
     ValidateScss {
         request_id: u64,
@@ -654,6 +688,9 @@ enum Command {
     LoadCatalog {
         session_id: String,
     },
+    LoadCatalogForDirectory {
+        directory: String,
+    },
     LoadProviderUsage {
         request_id: u64,
     },
@@ -723,8 +760,22 @@ impl Engine {
         let sass_watches =
             std::sync::Mutex::new(crate::sass_state::Watches::load(config.data_dir.as_deref()));
         let settings = Settings::load(config.data_dir.as_deref());
+        // Persistence is coalesced in the background: the engine keeps the
+        // authoritative copy and a switch burst collapses into one write.
+        let settings_writer = crate::persist::SettingsWriter::spawn(
+            runtime,
+            config.data_dir.clone(),
+            cancel.clone(),
+            {
+                let updates = updates.clone();
+                move |error| {
+                    let _ = updates.send(EngineUpdate::SettingsApplied { error });
+                }
+            },
+        );
         let inner = Arc::new(Inner {
             settings: RwLock::new(settings),
+            settings_writer,
             message_queues: std::sync::Mutex::new(crate::message_queue::MessageQueues::load(
                 config.data_dir.as_deref(),
             )),
@@ -742,6 +793,7 @@ impl Engine {
             session_loads: std::sync::Mutex::new(HashMap::new()),
             forms: std::sync::Mutex::new(HashMap::new()),
             validation_cancels: std::sync::Mutex::new(HashMap::new()),
+            mobile: crate::mobile::MobileServer::new(crate::mobile::MobileConfig::detect()),
         });
         let engine = Self {
             inner: inner.clone(),
@@ -860,6 +912,12 @@ impl Engine {
         self.send(Command::ApplySettings(settings));
     }
 
+    /// Record the active session without blocking the caller on the settings
+    /// file. The engine owns the authoritative copy and coalesces the write.
+    pub fn record_session(&self, session_id: impl Into<String>) {
+        self.send(Command::RecordSession(session_id.into()));
+    }
+
     pub fn data_dir(&self) -> Option<PathBuf> {
         self.inner.config.data_dir.clone()
     }
@@ -897,6 +955,14 @@ impl Engine {
 
     pub fn open_directory(&self, directory: impl Into<String>) {
         self.send(Command::OpenDirectory(directory.into()));
+    }
+
+    pub fn open_draft_workspace(&self, directory: impl Into<String>) {
+        self.send(Command::OpenDraftWorkspace(directory.into()));
+    }
+
+    pub fn close_draft_workspace(&self, id: impl Into<String>) {
+        self.send(Command::CloseDraftWorkspace(id.into()));
     }
     /// Create the selected file's conversation without changing active context.
     /// The caller activates the returned session only if its request is current.
@@ -1090,6 +1156,34 @@ impl Engine {
             path: path.into(),
             content: content.into(),
         });
+    }
+
+    /// Check the latest published GitHub release without leaving the UI thread.
+    pub fn check_app_update(&self, request_id: u64) {
+        self.send(Command::CheckAppUpdate { request_id });
+    }
+
+    /// Detect the mobile companion server and probe its health endpoint.
+    pub fn check_mobile(&self, request_id: u64) {
+        self.send(Command::CheckMobile { request_id });
+    }
+
+    /// Ask the running mobile server for a one-time pairing URI.
+    pub fn request_mobile_pairing(&self, request_id: u64) {
+        self.send(Command::RequestMobilePairing { request_id });
+    }
+
+    fn mobile_backend(&self) -> Option<crate::mobile::MobileBackend> {
+        let (endpoint, auth) =
+            self.read(|store| (store.endpoint.clone(), store.opencode_auth.clone()));
+        endpoint.map(|url| crate::mobile::MobileBackend {
+            url,
+            username: auth
+                .as_ref()
+                .map(|(user, _)| user.clone())
+                .unwrap_or_else(|| "opencode".into()),
+            password: auth.map(|(_, password)| password).unwrap_or_default(),
+        })
     }
 
     pub fn validate_scss(
@@ -1337,6 +1431,12 @@ impl Engine {
         });
     }
 
+    pub fn load_catalog_for_directory(&self, directory: impl Into<String>) {
+        self.send(Command::LoadCatalogForDirectory {
+            directory: directory.into(),
+        });
+    }
+
     pub fn load_provider_usage(&self, request_id: u64) {
         self.send(Command::LoadProviderUsage { request_id });
     }
@@ -1496,6 +1596,7 @@ impl Engine {
     pub fn shutdown(&self) {
         self.inner.cancel.cancel();
         self.inner.observations.close();
+        self.inner.mobile.stop();
         kill_all_terminals(&self.inner);
         #[cfg(unix)]
         self.inner.preview_processes.close();
@@ -1505,6 +1606,9 @@ impl Engine {
     pub async fn shutdown_and_wait(&self) {
         self.shutdown();
         self.inner.stopped.cancelled().await;
+        // Cancellation ends the coalescing window; wait for the final write so
+        // quitting right after a switch never loses it.
+        self.inner.settings_writer.flushed().await;
     }
 
     pub fn observation_is_current(&self, directory: &str, generation: u64) -> bool {
@@ -1784,20 +1888,15 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                                 .warm
                                 .set_limits(settings.warm_sessions, settings.warm_bytes);
                         }
-                        let directory = inner.config.data_dir.clone();
-                        let inner = inner.clone();
-                        tokio::spawn(async move {
-                            let error = match tokio::task::spawn_blocking(move || {
-                                settings.save(directory.as_deref())
-                            })
-                            .await
-                            {
-                                Ok(Ok(_)) => None,
-                                Ok(Err(error)) => Some(error.to_string()),
-                                Err(error) => Some(error.to_string()),
-                            };
-                            inner.emit(EngineUpdate::SettingsApplied { error });
-                        });
+                        inner.settings_writer.apply(settings);
+                    }
+                    Command::RecordSession(session_id) => {
+                        let settings = {
+                            let mut settings = inner.settings.write().expect("settings lock");
+                            settings.record_session(&session_id);
+                            settings.clone()
+                        };
+                        inner.settings_writer.queue(settings);
                     }
                     Command::SaveWindowSize(size) => {
                         if let Some(directory) = inner.config.data_dir.clone() {
@@ -1905,6 +2004,36 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                                 Ok(diagnostics) => inner.emit(EngineUpdate::Validation { request_id, session_id, path, diagnostics, error: None }),
                                 Err(error) => inner.emit(EngineUpdate::Validation { request_id, session_id, path, diagnostics: Vec::new(), error: Some(error) }),
                             }
+                        });
+                    }
+                    Command::CheckAppUpdate { request_id } => {
+                        let inner = inner.clone();
+                        tokio::spawn(async move {
+                            let status =
+                                crate::app_update::check_release(env!("CARGO_PKG_VERSION")).await;
+                            inner.emit(EngineUpdate::AppUpdate { request_id, status });
+                        });
+                    }
+                    Command::CheckMobile { request_id } => {
+                        let backend = Engine { inner: inner.clone() }.mobile_backend();
+                        if !inner.mobile.is_running() {
+                            inner.mobile.start(backend);
+                        }
+                        let inner = inner.clone();
+                        tokio::spawn(async move {
+                            let status = inner.mobile.status().await;
+                            inner.emit(EngineUpdate::MobileStatus { request_id, status });
+                        });
+                    }
+                    Command::RequestMobilePairing { request_id } => {
+                        let backend = Engine { inner: inner.clone() }.mobile_backend();
+                        if !inner.mobile.is_running() {
+                            inner.mobile.start(backend);
+                        }
+                        let inner = inner.clone();
+                        tokio::spawn(async move {
+                            let result = inner.mobile.create_pairing().await;
+                            inner.emit(EngineUpdate::MobilePairing { request_id, result });
                         });
                     }
                     Command::ValidateScss { request_id, session_id, path, content } => {
@@ -2067,6 +2196,11 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                     Command::LoadCatalog { session_id } => {
                         if let Some(active) = client.clone() {
                             spawn_catalog(&inner, active, session_id);
+                        }
+                    }
+                    Command::LoadCatalogForDirectory { directory } => {
+                        if let Some(active) = client.clone() {
+                            spawn_global_catalog(&inner, active, directory);
                         }
                     }
                     Command::LoadProviderUsage { request_id } => {
@@ -2340,6 +2474,26 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                         } else {
                             set_error(&inner, "OpenCode is not connected yet");
                         }
+                    }
+                    Command::OpenDraftWorkspace(directory) => {
+                        let id = format!("draft_{}", uuid::Uuid::new_v4());
+                        let summary = SessionSummary {
+                            id: id.clone(),
+                            title: "New session".into(),
+                            directory: directory.clone(),
+                            updated_at: 0,
+                            parent_id: None,
+                            agent: None,
+                        };
+                        inner
+                            .store
+                            .write()
+                            .expect("store lock")
+                            .insert_workspace_view(Arc::new(SessionView::new(summary)));
+                        inner.emit(EngineUpdate::DraftWorkspaceOpened { id, directory });
+                    }
+                    Command::CloseDraftWorkspace(id) => {
+                        inner.store.write().expect("store lock").remove_view(&id);
                     }
                     Command::OpenFileWorkspace { file, reply } => {
                         if let Some(active) = client.clone() {
@@ -2825,6 +2979,7 @@ fn connected_to(inner: &Arc<Inner>, client: Client, endpoint: &vela_opencode::En
         store.connection = ConnectionState::Ready;
         store.last_error = None;
         store.endpoint = Some(endpoint.url.clone());
+        store.opencode_auth = endpoint.auth.clone();
     }
     inner.emit(EngineUpdate::Connection);
     spawn_refresh_sessions(inner, client.clone());
@@ -2876,6 +3031,13 @@ async fn flush_pending(
             .and_then(Value::as_str)
             .is_some_and(|kind| kind.starts_with("session.inbox."))
             && let Some(session_id) = raw.pointer("/data/sessionID").and_then(Value::as_str)
+        {
+            inbox_refresh.insert(session_id.to_string());
+        }
+        // A finished run drains the runtime inbox, so refresh the queue strip
+        // even when the runtime does not publish its own inbox event.
+        if matches!(event, AgentEvent::Idle { .. })
+            && let Some(session_id) = event.session_id()
         {
             inbox_refresh.insert(session_id.to_string());
         }
@@ -3027,6 +3189,11 @@ async fn flush_pending(
                 touched.insert(session_id.to_string());
                 view.touch();
             }
+        }
+    }
+    if let Some(active) = client.clone() {
+        for session_id in inbox_refresh.drain() {
+            spawn_inbox_refresh(inner, active.clone(), session_id);
         }
     }
     evict_views(inner);
@@ -3956,10 +4123,20 @@ fn spawn_catalog(inner: &Arc<Inner>, client: Client, session_id: String) {
         else {
             return;
         };
+        let draft = session_id.starts_with("draft_");
+        let selected_client = client.clone();
+        let selected_session = session_id.clone();
+        let selected = async move {
+            if draft {
+                Ok(None)
+            } else {
+                selected_client.selected_model(&selected_session).await
+            }
+        };
         let (models, default_model, selected_model) = tokio::join!(
             client.list_models(&directory),
             client.default_model(&directory),
-            client.selected_model(&session_id)
+            selected
         );
         let (models, default_model, selected_model) = match (models, default_model, selected_model)
         {
@@ -4001,6 +4178,41 @@ fn spawn_catalog(inner: &Arc<Inner>, client: Client, session_id: String) {
             default_model,
             error: None,
         });
+    });
+}
+
+fn spawn_global_catalog(inner: &Arc<Inner>, client: Client, directory: String) {
+    let inner = inner.clone();
+    tokio::spawn(async move {
+        let (models, default_model, agents) = tokio::join!(
+            client.list_models(&directory),
+            client.default_model(&directory),
+            client.list_agents(&directory)
+        );
+        match (models, default_model) {
+            (Ok(models), Ok(default_model)) => {
+                inner.emit(EngineUpdate::Catalog {
+                    session_id: String::new(),
+                    models,
+                    agents: agents.unwrap_or_default(),
+                    default_model,
+                    error: None,
+                });
+            }
+            (models, default_model) => {
+                let error = models
+                    .err()
+                    .or_else(|| default_model.err())
+                    .map(|error| error.to_string());
+                inner.emit(EngineUpdate::Catalog {
+                    session_id: String::new(),
+                    models: Vec::new(),
+                    agents: Vec::new(),
+                    default_model: None,
+                    error,
+                });
+            }
+        }
     });
 }
 

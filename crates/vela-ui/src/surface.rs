@@ -66,7 +66,7 @@ impl Element for RoundedSurface {
 }
 
 /// Keep pane backgrounds inside the card's curved hairline.
-pub(crate) fn codex_card(content: impl IntoElement) -> AnyElement {
+pub(crate) fn shell_card(content: impl IntoElement) -> AnyElement {
     let theme = crate::theme::Theme::default();
     div()
         .flex_1()

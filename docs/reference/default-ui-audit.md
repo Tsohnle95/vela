@@ -1,4 +1,4 @@
-# Codex UI parity audit
+# Default UI parity audit
 
 Source of truth: the running Vela 0.1.0 development build on this Mac, not
 memory or the design tokens. Each page was captured from the live app window by
@@ -21,7 +21,7 @@ Original captures are in `docs/reference/original/`.
 
 | Page / surface | Original capture | Native state | Main deltas | Status |
 |---|---|---|---|---|
-| Codex workspace (Files + editor + agent) | `original/editor.png` | Sidebar 230; code x≈329; line numbers x≈312; composer y≈778; selectors right; inline bold/code runs | multi-tab file titlebar; syntax coverage | **Near pixel** |
+| Default workspace (Files + editor + agent) | `original/editor.png` | Sidebar 230; code x≈329; line numbers x≈312; composer y≈778; selectors right; inline bold/code runs | multi-tab file titlebar; syntax coverage | **Near pixel** |
 | Agent panel header/transcript/composer | `original/transcript.png` | Header removed (floating ellipsis only); borderless panel; flat activity rows; user bubble, headings, bold/inline code, code-block toolbar matched | worked-for timing row; list markers | **Near pixel** |
 | Model picker | `original/picker.png` | Full popover at x=1122/top 377/bottom 717/285px with search, response strength, favorites, provider groups | row height 28 vs ~30; agent picker still compact | **Near pixel** |
 | Sessions / landing | `original/landing.png` | Sidebar content at x=79; New Session icon/text at x=82/110; inline Projects/Recents chevrons; top-right robot + bordered add + panel buttons; agent left border | row height 27 vs 28 | **Near pixel** |
@@ -38,7 +38,7 @@ Original captures are in `docs/reference/original/`.
 | Mobile Setup | `original/settings-mobile.png` | Two-column page; cards start x≈432/y≈221 matching; pairing card widened to 390 | QR art, exact left/right widths, copy | **Near pixel** |
 | About | `original/settings-about.png` | Implemented version + updates | spacing, icon art | **Near pixel** |
 
-Confirmed: the Codex agent panel has **no border**; the sidebar/editor seam is
+Confirmed: the Default agent panel has **no border**; the sidebar/editor seam is
 borderless. Only tonal surface differences remain.
 
 ## Detailed deltas
@@ -99,7 +99,7 @@ borderless. Only tonal surface differences remain.
 - Implemented all seven Settings pages and working nav selection.
 - Implemented light terminal, tab switching, Problems placeholder, Sass Output
   directory/copy, and the breadcrumb Watch Sass menu.
-- Confirmed the Codex agent panel and sidebar/editor seam are borderless.
+- Confirmed the Default agent panel and sidebar/editor seam are borderless.
 - Aligned settings body under section titles (72px indent), set the shared
   page rhythm to 42px top padding + 42px gap, and matched Providers/Mobile
   header/card positions to within ~10px.
@@ -130,7 +130,7 @@ borderless. Only tonal surface differences remain.
 - Reworked the settings shell to Vela’s real CSS metrics: 225px nav at x=55,
   77px page padding, 54px brand, 36px header rule, flat gray surface, 448px
   two-column provider cards.
-- Widened the Codex composer to 304px and moved the connector beside `+`.
+- Widened the Default composer to 304px and moved the connector beside `+`.
 - Removed the 48px agent header entirely; the panel now starts at the titlebar
   with only a floating ellipsis, matching Vela, and is visible on landing.
 - Flattened tool calls into borderless activity rows (`read · done`).
@@ -139,7 +139,7 @@ borderless. Only tonal surface differences remain.
 - Matched the empty agent copy to `Tell the agent what to work on.`
 - Implemented the native Sass watcher with `grass`: watches saved `.scss/.sass`
   files, compiles to sibling CSS, and streams log lines into Sass Output.
-- Added the Codex content bottom inset (14px), placing the terminal tray at
+- Added the Default content bottom inset (14px), placing the terminal tray at
   y=746–870 and the agent panel bottom at 870, matching Vela.
 - Matched Sessions chrome and vertical rhythm: square pencil icon, search glyph,
   Projects/Recents chevrons, and rows aligned within ~5px.

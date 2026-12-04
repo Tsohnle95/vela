@@ -71,7 +71,7 @@ impl Render for KeyboardFixture {
 
 fn fixture(
     cx: &mut gpui::TestAppContext,
-    user_text_focus: bool,
+    text_focus: bool,
 ) -> (
     gpui::Entity<KeyboardFixture>,
     &mut gpui::VisualTestContext,
@@ -133,7 +133,7 @@ fn fixture(
                 .get_mut("inactive")
                 .unwrap()
                 .ui
-                .register_focus_for_test(inactive_control.clone(), user_text_focus);
+                .register_focus_for_test(inactive_control.clone(), text_focus);
             app.turn_anchors.request("inactive", &[], "pending", 100);
         });
         KeyboardFixture {
@@ -216,7 +216,7 @@ fn inactive_control_keyboard_scroll_preserves_active_panel_and_composer(
 }
 
 #[gpui::test]
-fn user_text_focus_is_a_transcript_owner_and_navigation_cancels_pending_anchor(
+fn text_focus_is_a_transcript_owner_and_navigation_cancels_pending_anchor(
     cx: &mut gpui::TestAppContext,
 ) {
     let (view, cx, _profile, _runtime) = fixture(cx, true);

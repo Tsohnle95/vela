@@ -61,6 +61,12 @@ impl FormDock {
     }
 
     pub fn set_forms(&mut self, forms: Vec<FormRequest>, cx: &mut Context<Self>) {
+        // The engine refreshes forms periodically and on every session switch.
+        // An unchanged payload must not invalidate the composer or rebuild the
+        // form dock; that reads as a flash on the agent input panel.
+        if self.forms == forms {
+            return;
+        }
         let mut valid = HashSet::new();
         for form in &forms {
             valid.insert(format!("submit:{}", form.id));

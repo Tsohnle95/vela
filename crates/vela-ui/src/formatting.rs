@@ -290,8 +290,10 @@ impl HtmlState {
             if trimmed.trim().is_empty() {
                 String::new()
             } else if !trimmed.trim_start().starts_with('<') {
-                // Text nodes are whitespace-sensitive in inline contexts.
-                line.to_owned()
+                // Text nodes collapse incidental leading whitespace in normal
+                // HTML flow; indent them with their containing tag so prose
+                // does not stay at column zero after Format Document.
+                format!("{}{}", "  ".repeat(self.depth), trimmed.trim())
             } else {
                 let content = trimmed.trim_start();
                 let indent = self
@@ -2639,6 +2641,14 @@ mod tests {
         let source = "const x = <div className=\"a\" data-x={1} />;\nconst n=1+2;\n";
         let expected = "const x = <div className=\"a\" data-x={1} />;\nconst n = 1 + 2;\n";
         assert_eq!(document("view.tsx", source).as_deref(), Some(expected));
+    }
+
+    #[test]
+    fn html_formatting_indents_prose_with_its_container() {
+        let source = "<section id=\"about\">\n<h2>Background</h2>\n<div class=\"section-body\">\n<p>I graduated from the program at <a href=\"https://example.com\">Northern Alberta</a> with a 4.0 GPA.\nMy work includes web design and development.\n</p>\n</div>\n</section>\n";
+        let expected = "<section id=\"about\">\n  <h2>Background</h2>\n  <div class=\"section-body\">\n    <p>I graduated from the program at <a href=\"https://example.com\">Northern Alberta</a> with a 4.0 GPA.\n      My work includes web design and development.\n    </p>\n  </div>\n</section>\n";
+        assert_eq!(document("index.html", source).as_deref(), Some(expected));
+        assert_eq!(document("index.html", expected), None);
     }
 
     #[test]

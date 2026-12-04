@@ -256,7 +256,7 @@ impl VelaApp {
         div()
             .absolute()
             .inset(px(-1.))
-            .rounded(px(if self.is_codex() { 16. } else { 13. }))
+            .rounded(px(if self.is_default_shell() { 16. } else { 13. }))
             .border(px(1.5))
             .border_dashed()
             .border_color(theme.accent)
@@ -298,7 +298,7 @@ impl VelaApp {
                     .rounded(px(6.))
                     .border_1()
                     .border_color(theme.border_strong)
-                    .bg(if self.is_codex() {
+                    .bg(if self.is_default_shell() {
                         theme.text.opacity(0.07)
                     } else {
                         theme.accent.opacity(0.07)

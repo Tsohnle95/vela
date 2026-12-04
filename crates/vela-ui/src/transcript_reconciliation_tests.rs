@@ -527,18 +527,114 @@ fn queued_prompt_and_recovery_retry_anchor_only_on_canonical_arrival(cx: &mut gp
     cx.simulate_mouse_up(to, gpui::MouseButton::Left, gpui::Modifiers::default());
     draw(cx);
     let reading = app.read_with(cx, |app, _| {
-        assert!(app.transcript_ui.user_text_selection.is_some());
+        assert!(app.transcript_ui.text_selection.is_some());
         assert!(!app.stick);
         app.transcript_list.logical_scroll_top()
     });
     canonical("accepted-after-selection", "queued while selecting");
     draw(cx);
     app.read_with(cx, |app, _| {
-        assert!(app.transcript_ui.user_text_selection.is_some());
+        assert!(app.transcript_ui.text_selection.is_some());
         assert!(!app.transcript_list.is_following_tail());
         let after = app.transcript_list.logical_scroll_top();
         assert_eq!((after.item_ix, after.offset_in_item), (reading.item_ix, reading.offset_in_item));
     });
+    runtime.block_on(fixture.engine.shutdown_and_wait());
+}
+
+#[test]
+fn inbox_events_and_run_completion_refresh_the_queue_snapshot() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let fixture = runtime.block_on(fixture::Fixture::start_with_workspace());
+    // Inbox events tell the engine the runtime queue changed.
+    let before = fixture.inbox_requests();
+    fixture.send(
+        "session.inbox.delivered",
+        json!({"sessionID":"ses_noise","inboxID":"inbox-1"}),
+    );
+    runtime.block_on(fixture::wait_for(|| fixture.inbox_requests() > before));
+    // A finished run drains the queue even without a runtime inbox event.
+    let before = fixture.inbox_requests();
+    fixture.send("session.idle", json!({"sessionID":"ses_noise"}));
+    runtime.block_on(fixture::wait_for(|| fixture.inbox_requests() > before));
+    runtime.block_on(fixture.engine.shutdown_and_wait());
+}
+
+#[gpui::test]
+fn queued_follow_up_prompt_is_visible_in_the_transcript(cx: &mut gpui::TestAppContext) {
+    const SESSION: &str = "ses_noise";
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let fixture = runtime.block_on(fixture::Fixture::start_with_workspace());
+    let engine = fixture.engine.clone();
+    let (app, cx) = cx.add_window_view(move |_, cx| {
+        let settings = engine.settings();
+        let mut app = VelaApp::new(engine, settings, None, Default::default(), cx);
+        app.bootstrapped = true;
+        app.loading = false;
+        app.workspace_closed = false;
+        app.sidebar_tab = SidebarTab::Sessions;
+        app.active_id = Some(SESSION.into());
+        app.panels.open(crate::panels::PanelState::new(SESSION, SESSION)).unwrap();
+        app.panels.activate(SESSION);
+        app.settings.follow_up_behavior = vela_engine::message_queue::FollowUpBehavior::Queue;
+        app.refresh_active();
+        app
+    });
+    let draw = |cx: &mut gpui::VisualTestContext| {
+        for _ in 0..3 {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+            cx.run_until_parked();
+        }
+    };
+    runtime.block_on(async {
+        fixture.send("session.execution.started", json!({"sessionID":SESSION}));
+        fixture::wait_for(|| fixture.engine.view(SESSION).unwrap().phase().is_active()).await;
+    });
+    // Reading history must not hide the prompt the user just submitted.
+    app.update(cx, |app, cx| {
+        app.stick = false;
+        app.transcript_list.scroll_to(gpui::ListOffset::default());
+        cx.notify();
+    });
+    draw(cx);
+    let prompt = (0..12).map(|line| format!("queued follow-up line {line}")).collect::<Vec<_>>().join("\n");
+    cx.update(|window, cx| app.update(cx, |app, cx| {
+        assert!(app.phase.is_active());
+        app.composer = prompt.clone();
+        app.send(window, cx);
+    }));
+    runtime.block_on(fixture::wait_for(|| fixture.prompts.lock().unwrap().len() == 1
+        && fixture.engine.view(SESSION).unwrap().presentation().blocks.iter()
+            .any(|block| block.message_id.starts_with("local:") && block.text.as_ref() == prompt)));
+    assert_eq!(fixture.prompts.lock().unwrap()[0]["delivery"], "queue");
+    let toasts = app.read_with(cx, |app, cx| app.toasts.read(cx).texts());
+    assert!(
+        toasts
+            .iter()
+            .any(|toast| toast.starts_with("Queued: queued follow-up line 0")),
+        "a queued prompt is acknowledged where the composer moved it: {toasts:?}"
+    );
+    draw(cx);
+    let message = app.read_with(cx, |app, _| {
+        app.blocks.iter()
+            .find(|block| block.message_id.starts_with("local:") && block.text.as_ref() == prompt)
+            .map(|block| block.message_id.to_string())
+    }).expect("optimistic prompt is in the transcript");
+    let bubble_selector: &'static str =
+        Box::leak(format!("bubble:user:{message}:text:0#0").into_boxed_str());
+    let row_selector: &'static str =
+        Box::leak(format!("conversation-row:{SESSION}:user:{message}").into_boxed_str());
+    let row = cx
+        .debug_bounds(bubble_selector)
+        .or_else(|| cx.debug_bounds(row_selector))
+        .expect("optimistic prompt row is present");
+    let viewport = app.read_with(cx, |app, _| app.transcript_list.viewport_bounds());
+    assert!(
+        row.top() < viewport.bottom() && row.bottom() > viewport.top(),
+        "the queued prompt must be visible in the transcript: row {row:?} viewport {viewport:?}"
+    );
     runtime.block_on(fixture.engine.shutdown_and_wait());
 }
 

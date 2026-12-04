@@ -1,7 +1,7 @@
 use gpui::{Rgba, rgb};
 
-/// Vela's default "Daybreak" (Codex) appearance, taken from the original
-/// appearance profile. Tokens keep the product's light paper surfaces, blue
+/// Vela's default Daybreak appearance, taken from the original appearance
+/// profile. Tokens keep the product's light paper surfaces, blue
 /// signal, and hairline dividers.
 #[derive(Clone, Copy)]
 pub struct Theme {
@@ -15,6 +15,7 @@ pub struct Theme {
     pub agent: Rgba,
     pub editor: Rgba,
     pub inset: Rgba,
+    pub compose: Rgba,
     pub elevated: Rgba,
     pub selected: Rgba,
     pub text: Rgba,
@@ -33,7 +34,7 @@ pub struct Theme {
     pub code_bg: Rgba,
 }
 
-thread_local! { static ACTIVE_APPEARANCE: std::cell::RefCell<String> = std::cell::RefCell::new("codex".into()); }
+thread_local! { static ACTIVE_APPEARANCE: std::cell::RefCell<String> = std::cell::RefCell::new("daybreak".into()); }
 
 pub fn set_appearance(id: &str) {
     ACTIVE_APPEARANCE
@@ -70,6 +71,7 @@ impl Theme {
             agent: c("agent"),
             editor: c("editor"),
             inset: c("tab"),
+            compose: c("compose"),
             elevated: c("card"),
             selected: c("selected"),
             text: c("ink"),
@@ -191,7 +193,7 @@ pub fn rgba(r: u8, g: u8, b: u8, a: f32) -> Rgba {
     }
 }
 
-pub const FONT_UI: &str = ".AppleSystemUIFont";
+pub const FONT_UI: &str = "Inter";
 pub const FONT_MONO: &str = "Menlo";
 thread_local! {static SOURCE_FONT: std::cell::Cell<&'static str> = const {std::cell::Cell::new(FONT_MONO)};}
 

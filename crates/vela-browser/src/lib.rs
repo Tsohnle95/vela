@@ -262,6 +262,35 @@ impl BrowserHost {
         let _ = self.web.reload();
     }
 
+    /// Set the WKWebView page zoom factor. The browser keeps this per tab so
+    /// switching tabs restores the user's zoom level.
+    pub fn set_zoom(&self, zoom: f64) {
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS;
+            let webview = self.web.webview();
+            // SAFETY: WKWebView's generated pageZoom setter requires unsafe;
+            // this runs on the main thread through the browser host.
+            unsafe {
+                webview.setPageZoom(zoom.clamp(0.25, 5.0));
+            }
+        }
+    }
+
+    pub fn zoom(&self) -> f64 {
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS;
+            let webview = self.web.webview();
+            // SAFETY: WKWebView's generated pageZoom getter requires unsafe.
+            unsafe { webview.pageZoom() }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            1.0
+        }
+    }
+
     pub fn can_go_back(&self) -> bool {
         self.web.can_go_back().unwrap_or(false)
     }

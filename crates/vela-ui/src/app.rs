@@ -35,7 +35,7 @@ use crate::providers::{
     ProviderScope,
 };
 use crate::settings::{setting_row, settings_group_title, settings_list, tracked_label};
-use crate::surface::{RoundedSurface, codex_card};
+use crate::surface::{RoundedSurface, shell_card};
 use crate::theme::{self, Theme};
 
 use crate::theme::{AGENT_WIDTH, PANEL_RADIUS, RAIL_WIDTH, TITLEBAR_HEIGHT};
@@ -349,6 +349,10 @@ mod inbox;
 pub(crate) mod inline_flow;
 #[path = "markdown_images.rs"]
 mod markdown_images;
+#[path = "math_layout.rs"]
+mod math_layout;
+#[path = "mobile_qr.rs"]
+mod mobile_qr;
 #[path = "markdown_view.rs"]
 mod markdown_view;
 #[path = "model_picker.rs"]
@@ -391,6 +395,11 @@ mod transcript_fixture;
 #[cfg(feature = "transcript-bench")]
 #[path = "transcript_native_bench.rs"]
 pub(crate) mod transcript_native_bench;
+// ---- performance harness signposts (feature-gated; see scripts/bench-perf.sh)
+#[cfg(feature = "perf-bench")]
+#[path = "perf_bench.rs"]
+pub(crate) mod perf_bench;
+// ---- end performance harness signposts
 #[path = "workspace_close.rs"]
 mod workspace_close;
 
@@ -402,20 +411,145 @@ fn prompt_command(text: &str, commands_enabled: bool) -> Option<(String, String)
         .flatten()
 }
 
+/// Source's `statusLabel` for Settings > Mobile Setup.
+fn mobile_status_label(status: Option<&vela_engine::MobileStatus>, loading: bool) -> &'static str {
+    use vela_engine::MobileState;
+    if loading {
+        return "Checking mobile server…";
+    }
+    match status.map(|status| status.state) {
+        Some(MobileState::Ready) => "Ready to pair",
+        Some(MobileState::Starting) => "Starting mobile server…",
+        Some(MobileState::Offline) => "Mobile server is not responding",
+        Some(MobileState::SetupRequired) => "Mobile server setup required",
+        None => "Mobile server status unavailable",
+    }
+}
+
+/// Source's `statusDescription` for Settings > Mobile Setup. Native does not
+/// spawn the companion server, so the wording points at the checkout instead of
+/// the reference's spawned-process log path.
+fn mobile_status_description(
+    status: Option<&vela_engine::MobileStatus>,
+    loading: bool,
+) -> String {
+    use vela_engine::{MobileReason, MobileState};
+    if loading {
+        return "Checking that the mobile companion server is running on this Mac.".into();
+    }
+    let Some(status) = status else {
+        return "Restart Vela and try checking again.".into();
+    };
+    if status.reason == Some(MobileReason::CompanionCheckoutMissing) {
+        return format!(
+            "Vela's mobile server files were not found at {}. Set VELA_MOBILE_HOME to the folder that contains packages/web, then restart Vela.",
+            status.workspace_path
+        );
+    }
+    match status.state {
+        MobileState::Starting => {
+            "Vela is starting the mobile server. This panel will update when it is ready.".into()
+        }
+        MobileState::Offline => format!(
+            "Keep Vela open and restart the companion server. {} is not answering on port {}.",
+            status.workspace_path, status.port
+        ),
+        MobileState::SetupRequired => format!(
+            "Vela's mobile server files were not found at {}.",
+            status.workspace_path
+        ),
+        MobileState::Ready => {
+            "The desktop companion server is running. Generate a one-time code for your phone.".into()
+        }
+    }
+}
+
+/// Parse the server's RFC 3339 UTC expiry into epoch seconds.
+fn utc_epoch(timestamp: &str) -> Option<i64> {
+    let bytes = timestamp.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    let number = |range: std::ops::Range<usize>| timestamp.get(range)?.parse::<i64>().ok();
+    let year = number(0..4)?;
+    let month = number(5..7)?;
+    let day = number(8..10)?;
+    let hour = number(11..13)?;
+    let minute = number(14..16)?;
+    let second = number(17..19)?;
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day < 1 || day > days_in_month || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    // Howard Hinnant's days_from_civil.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_index = (month + 9) % 12;
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+fn now_epoch() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn pairing_remaining(expires_at: &str, now: i64) -> String {
+    let remaining = utc_epoch(expires_at).map(|expires| (expires - now).max(0)).unwrap_or(0);
+    format!("Expires in {}:{:02}", remaining / 60, remaining % 60)
+}
+
+/// Source's About feedback wording for a completed release check.
+fn app_update_feedback(status: &vela_engine::AppUpdateStatus) -> String {
+    use vela_engine::AppUpdateState;
+    let current = &status.current_version;
+    let latest = status.latest_version.as_deref().unwrap_or("unknown");
+    match status.state {
+        AppUpdateState::Available => {
+            format!("Vela {current} is installed · release {latest} is available. Downloading and installing it ships with the packaged app.")
+        }
+        AppUpdateState::Current => {
+            format!("Vela {current} is up to date with the latest published release ({latest}).")
+        }
+        AppUpdateState::Blocked | AppUpdateState::Disabled => status
+            .message
+            .clone()
+            .unwrap_or_else(|| "The update check did not complete.".into()),
+    }
+}
+
 fn compaction_command_toast(name: &str) -> Option<&'static str> {
     matches!(name, "compact" | "compress").then_some("Compacting session…")
 }
 
+/// Source matches composer text against
+/// `/^\/([^/\s]\S*)(?:\s+([\s\S]*))?$/` after trimming. The name is one
+/// non-slash/non-space character followed by non-space characters (so a later
+/// slash is allowed), and everything after the first whitespace run is the raw
+/// argument string; Source forwards it to the runtime unchanged.
 fn parse_slash_command(text: &str) -> Option<(String, String)> {
+    let text = text.trim();
     let rest = text.strip_prefix('/')?;
-    let mut parts = rest.splitn(2, char::is_whitespace);
-    let name = parts.next()?.trim();
-    if name.is_empty() || name.contains('/') {
+    let first = rest.chars().next()?;
+    if first == '/' || first.is_whitespace() {
         return None;
     }
+    let boundary = rest.find(char::is_whitespace).unwrap_or(rest.len());
     Some((
-        name.to_owned(),
-        parts.next().unwrap_or_default().trim().to_owned(),
+        rest[..boundary].to_owned(),
+        rest[boundary..].trim_start().to_owned(),
     ))
 }
 
@@ -578,9 +712,66 @@ fn launch_paths_from_urls(urls: Vec<String>) -> Vec<std::path::PathBuf> {
 /// events that arrive before the UI can consume them.
 const MAX_PENDING_PATHS: usize = 10;
 
+/// A launch signal from a later process. The platform open-URL callback and
+/// the single-instance listener both feed the same pending-path drain; the
+/// `focus` flag restores/activates the running window even when the later
+/// launch carried no file arguments.
+#[derive(Default)]
+pub struct LaunchQueue {
+    state: std::sync::Mutex<LaunchQueueState>,
+}
+
+#[derive(Default)]
+struct LaunchQueueState {
+    paths: Vec<std::path::PathBuf>,
+    focus: bool,
+}
+
+impl LaunchQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&self, paths: impl IntoIterator<Item = std::path::PathBuf>, focus: bool) {
+        let mut state = self.state.lock().expect("launch queue lock");
+        for path in paths {
+            if !state.paths.contains(&path) && state.paths.len() < MAX_PENDING_PATHS {
+                state.paths.push(path);
+            }
+        }
+        state.focus |= focus;
+    }
+
+    /// Take the queued paths and whether the window should be activated.
+    pub fn take(&self) -> (Vec<std::path::PathBuf>, bool) {
+        let mut state = self.state.lock().expect("launch queue lock");
+        (
+            std::mem::take(&mut state.paths),
+            std::mem::replace(&mut state.focus, false),
+        )
+    }
+}
+
+#[cfg(target_os = "macos")]
+static MACOS_OPEN_FILES: std::sync::OnceLock<std::sync::Arc<LaunchQueue>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+pub(crate) fn install_macos_open_files_queue(queue: &std::sync::Arc<LaunchQueue>) {
+    let _ = MACOS_OPEN_FILES.set(queue.clone());
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn enqueue_macos_open_files(paths: Vec<std::path::PathBuf>) {
+    if let Some(queue) = MACOS_OPEN_FILES.get() {
+        queue.push(paths, true);
+    }
+}
+
 #[derive(Default)]
 struct PendingOpenPaths {
     paths: Vec<std::path::PathBuf>,
+    launch: Option<std::sync::Arc<LaunchQueue>>,
 }
 
 fn classify_launch_file(
@@ -629,13 +820,30 @@ impl PendingOpenPaths {
         }
     }
 
-    fn take(&mut self) -> Vec<std::path::PathBuf> {
-        std::mem::take(&mut self.paths)
+    fn attach_launch(&mut self, queue: std::sync::Arc<LaunchQueue>) {
+        self.launch = Some(queue);
+    }
+
+    fn take(&mut self) -> (Vec<std::path::PathBuf>, bool) {
+        let mut focus = false;
+        if let Some(queue) = &self.launch {
+            let (paths, wake) = queue.take();
+            self.push(paths);
+            focus = wake;
+        }
+        (std::mem::take(&mut self.paths), focus)
     }
 }
 
-pub fn run(engine: Engine, settings: Settings, workspace_hint: Option<String>) {
+pub fn run(
+    engine: Engine,
+    settings: Settings,
+    workspace_hint: Option<String>,
+    launch: Option<std::sync::Arc<LaunchQueue>>,
+) {
+    crate::startup::mark("ui_run_enter");
     theme::set_appearance(&settings.appearance);
+    crate::startup::mark("appearance_set");
     let explicit_origin = std::env::var("VELA_WINDOW_ORIGIN").ok().and_then(|value| {
         let (x, y) = value.split_once(',')?;
         Some(point(
@@ -663,11 +871,21 @@ pub fn run(engine: Engine, settings: Settings, workspace_hint: Option<String>) {
     let app = gpui_platform::application().with_assets(IconAssets);
     let pending_open_paths: Rc<RefCell<PendingOpenPaths>> =
         Rc::new(RefCell::new(PendingOpenPaths::default()));
+    #[cfg(target_os = "macos")]
+    if let Some(queue) = &launch {
+        install_macos_open_files_queue(queue);
+    }
+    if let Some(launch) = launch {
+        pending_open_paths.borrow_mut().attach_launch(launch);
+    }
     app.on_open_urls({
         let pending = pending_open_paths.clone();
         move |urls| pending.borrow_mut().push(launch_paths_from_urls(urls))
     });
+    #[cfg(target_os = "macos")]
+    crate::platform_open_files::install();
     app.run(move |cx| {
+        crate::startup::mark("gpui_run_enter");
         let quitting_engine = engine.clone();
         cx.on_app_quit(move |_| {
             // GPUI's platform quit path need not return to main(). Cancel and
@@ -678,7 +896,19 @@ pub fn run(engine: Engine, settings: Settings, workspace_hint: Option<String>) {
         })
         .detach();
         crate::platform_menu::sync_appearance(Theme::default().dark);
-        crate::input::install_menu(cx);
+        crate::startup::mark("menu_appearance_ready");
+        // The first AppKit main-menu install lazily loads Writing Tools on
+        // macOS 27 (hundreds of ms cold). Bind keys now and install the menu
+        // bar after the first frame so the window appears sooner.
+        crate::input::install_key_bindings(cx);
+        crate::startup::mark("key_bindings_ready");
+        cx.on_action(|_: &crate::input::HideApp, cx| cx.hide());
+        cx.on_action(|_: &crate::input::HideOtherApps, cx| cx.hide_other_apps());
+        cx.on_action(|_: &crate::input::ToggleFullScreen, cx| {
+            for handle in cx.windows() {
+                let _ = handle.update(cx, |_, window, _| window.toggle_fullscreen());
+            }
+        });
         // Vela quits after its last window closes on every platform. Unsaved
         // documents must approve that close before this notification fires.
         cx.on_window_closed(|cx, _| {
@@ -687,9 +917,23 @@ pub fn run(engine: Engine, settings: Settings, workspace_hint: Option<String>) {
             }
         })
         .detach();
+        let non_main = matches!(
+            std::env::var("VELA_WINDOW_SCREEN").as_deref(),
+            Ok("non-main") | Ok("secondary")
+        );
+        let centered_on = |display: &std::rc::Rc<dyn gpui::PlatformDisplay>| {
+            let bounds = display.visible_bounds();
+            let width = f32::from(window_size.width);
+            let height = f32::from(window_size.height);
+            let x = f32::from(bounds.origin.x)
+                + ((f32::from(bounds.size.width) - width) / 2.0).max(0.0);
+            let y = f32::from(bounds.origin.y)
+                + ((f32::from(bounds.size.height) - height) / 2.0).max(0.0);
+            (point(px(x), px(y)), Some(display.id()))
+        };
         let (origin, display_id) = if let Some(origin) = explicit_origin {
             (origin, None)
-        } else if std::env::var("VELA_WINDOW_SCREEN").as_deref() != Ok("main") {
+        } else if non_main {
             let primary = cx.primary_display().map(|display| display.id());
             let target = cx
                 .displays()
@@ -702,17 +946,12 @@ pub fn run(engine: Engine, settings: Settings, workspace_hint: Option<String>) {
                         .total_cmp(&(f32::from(right.width) * f32::from(right.height)))
                 });
             if let Some(display) = target {
-                let bounds = display.visible_bounds();
-                let width = f32::from(window_size.width);
-                let height = f32::from(window_size.height);
-                let x = f32::from(bounds.origin.x)
-                    + ((f32::from(bounds.size.width) - width) / 2.0).max(0.0);
-                let y = f32::from(bounds.origin.y)
-                    + ((f32::from(bounds.size.height) - height) / 2.0).max(0.0);
-                (point(px(x), px(y)), Some(display.id()))
+                centered_on(&display)
             } else {
                 (Bounds::centered(None, window_size, cx).origin, None)
             }
+        } else if let Some(display) = cx.primary_display() {
+            centered_on(&display)
         } else {
             (Bounds::centered(None, window_size, cx).origin, None)
         };
@@ -722,7 +961,9 @@ pub fn run(engine: Engine, settings: Settings, workspace_hint: Option<String>) {
                 std::borrow::Cow::Borrowed(CODICON_FONT),
                 std::borrow::Cow::Borrowed(OPENCODE_INTER_FONT),
             ]);
+        crate::startup::mark("bundle_fonts_ready");
         theme::initialize_source_font(cx);
+        crate::startup::mark("source_font_ready");
         let bounds = Bounds {
             origin,
             size: window_size,
@@ -744,12 +985,16 @@ pub fn run(engine: Engine, settings: Settings, workspace_hint: Option<String>) {
         let settings = settings.clone();
         let hint = workspace_hint.clone();
         let pending_open_paths = pending_open_paths.clone();
+        crate::startup::mark("open_window_begin");
         cx.open_window(options, move |window, cx| {
+            crate::startup::mark("window_created");
             let settings = settings.clone();
             let hint = hint.clone();
             let engine = engine.clone();
             let pending_open_paths = pending_open_paths.clone();
+            crate::startup::mark("app_new_begin");
             let app = cx.new(|cx| VelaApp::new(engine, settings, hint, pending_open_paths, cx));
+            crate::startup::mark("app_new_end");
             let close_owner = app.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
                 close_owner
@@ -831,10 +1076,19 @@ pub fn run(engine: Engine, settings: Settings, workspace_hint: Option<String>) {
                 .detach();
             });
             window.focus(&app.read(cx).composer_focus.clone(), cx);
+            window.on_next_frame(|_, cx| {
+                crate::input::install_menus(cx);
+                crate::startup::mark("menus_ready");
+                crate::startup::finish_menus();
+            });
+            crate::startup::mark("window_configured");
             app
         })
         .expect("open Vela window");
+        crate::startup::mark("open_window_return");
+        crate::startup::finish_first_frame();
         cx.activate(true);
+        crate::startup::mark("activated");
     });
 }
 
@@ -893,6 +1147,7 @@ struct VelaApp {
     composer_input: gpui::Entity<TextInput>,
     composer_focus: gpui::FocusHandle,
     transcript_list: ListState,
+    prompt_nav_selected: Option<usize>,
     transcript_rows: Arc<Vec<transcript_view::Row>>,
     transcript_ui: transcript_view::TranscriptUi,
     row_cache: transcript_row_cache::TranscriptRowCache,
@@ -911,7 +1166,14 @@ struct VelaApp {
     saved_workspace_menu: Option<(String, gpui::Point<gpui::Pixels>)>,
     saved_workspace_menu_focus: gpui::FocusHandle,
     session_context_menu: Option<(String, gpui::Point<gpui::Pixels>)>,
-    session_context_focus: [gpui::FocusHandle; 2],
+    session_bulk_menu: Option<(
+        session_sidebar::SessionBulkScope,
+        gpui::Point<gpui::Pixels>,
+    )>,
+    session_bulk_selection: Option<session_sidebar::SessionBulkSelection>,
+    session_bulk_delete_prompt: bool,
+    session_bulk_delete_progress: Option<session_sidebar::SessionBulkDeleteProgress>,
+    session_context_focus: [gpui::FocusHandle; 4],
     session_deletions: HashMap<String, (u64, String)>,
     /// Session currently showing the delete confirmation, if any.
     session_delete_prompt: Option<String>,
@@ -959,6 +1221,8 @@ struct VelaApp {
     pending_reset: bool,
     bootstrapped: bool,
     workspace_hint: Option<String>,
+    draft_workspace: Option<String>,
+    pending_prompt_after_session: Option<(String, String, Vec<vela_opencode::PromptFile>)>,
     pending_launch_paths: VecDeque<std::path::PathBuf>,
     launch_busy: bool,
     launch_directory: Option<String>,
@@ -985,6 +1249,20 @@ struct VelaApp {
     pending_scroll_restore: HashMap<String, gpui::Pixels>,
     provider_usage_loading: bool,
     provider_usage_request: Option<u64>,
+    /// Latest GitHub Releases check for the About page.
+    app_update: Option<vela_engine::AppUpdateStatus>,
+    app_update_loading: bool,
+    app_update_request: Option<u64>,
+    /// Mobile companion detection for Settings > Mobile Setup.
+    mobile_status: Option<vela_engine::MobileStatus>,
+    mobile_loading: bool,
+    mobile_request: Option<u64>,
+    mobile_pairing: Option<vela_engine::MobilePairing>,
+    mobile_pairing_error: Option<String>,
+    mobile_pairing_request: Option<u64>,
+    mobile_pairing_creating: bool,
+    mobile_pairing_copied: bool,
+    mobile_pairing_tick: bool,
     scroll_offsets: HashMap<String, ListOffset>,
     focused_once: bool,
     loading: bool,
@@ -1012,6 +1290,7 @@ struct VelaApp {
     /// Extra editor-group assignments keyed by activation-owned document
     /// workspace. Panels opening the same physical root must not share panes.
     editor_groups: HashMap<String, Vec<Option<DocumentKey>>>,
+    active_editor_groups: HashMap<String, usize>,
     editor_group_fraction_x: f32,
     editor_group_fraction_y: f32,
     editor_group_bounds: Option<Bounds<Pixels>>,
@@ -1058,8 +1337,11 @@ struct VelaApp {
     nav_samples: Vec<f64>,
     nav_frame_samples: Vec<f64>,
     models: Vec<ModelInfo>,
+    default_model: Option<ModelInfo>,
     agents: Vec<AgentInfo>,
     selected_model: Option<ModelInfo>,
+    pending_model_choice: Option<ModelInfo>,
+    pending_agent_choice: Option<AgentInfo>,
     settings_model_bounds: Rc<std::cell::Cell<Option<Bounds<gpui::Pixels>>>>,
     settings_model_focus: gpui::FocusHandle,
     runtime_probe: Option<u64>,
@@ -1094,6 +1376,9 @@ struct VelaApp {
     settings_open: bool,
     inbox_scroll: crate::scroll::AutoScrollHandle,
     inbox: Vec<InboxItem>,
+    /// Last runtime queue seen per session. The engine refreshes on demand;
+    /// keeping the snapshot avoids an empty queue strip during a swap.
+    inbox_cache: HashMap<String, Vec<InboxItem>>,
     inbox_session: Option<String>,
     forms: gpui::Entity<forms::FormDock>,
     forms_session: Option<String>,
@@ -1165,7 +1450,7 @@ struct EditorGroupDrag {
     last: f32,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct BrowserTab {
     host: Option<Rc<BrowserHost>>,
     title: String,
@@ -1176,6 +1461,24 @@ struct BrowserTab {
     address: String,
     error: Option<String>,
     loading_started: Option<std::time::Instant>,
+    zoom: f64,
+}
+
+impl Default for BrowserTab {
+    fn default() -> Self {
+        Self {
+            host: None,
+            title: String::new(),
+            loading: false,
+            can_go_back: false,
+            can_go_forward: false,
+            url: String::new(),
+            address: String::new(),
+            error: None,
+            loading_started: None,
+            zoom: 1.0,
+        }
+    }
 }
 
 impl BrowserTab {
@@ -1222,7 +1525,7 @@ enum TerminalPanel {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UiShell {
-    Codex,
+    Default,
     Classic,
 }
 
@@ -1347,12 +1650,19 @@ impl VelaApp {
                 if !ready {
                     continue;
                 }
-                let paths = pending_open_paths.borrow_mut().take();
-                if paths.is_empty() {
+                let (paths, focus) = pending_open_paths.borrow_mut().take();
+                if paths.is_empty() && !focus {
                     continue;
                 }
                 if this
-                    .update(cx, |app, cx| app.open_launch_paths(paths, cx))
+                    .update(cx, |app, cx| {
+                        if focus {
+                            app.activate_running_window(cx);
+                        }
+                        if !paths.is_empty() {
+                            app.open_launch_paths(paths, cx);
+                        }
+                    })
                     .is_err()
                 {
                     break;
@@ -1476,7 +1786,7 @@ impl VelaApp {
         let ui_shell = if settings.shell == "classic" {
             UiShell::Classic
         } else {
-            UiShell::Codex
+            UiShell::Default
         };
         let composer_input = cx.new(|cx| {
             let mut input =
@@ -1498,6 +1808,7 @@ impl VelaApp {
         })
         .detach();
         let browser_input = cx.new(|cx| TextInput::new(false, "Search or enter a URL", cx));
+        browser_input.update(cx, |input, _| input.set_label("Address"));
         let browser_focus = browser_input.read(cx).focus_handle(cx);
         cx.subscribe(&browser_input, |this, _, change: &Changed, cx| {
             this.browser_address = change.0.clone();
@@ -1506,7 +1817,11 @@ impl VelaApp {
         })
         .detach();
         let entry_name = cx.new(|cx| TextInput::new(false, "Entry name", cx));
-        let session_search_input = cx.new(|cx| TextInput::new(false, "Filter sessions…", cx));
+        let session_search_input = cx.new(|cx| {
+            let mut input = TextInput::new(false, "Filter sessions…", cx);
+            input.use_sidebar_field();
+            input
+        });
         cx.subscribe(&session_search_input, |app, _, change: &Changed, cx| {
             app.session_filter = change.0.clone();
             app.refresh_session_filter();
@@ -1629,6 +1944,7 @@ impl VelaApp {
             composer_focus_pending: false,
             composer: String::new(),
             transcript_list,
+            prompt_nav_selected: None,
             transcript_rows: Arc::new(Vec::new()),
             transcript_ui: Default::default(),
             row_cache: Default::default(),
@@ -1647,7 +1963,13 @@ impl VelaApp {
             saved_workspace_menu: None,
             saved_workspace_menu_focus: cx.focus_handle().tab_stop(true),
             session_context_menu: None,
+            session_bulk_menu: None,
+            session_bulk_selection: None,
+            session_bulk_delete_prompt: false,
+            session_bulk_delete_progress: None,
             session_context_focus: [
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
                 cx.focus_handle().tab_stop(true),
                 cx.focus_handle().tab_stop(true),
             ],
@@ -1694,6 +2016,8 @@ impl VelaApp {
             pending_reset: true,
             bootstrapped: false,
             workspace_hint,
+            draft_workspace: None,
+            pending_prompt_after_session: None,
             pending_launch_paths: VecDeque::new(),
             launch_busy: false,
             launch_directory: None,
@@ -1715,6 +2039,18 @@ impl VelaApp {
             pending_scroll_restore: HashMap::new(),
             provider_usage_loading: false,
             provider_usage_request: None,
+            app_update: None,
+            app_update_loading: false,
+            app_update_request: None,
+            mobile_status: None,
+            mobile_loading: false,
+            mobile_request: None,
+            mobile_pairing: None,
+            mobile_pairing_error: None,
+            mobile_pairing_request: None,
+            mobile_pairing_creating: false,
+            mobile_pairing_copied: false,
+            mobile_pairing_tick: false,
             scroll_offsets: HashMap::new(),
             focused_once: false,
             loading: false,
@@ -1736,6 +2072,7 @@ impl VelaApp {
             editor_views: HashMap::new(),
             pending_editor_jump: None,
             editor_groups: HashMap::new(),
+            active_editor_groups: HashMap::new(),
             editor_group_fraction_x: 0.5,
             editor_group_fraction_y: 0.5,
             editor_group_bounds: None,
@@ -1782,8 +2119,11 @@ impl VelaApp {
             nav_samples: Vec::new(),
             nav_frame_samples: Vec::new(),
             models: Vec::new(),
+            default_model: None,
             agents: Vec::new(),
             selected_model: None,
+            pending_model_choice: None,
+            pending_agent_choice: None,
             settings_model_bounds: Rc::new(std::cell::Cell::new(None)),
             settings_model_focus: cx.focus_handle().tab_stop(false),
             runtime_probe: None,
@@ -1818,6 +2158,7 @@ impl VelaApp {
             settings_open: false,
             inbox_scroll: crate::scroll::AutoScrollHandle::default(),
             inbox: Vec::new(),
+            inbox_cache: HashMap::new(),
             inbox_session: None,
             forms,
             forms_session: None,
@@ -2097,6 +2438,27 @@ impl VelaApp {
                     self.bootstrap(cx);
                 }
             }
+            EngineUpdate::DraftWorkspaceOpened { id, directory } => {
+                if let Some(previous) = self.draft_workspace.replace(id.clone())
+                    && previous != id
+                {
+                    self.engine.close_draft_workspace(previous);
+                }
+                let launch = self.launch_busy
+                    && self.launch_directory.as_deref() == Some(directory.as_str());
+                self.workspace_hint = None;
+                self.loading = false;
+                self.show_session(id.clone(), true, cx);
+                self.sidebar_open = true;
+                self.sidebar_tab = SidebarTab::Files;
+                self.refresh_files(cx);
+                if launch {
+                    self.launch_busy = false;
+                    self.launch_directory = None;
+                    self.pump_launch_paths(cx);
+                }
+                cx.notify();
+            }
             EngineUpdate::WorkspaceOpened { directory, result } => {
                 if self.workspace_hint.as_deref() == Some(directory.as_str()) {
                     self.loading = false;
@@ -2126,7 +2488,7 @@ impl VelaApp {
                                     )
                                 });
                             } else {
-                                self.open_session(id, cx);
+                                self.open_session(id.clone(), cx);
                                 if adds && !was_agent_mode {
                                     self.detach_panels_except(&opened, cx);
                                 }
@@ -2137,12 +2499,36 @@ impl VelaApp {
                             self.refresh_active();
                             self.ensure_changes_view(cx);
                             self.refresh_files(cx);
+                            if let Some(model) = self.pending_model_choice.take() {
+                                self.selected_model = Some(model.clone());
+                                self.engine.switch_model(id.clone(), model);
+                            }
+                            if let Some((pending_directory, text, files)) =
+                                self.pending_prompt_after_session.take()
+                                && pending_directory == directory
+                            {
+                                self.request_turn_anchor(&id, &text);
+                                self.engine.prompt_with_behavior(
+                                    id.clone(),
+                                    text,
+                                    files,
+                                    None,
+                                );
+                                self.stick = true;
+                            }
                             let opened = directory.clone();
                             self.toasts.update(cx, |toasts, cx| {
                                 toasts.push(format!("Opened {opened}"), false, cx)
                             });
                         }
                         Err(error) => {
+                            if self
+                                .pending_prompt_after_session
+                                .as_ref()
+                                .is_some_and(|(pending, _, _)| pending == &directory)
+                            {
+                                self.pending_prompt_after_session = None;
+                            }
                             self.error = Some(format!("Could not open workspace: {error}"));
                             self.toasts.update(cx, |toasts, cx| {
                                 toasts.push(format!("Could not open workspace: {error}"), true, cx);
@@ -2237,7 +2623,20 @@ impl VelaApp {
                 default_model,
                 error,
             } => {
-                if self.active_id.as_deref() == Some(session_id.as_str()) {
+                if session_id.is_empty() {
+                    if let Some(error) = error {
+                        self.toasts
+                            .update(cx, |toasts, cx| toasts.push(error, true, cx));
+                    } else {
+                        self.models = models;
+                        self.default_model = default_model.clone();
+                        self.agents = agents;
+                        if self.selected_model.is_none() {
+                            self.selected_model = default_model;
+                        }
+                    }
+                    cx.notify();
+                } else if self.active_id.as_deref() == Some(session_id.as_str()) {
                     if let Some(error) = error {
                         self.toasts
                             .update(cx, |toasts, cx| toasts.push(error, true, cx));
@@ -2245,16 +2644,32 @@ impl VelaApp {
                         return;
                     }
                     self.models = models;
+                    self.default_model = default_model.clone();
                     self.agents = agents;
-                    if self.selected_model.is_none() {
-                        self.selected_model = default_model;
+                    let draft = self.draft_workspace.as_deref() == Some(session_id.as_str());
+                    let (view_model, view_agent) = self
+                        .engine
+                        .view(&session_id)
+                        .map(|view| view.selection())
+                        .unwrap_or_default();
+                    // The catalog is authoritative for this session. Keeping a
+                    // previous session's label until this point avoids the
+                    // empty-during-reload flash; now apply the real selection
+                    // (or the runtime default) instead of only filling None.
+                    if draft {
+                        if self.selected_model.is_none() {
+                            self.selected_model = default_model;
+                        }
+                    } else {
+                        self.selected_model = view_model.or(default_model);
                     }
-                    if self.selected_agent.is_none() {
-                        self.selected_agent = self
-                            .active_id
-                            .as_ref()
-                            .and_then(|id| self.engine.view(id))
-                            .and_then(|view| view.summary().agent)
+                    if !draft || self.selected_agent.is_none() {
+                        self.selected_agent = view_agent
+                            .or_else(|| {
+                                self.engine
+                                    .view(&session_id)
+                                    .and_then(|view| view.summary().agent)
+                            })
                             .or_else(|| self.agents.first().map(|agent| agent.id.clone()));
                     }
                 }
@@ -2268,6 +2683,63 @@ impl VelaApp {
                     self.provider_usage_request = None;
                     self.provider_usage_loading = false;
                     self.provider_usage = results;
+                    cx.notify();
+                }
+            }
+            EngineUpdate::MobilePairing { request_id, result } => {
+                if self.mobile_pairing_request == Some(request_id) {
+                    self.mobile_pairing_request = None;
+                    self.mobile_pairing_creating = false;
+                    match result {
+                        Ok(pairing) => {
+                            self.mobile_pairing = Some(pairing);
+                            self.mobile_pairing_error = None;
+                            self.mobile_pairing_copied = false;
+                            self.mobile_pairing_tick = true;
+                            cx.spawn(async move |this, cx| {
+                                loop {
+                                    cx.background_executor()
+                                        .timer(Duration::from_secs(1))
+                                        .await;
+                                    let keep = this
+                                        .update(cx, |app, cx| {
+                                            if app.mobile_pairing.is_some() {
+                                                cx.notify();
+                                                true
+                                            } else {
+                                                app.mobile_pairing_tick = false;
+                                                false
+                                            }
+                                        })
+                                        .unwrap_or(false);
+                                    if !keep {
+                                        break;
+                                    }
+                                }
+                            })
+                            .detach();
+                        }
+                        Err(error) => {
+                            self.mobile_pairing = None;
+                            self.mobile_pairing_error = Some(error);
+                        }
+                    }
+                    cx.notify();
+                }
+            }
+            EngineUpdate::MobileStatus { request_id, status } => {
+                if self.mobile_request == Some(request_id) {
+                    self.mobile_request = None;
+                    self.mobile_loading = false;
+                    self.mobile_status = Some(status);
+                    cx.notify();
+                }
+            }
+            EngineUpdate::AppUpdate { request_id, status } => {
+                if self.app_update_request == Some(request_id) {
+                    self.app_update_request = None;
+                    self.app_update_loading = false;
+                    self.app_update = Some(status);
                     cx.notify();
                 }
             }
@@ -2689,6 +3161,11 @@ impl VelaApp {
                 items,
                 error,
             } => {
+                if items.is_empty() {
+                    self.inbox_cache.remove(&session_id);
+                } else {
+                    self.inbox_cache.insert(session_id.clone(), items.clone());
+                }
                 if self.active_id.as_deref() == Some(session_id.as_str()) {
                     self.inbox = items;
                     if let Some(error) = error {
@@ -2700,19 +3177,24 @@ impl VelaApp {
             EngineUpdate::Forms {
                 session_id,
                 forms,
-                error: _,
+                error,
             } => {
-                self.panels.update(&session_id, |panel| {
-                    panel.forms = forms.clone();
-                });
-                if let Some(dock) = self.panel_form_docks.get(&session_id).cloned() {
-                    dock.update(cx, |dock, cx| dock.set_forms(forms.clone(), cx));
-                    cx.notify();
-                }
-                if self.active_id.as_deref() == Some(session_id.as_str()) {
-                    self.forms_session = Some(session_id);
-                    self.forms.update(cx, |dock, cx| dock.set_forms(forms, cx));
-                    cx.notify();
+                // A failed refresh is not evidence that the session has no
+                // forms. Keep the cached dock so a transient runtime or
+                // connection error does not make the input panel flash empty.
+                if error.is_none() {
+                    self.panels.update(&session_id, |panel| {
+                        panel.forms = forms.clone();
+                    });
+                    if let Some(dock) = self.panel_form_docks.get(&session_id).cloned() {
+                        dock.update(cx, |dock, cx| dock.set_forms(forms.clone(), cx));
+                        cx.notify();
+                    }
+                    if self.active_id.as_deref() == Some(session_id.as_str()) {
+                        self.forms_session = Some(session_id);
+                        self.forms.update(cx, |dock, cx| dock.set_forms(forms, cx));
+                        cx.notify();
+                    }
                 }
             }
             EngineUpdate::FormFinished {
@@ -2929,6 +3411,8 @@ impl VelaApp {
         self.error = error;
         self.provider_catalog.invalidate();
         if connection == ConnectionState::Ready {
+            crate::startup::mark("connection_ready");
+            crate::startup::finish_connection_ready();
             if self.bootstrapped && self.recovering_from_disconnect {
                 self.recovering_from_disconnect = false;
                 self.reload_interface(cx);
@@ -2970,6 +3454,7 @@ impl VelaApp {
         self.forms_session = None;
         self.form_requests.clear();
         self.inbox.clear();
+        self.inbox_cache.clear();
         self.inbox_session = None;
         self.runtime_cli_version = None;
         if self.connection == ConnectionState::Ready {
@@ -3023,6 +3508,8 @@ impl VelaApp {
         }
         self.bootstrapped = true;
         self.connection = self.engine.connection();
+        crate::startup::mark("bootstrap");
+        crate::startup::finish_connection_ready();
         tracing::info!(connected = ?self.connection, sessions = self.sessions.len(), hint = ?self.workspace_hint, "ui bootstrap");
         // Match the reference's fresh-launch behavior: a previous conversation is
         // not reopened automatically. It remains available from Recents, while
@@ -3045,7 +3532,7 @@ impl VelaApp {
             tracing::info!(%path, "opening workspace from hint");
             self.loading = true;
             self.workspace_open_adds = false;
-            self.engine.open_directory(path);
+            self.engine.open_draft_workspace(path);
             cx.notify();
         }
     }
@@ -3106,15 +3593,19 @@ impl VelaApp {
         self.pending_launch_paths.extend(paths);
         self.pump_launch_paths(cx);
         if activate {
-            // Finder/second-instance delivery returns to the running app rather
-            // than leaving the new request behind an inactive window.
-            cx.activate(true);
-            for handle in cx.windows() {
-                let _ = handle.update(cx, |_, window, _| {
-                    window.activate_window();
-                    window.refresh();
-                });
-            }
+            self.activate_running_window(cx);
+        }
+    }
+
+    /// Finder/second-instance delivery returns to the running app rather than
+    /// leaving the new request behind an inactive window.
+    fn activate_running_window(&mut self, cx: &mut Context<Self>) {
+        cx.activate(true);
+        for handle in cx.windows() {
+            let _ = handle.update(cx, |_, window, _| {
+                window.activate_window();
+                window.refresh();
+            });
         }
     }
 
@@ -3136,7 +3627,7 @@ impl VelaApp {
                 self.workspace_hint = Some(path.clone());
                 self.loading = true;
                 self.workspace_open_adds = false;
-                self.engine.open_directory(path);
+                self.engine.open_draft_workspace(path);
                 return;
             }
             if Path::new(&path).is_file() {
@@ -3195,6 +3686,11 @@ impl VelaApp {
                     &session.id,
                 )
             })
+            .or_else(|| {
+                self.engine
+                    .view(id)
+                    .map(|view| view.summary().display_title().to_owned())
+            })
             .unwrap_or_else(|| id.to_owned())
     }
 
@@ -3221,6 +3717,17 @@ impl VelaApp {
             })
             .unwrap_or_else(|| "parent session".into());
         Some((parent, title))
+    }
+
+    /// Pick the composer text for a session switch. A panel snapshot is only
+    /// authoritative when it has text; a freshly created replacement panel or
+    /// a tile that was never focused otherwise carries an empty string and must
+    /// not erase the warm view's draft.
+    fn restored_composer(cached_draft: Option<&str>, panel_draft: Option<&str>) -> String {
+        match panel_draft {
+            Some(text) if !text.is_empty() => text.to_owned(),
+            _ => cached_draft.unwrap_or_default().to_owned(),
+        }
     }
 
     fn capture_panel_state(&self) -> Option<crate::panels::PanelState> {
@@ -3301,8 +3808,16 @@ impl VelaApp {
         self.panel_composers
             .entry(session.to_owned())
             .or_default();
-        let forms = self.engine.forms(session);
-        self.panels.update(session, |panel| panel.forms = forms);
+        // A newly created composer input should inherit cached forms, but an
+        // existing panel snapshot is newer than a possibly empty engine cache.
+        // Overwriting it here made the active input panel lose its pending form
+        // dock when a session was first focused.
+        if panel.forms.is_empty() {
+            let forms = self.engine.forms(session);
+            if !forms.is_empty() {
+                self.panels.update(session, |panel| panel.forms = forms);
+            }
+        }
         self.panel_inputs.insert(session.to_owned(), input.clone());
         self.panel_focuses
             .insert(session.to_owned(), input.focus_handle(cx));
@@ -3378,7 +3893,7 @@ impl VelaApp {
             state.rows = Arc::new(transcript_view::project(
                 &panel.blocks, panel.phase.is_active(), &panel.session, &state.ui,
             ));
-            transcript_view::configure_user_order(&mut state.ui, &state.rows);
+            transcript_view::configure_selection_order(&mut state.ui, &state.rows);
             state.blocks = panel.blocks.clone();
             state.phase = panel.phase;
             state.dirty = false;
@@ -4290,14 +4805,25 @@ impl VelaApp {
             );
         } else {
             self.request_turn_anchor(&session, &text);
-            self.engine.prompt_with_behavior(
-                session.clone(),
-                text,
-                files,
-                self.phase
-                    .is_active()
-                    .then_some(self.settings.follow_up_behavior),
-            );
+            // Queue against the target panel's run, not the focused panel's:
+            // an idle inactive tile must send even while another tile works.
+            let busy = if self.active_id.as_deref() == Some(session.as_str()) {
+                self.phase.is_active()
+            } else {
+                self.panels
+                    .entries()
+                    .iter()
+                    .any(|panel| panel.session == session && panel.phase.is_active())
+            };
+            let delivery = busy.then_some(self.settings.follow_up_behavior);
+            if delivery == Some(vela_engine::message_queue::FollowUpBehavior::Queue) {
+                let preview = inbox::first_line(&text);
+                self.toasts.update(cx, |toasts, cx| {
+                    toasts.push(format!("Queued: {preview}"), false, cx)
+                });
+            }
+            self.engine
+                .prompt_with_behavior(session.clone(), text, files, delivery);
         }
         self.engine.set_draft(session.clone(), String::new());
         input.update(cx, |input, cx| input.set_text(String::new(), cx));
@@ -4510,6 +5036,10 @@ impl VelaApp {
         }
         self.panels.close(&session);
         self.forget_panel_widgets(&session);
+        if self.draft_workspace.as_deref() == Some(session.as_str()) {
+            self.engine.close_draft_workspace(session.clone());
+            self.draft_workspace = None;
+        }
         self.engine.close_session(session.clone());
         if !was_active {
             cx.notify();
@@ -4573,6 +5103,12 @@ impl VelaApp {
     }
 
     fn show_session(&mut self, id: String, replace_active: bool, cx: &mut Context<Self>) {
+        if let Some(draft) = self.draft_workspace.clone()
+            && draft != id
+        {
+            self.engine.close_draft_workspace(draft);
+            self.draft_workspace = None;
+        }
         self.document_scopes
             .entry(id.clone())
             .or_insert_with(|| uuid::Uuid::new_v4().to_string());
@@ -4582,14 +5118,6 @@ impl VelaApp {
         // new activation.
         self.workspace_closures.remove(&id);
         self.panel_close_saves.remove(&id);
-        if let Some(directory) = self
-            .sessions
-            .iter()
-            .find(|session| session.id == id)
-            .map(|session| session.directory.clone())
-        {
-            self.remember_workspace(&directory, cx);
-        }
         if self.active_id.as_deref() == Some(id.as_str()) {
             let opening = !self.panels.contains(&id);
             if opening
@@ -4607,7 +5135,6 @@ impl VelaApp {
             self.panels.activate(&id);
             return;
         }
-        self.todos_collapsed = false;
         self.save_active_panel_state(cx);
         if !self.panels.contains(&id) {
             let state = crate::panels::PanelState::new(id.clone(), self.panel_title(&id));
@@ -4640,33 +5167,63 @@ impl VelaApp {
         self.pending_create = None;
         self.created_files_to_open.clear();
         self.save_view_state();
-        self.attachments.clear();
+        // Staged files/chips are composer state, not global state. Park them on
+        // the outgoing session and restore the target's staged set so a swap
+        // does not flash an empty input panel or discard a pending attachment.
+        if let Some(previous) = self.active_id.clone() {
+            let state = self.panel_composers.entry(previous).or_default();
+            state.attachments = std::mem::take(&mut self.attachments);
+            state.todos_collapsed = self.todos_collapsed;
+        } else {
+            self.attachments.clear();
+            self.todos_collapsed = false;
+        }
+        let target_composer = self.panel_composers.entry(id.clone()).or_default();
+        self.attachments = std::mem::take(&mut target_composer.attachments);
+        self.todos_collapsed = target_composer.todos_collapsed;
         self.attachment_drag_over = false;
         self.dismiss_tab_overflow();
-        self.directory_requests.clear();
-        self.status_request = None;
-        self.diff_request = None;
-        self.files.clear();
-        self.children.clear();
-        self.expanded.clear();
-        self.file_error = None;
-        self.changes.clear();
-        self.diff = None;
-        self.problems.clear();
-        self.problem_path = None;
-        self.validation_requests.clear();
-        self.validation_summary = None;
-        self.validation_failed = false;
-        self.validation_key = None;
-        self.models.clear();
-        self.agents.clear();
-        self.selected_model = None;
-        self.selected_agent = None;
+        // The explorer, changes view and validation state belong to the
+        // workspace, not the conversation. Keep them when two sessions share a
+        // directory so swapping agents does not blank and reload the whole
+        // surrounding UI; only a workspace change needs a reset.
+        let previous_directory = self.workspace_directory();
+        let target_directory = self
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
+            .map(|session| session.directory.clone())
+            .or_else(|| {
+                self.engine
+                    .view(&id)
+                    .map(|view| view.summary().directory)
+            })
+            .unwrap_or_default();
+        if previous_directory != target_directory {
+            self.directory_requests.clear();
+            self.status_request = None;
+            self.diff_request = None;
+            self.files.clear();
+            self.children.clear();
+            self.expanded.clear();
+            self.file_error = None;
+            self.changes.clear();
+            self.diff = None;
+            self.problems.clear();
+            self.problem_path = None;
+            self.validation_requests.clear();
+            self.validation_summary = None;
+            self.validation_failed = false;
+            self.validation_key = None;
+        }
+        // Keep the last catalog and labels visible while the target session's
+        // catalog reloads. Clearing them here makes the composer footer flash
+        // "Model"/"Agent" on every swap.
         self.catalog_session = None;
         self.provider_catalog.clear();
         self.clear_provider_forms(cx);
         self.picker = None;
-        self.inbox.clear();
+        self.inbox = self.inbox_cache.get(&id).cloned().unwrap_or_default();
         self.inbox_session = None;
         self.sass = self.engine.sass_watch_state(&id);
         self.preview_notice = None;
@@ -4683,20 +5240,33 @@ impl VelaApp {
         }
         self.transcript_list = self.panel_tile_lists.entry(id.clone())
             .or_insert_with(|| ListState::new(0, ListAlignment::Top, px(420.))).clone();
+        // Sentinel until a snapshot is installed below: the install records the
+        // snapshot's real revision so `refresh_active` does not re-project the
+        // identical 1,600-block list on a warm switch. Only a newer engine
+        // revision (warm promotion) or a phase change re-projects.
         self.revision = u64::MAX;
         self.pending_reset = false;
         self.permissions = self.engine.permissions(&id);
         self.error = None;
         let cached = self.engine.view(&id);
+        let cached_draft = cached.as_ref().map(|view| view.draft());
         if let Some(view) = &cached {
             let (_, stick) = view.scroll();
             let presentation = view.presentation();
             self.blocks = presentation.blocks.clone();
+            self.revision = presentation.revision;
             self.transcript_ui.markdown.install(presentation.markdown.clone());
             self.phase = presentation.phase;
-            self.composer = view.draft();
+            self.composer = cached_draft.clone().unwrap_or_default();
             self.stick = stick;
             self.loading = false;
+            let (model, agent) = view.selection();
+            if model.is_some() {
+                self.selected_model = model;
+            }
+            if agent.is_some() {
+                self.selected_agent = agent;
+            }
         } else {
             self.blocks = Arc::new(Vec::new());
             self.phase = SessionPhase::Idle;
@@ -4707,13 +5277,15 @@ impl VelaApp {
         if let Some(panel) = self.panels.active().cloned() {
             if cached.is_none() && !panel.blocks.is_empty() {
                 self.blocks = panel.blocks;
+                self.revision = panel.transcript_revision;
                 self.transcript_ui.markdown.install(panel.markdown.clone());
                 self.phase = panel.phase;
                 self.loading = false;
             }
-            if !panel.composer.is_empty() || cached.is_some() {
-                self.composer = panel.composer;
-            }
+            self.composer = Self::restored_composer(
+                cached_draft.as_deref(),
+                Some(panel.composer.as_str()),
+            );
             self.permissions = if panel.permissions.is_empty() {
                 self.permissions.clone()
             } else {
@@ -4722,8 +5294,12 @@ impl VelaApp {
             self.todos = panel.todos;
             self.usage = panel.usage;
             self.note_compaction_baseline(&id);
-            self.selected_model = panel.selected_model;
-            self.selected_agent = panel.selected_agent;
+            if panel.selected_model.is_some() {
+                self.selected_model = panel.selected_model;
+            }
+            if panel.selected_agent.is_some() {
+                self.selected_agent = panel.selected_agent;
+            }
             self.scroll_offsets.insert(id.clone(), panel.scroll);
             self.stick = panel.stick;
         }
@@ -4741,19 +5317,48 @@ impl VelaApp {
         }
         self.composer_input
             .update(cx, |input, cx| input.set_text(self.composer.clone(), cx));
+        self.prompt_nav_selected = None;
+        if self.draft_workspace.as_deref() == Some(id.as_str()) {
+            self.forms
+                .update(cx, |dock, cx| dock.set_forms(Vec::new(), cx));
+            self.forms_session = Some(id.clone());
+            self.command_session = Some(id.clone());
+            self.recovery_records.clear();
+            self.recovery_scroll
+                .native_handle()
+                .set_offset(point(px(0.), px(0.)));
+            cx.notify();
+            return;
+        }
+        if let Some(model) = self.pending_model_choice.take() {
+            self.selected_model = Some(model.clone());
+            self.engine.switch_model(id.clone(), model);
+        }
+        if let Some(agent) = self.pending_agent_choice.take() {
+            self.selected_agent = Some(agent.id.clone());
+            self.engine.switch_agent(id.clone(), agent.id);
+        }
         self.engine.open_session(id.clone());
         self.recovery_records.clear();
         self.recovery_scroll
             .native_handle()
             .set_offset(point(px(0.), px(0.)));
         self.engine.load_recovery(id.clone());
+        let mut forms = self.engine.forms(&id);
+        if forms.is_empty()
+            && let Some(panel) = self.panels.active()
+        {
+            forms = panel.forms.clone();
+        }
         self.forms
-            .update(cx, |dock, cx| dock.set_forms(Vec::new(), cx));
+            .update(cx, |dock, cx| dock.set_forms(forms, cx));
         self.forms_session = Some(id.clone());
         self.form_requests.clear();
         self.slash_requests.clear();
         self.slash_command_names.clear();
-        self.command_catalog.clear();
+        // Keep the last command list visible until the target workspace's
+        // catalog arrives; clearing it empties the composer slash menu on
+        // every switch.
         self.command_session = Some(id.clone());
         self.slash_selected = 0;
         self.slash_menu.edited();
@@ -4763,10 +5368,11 @@ impl VelaApp {
         self.reference_selected = 0;
         self.engine.refresh_forms(id.clone());
         self.engine.refresh_commands(id.clone());
+        // Keep the local mirror in step for rendering and for later
+        // `apply_settings` snapshots, but let the engine own the coalesced
+        // background write instead of encoding and renaming settings.json here.
         self.settings.record_session(&id);
-        if let Some(dir) = self.engine.data_dir() {
-            let _ = self.settings.save(Some(&dir));
-        }
+        self.engine.record_session(id.clone());
         cx.notify();
     }
 
@@ -5444,6 +6050,20 @@ impl VelaApp {
         {
             self.engine.read_document(request, key.clone());
         }
+        let active_group = self.active_editor_group(&key.workspace);
+        if active_group > 0 {
+            assign_editor_group_tab(
+                self.editor_group_layout_mut(&key.workspace),
+                &key,
+                active_group,
+            );
+        } else {
+            for group in self.editor_group_layout_mut(&key.workspace) {
+                if group.as_ref() == Some(&key) {
+                    *group = None;
+                }
+            }
+        }
         self.editor_views.retain(|key, _| {
             let documents = self.documents.borrow();
             documents.get(key).is_some()
@@ -5688,6 +6308,41 @@ impl VelaApp {
         editor
     }
 
+    fn active_editor_group(&self, workspace: &str) -> usize {
+        let count = 1 + self.editor_group_layout(workspace).len();
+        self.active_editor_groups
+            .get(workspace)
+            .copied()
+            .unwrap_or(0)
+            .min(count.saturating_sub(1))
+    }
+
+    fn set_active_editor_group(&mut self, index: usize, workspace: &str) {
+        let count = 1 + self.editor_group_layout(workspace).len();
+        self.active_editor_groups
+            .insert(workspace.to_owned(), index.min(count.saturating_sub(1)));
+    }
+
+    fn activate_editor_group(
+        &mut self,
+        index: usize,
+        key: Option<DocumentKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = key
+            .as_ref()
+            .map(|key| key.workspace.clone())
+            .unwrap_or_else(|| self.document_workspace());
+        self.set_active_editor_group(index, &workspace);
+        if let Some(key) = key {
+            self.documents.borrow_mut().activate(&key);
+            let editor = self.editor_view(key, cx);
+            window.focus(&editor.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
     fn editor_group_layout(&self, workspace: &str) -> &[Option<DocumentKey>] {
         self.editor_groups
             .get(workspace)
@@ -5731,6 +6386,8 @@ impl VelaApp {
             window.focus(&editor.focus_handle(cx), cx);
         }
         self.editor_group_layout_mut(&workspace).push(next);
+        let index = 1 + self.editor_group_layout(&workspace).len() - 1;
+        self.set_active_editor_group(index, &workspace);
         cx.notify();
     }
 
@@ -5792,6 +6449,16 @@ impl VelaApp {
         let groups = self.editor_group_layout_mut(&workspace);
         if index < groups.len() {
             groups.remove(index);
+            let group = index + 1;
+            let active = self.active_editor_group(&workspace);
+            let next = if active == group {
+                0
+            } else if active > group {
+                active - 1
+            } else {
+                active
+            };
+            self.set_active_editor_group(next, &workspace);
             self.editor_group_drag = None;
             cx.notify();
         }
@@ -5804,6 +6471,7 @@ impl VelaApp {
             .pop()
             .is_some()
         {
+            self.set_active_editor_group(0, &workspace);
             self.editor_group_drag = None;
             if let Some(key) = self.active_document_key() {
                 let editor = self.editor_view(key, cx);
@@ -6051,6 +6719,19 @@ impl VelaApp {
         }
     }
 
+    fn set_browser_zoom(&mut self, index: usize, zoom: f64, cx: &mut Context<Self>) {
+        let zoom = zoom.clamp(0.5, 3.0);
+        if let Some(tab) = self.browser_tabs.get_mut(index) {
+            tab.zoom = zoom;
+        }
+        if index == self.browser_active
+            && let Some(browser) = &self.browser
+        {
+            browser.set_zoom(zoom);
+        }
+        cx.notify();
+    }
+
     fn ensure_browser_host(
         &mut self,
         window: &mut Window,
@@ -6063,6 +6744,9 @@ impl VelaApp {
         match BrowserHost::new(window, url, &self.browser_profile) {
             Ok(browser) => {
                 browser.set_visible(false);
+                if let Some(tab) = self.browser_tabs.get(self.browser_active) {
+                    browser.set_zoom(tab.zoom);
+                }
                 let browser = Rc::new(browser);
                 if let Some(tab) = self.browser_tabs.get_mut(self.browser_active) {
                     tab.host = Some(browser.clone());
@@ -6092,6 +6776,9 @@ impl VelaApp {
         self.browser_url = tab.url;
         self.browser_address = tab.address;
         self.browser = tab.host;
+        if let Some(browser) = &self.browser {
+            browser.set_zoom(tab.zoom);
+        }
         self.sync_browser_input(cx);
         self.browser_open = true;
         self.diff_request = None;
@@ -6576,8 +7263,8 @@ impl VelaApp {
         if let Some(browser) = &self.browser {
             if has_page && body_state == tabs::BrowserBodyState::Ready {
                 let window_size = window.bounds().size;
-                let codex = self.is_codex();
-                let left = if codex {
+                let default_shell = self.is_default_shell();
+                let left = if default_shell {
                     RAIL_WIDTH
                         + if self.sidebar_open {
                             self.sidebar_width
@@ -6594,14 +7281,14 @@ impl VelaApp {
                         }
                 };
                 let top =
-                    TITLEBAR_HEIGHT + if codex { 36.0 } else { 46.0 } + downloads_height;
+                    TITLEBAR_HEIGHT + if default_shell { 36.0 } else { 46.0 } + downloads_height;
                 let right = if self.agent_panel_open && self.active_id.is_some() {
-                    if codex {
+                    if default_shell {
                         self.agent_width
                     } else {
                         self.agent_width + 20.0
                     }
-                } else if codex {
+                } else if default_shell {
                     0.0
                 } else {
                     10.0
@@ -6610,7 +7297,7 @@ impl VelaApp {
                     self.tray.height + 10.
                 } else {
                     0.
-                } + if codex { 0. } else { 10. };
+                } + if default_shell { 0. } else { 10. };
                 let width = (f32::from(window_size.width) - left - right).max(1.0);
                 let height = (f32::from(window_size.height) - top - bottom).max(1.0);
                 browser.set_bounds(left as f64, top as f64, width as f64, height as f64);
@@ -6721,6 +7408,88 @@ impl VelaApp {
                             .text_color(theme.dim)
                             .child(self.browser_input.clone()),
                     )
+                    .when(has_page, |row| {
+                        let zoom = self
+                            .browser_tabs
+                            .get(active)
+                            .map(|tab| tab.zoom)
+                            .unwrap_or(1.0);
+                        let percent = (zoom * 100.0).round() as i32;
+                        row.child(
+                            div()
+                                .debug_selector(|| "browser-zoom-controls".into())
+                                .h(px(25.0))
+                                .flex()
+                                .items_center()
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.inset)
+                                .child(
+                                    div()
+                                        .id("browser-zoom-out")
+                                        .debug_selector(|| "browser-zoom-out".into())
+                                        .role(Role::Button)
+                                        .aria_label("Zoom out")
+                                        .tab_index(0)
+                                        .w(px(22.0))
+                                        .h_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .text_size(px(13.0))
+                                        .text_color(theme.dim)
+                                        .hover(|style| style.bg(theme.elevated))
+                                        .on_click(cx.listener(move |app, _, _, cx| {
+                                            app.set_browser_zoom(active, zoom - 0.1, cx);
+                                        }))
+                                        .child("−"),
+                                )
+                                .child(
+                                    div()
+                                        .id("browser-zoom-level")
+                                        .debug_selector(|| "browser-zoom-level".into())
+                                        .role(Role::Button)
+                                        .aria_label(format!("Reset zoom to 100% (currently {percent}%)"))
+                                        .tab_index(0)
+                                        .w(px(40.0))
+                                        .h_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .text_size(px(9.5))
+                                        .text_color(theme.dim)
+                                        .hover(|style| style.bg(theme.elevated))
+                                        .on_click(cx.listener(move |app, _, _, cx| {
+                                            app.set_browser_zoom(active, 1.0, cx);
+                                        }))
+                                        .child(SharedString::from(format!("{percent}%"))),
+                                )
+                                .child(
+                                    div()
+                                        .id("browser-zoom-in")
+                                        .debug_selector(|| "browser-zoom-in".into())
+                                        .role(Role::Button)
+                                        .aria_label("Zoom in")
+                                        .tab_index(0)
+                                        .w(px(22.0))
+                                        .h_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .text_size(px(13.0))
+                                        .text_color(theme.dim)
+                                        .hover(|style| style.bg(theme.elevated))
+                                        .on_click(cx.listener(move |app, _, _, cx| {
+                                            app.set_browser_zoom(active, zoom + 0.1, cx);
+                                        }))
+                                        .child("+"),
+                                ),
+                        )
+                    })
                     .when(download_count > 0, |row| {
                         row.child(
                             div()
@@ -7043,33 +7812,6 @@ impl VelaApp {
         cx.notify();
     }
 
-    /// Source remembers every workspace whose session is attached, not only
-    /// folders saved from the Projects plus button.
-    pub(super) fn remember_workspace(&mut self, directory: &str, cx: &mut Context<Self>) {
-        if directory.is_empty()
-            || self
-                .settings
-                .workspaces
-                .iter()
-                .any(|workspace| workspace.directory == directory)
-        {
-            return;
-        }
-        let name = directory
-            .rsplit(['/', '\\'])
-            .find(|part| !part.is_empty())
-            .unwrap_or(directory)
-            .to_owned();
-        self.settings
-            .workspaces
-            .push(vela_engine::migration::WorkspaceBookmark {
-                directory: directory.to_owned(),
-                name,
-            });
-        self.persist_preferences(cx);
-        cx.notify();
-    }
-
     fn persist_preferences(&mut self, _cx: &mut Context<Self>) {
         self.engine.apply_settings(self.settings.clone());
     }
@@ -7078,7 +7820,7 @@ impl VelaApp {
         tracing::info!(?shell, "ui shell selected");
         self.ui_shell = shell;
         self.settings.shell = match shell {
-            UiShell::Codex => "codex",
+            UiShell::Default => "default",
             UiShell::Classic => "classic",
         }
         .into();
@@ -7144,12 +7886,21 @@ impl VelaApp {
         {
             model.variant = selected.variant.clone();
         }
-        if let Some(id) = self.active_id.clone() {
+        self.selected_model = Some(model.clone());
+        self.picker = None;
+        self.picker_anchors.pending = Some(PickerKind::Model);
+        let active = self.active_id.clone();
+        if let Some(id) = active
+            && self.draft_workspace.as_deref() != Some(id.as_str())
+        {
+            self.pending_model_choice = None;
             self.engine.switch_model(id, model);
-            self.picker = None;
-            self.picker_anchors.pending = Some(PickerKind::Model);
-            cx.notify();
+        } else {
+            // No real OpenCode session exists yet. Keep the choice locally; it
+            // will be applied to the session the first prompt creates.
+            self.pending_model_choice = Some(model);
         }
+        cx.notify();
     }
 
     fn settings_model_options(&self) -> (Vec<String>, usize) {
@@ -7219,12 +7970,19 @@ impl VelaApp {
     }
 
     fn choose_agent(&mut self, agent: AgentInfo, cx: &mut Context<Self>) {
-        if let Some(id) = self.active_id.clone() {
+        self.picker = None;
+        self.picker_anchors.pending = Some(PickerKind::Agent);
+        let active = self.active_id.clone();
+        if let Some(id) = active
+            && self.draft_workspace.as_deref() != Some(id.as_str())
+        {
+            self.pending_agent_choice = None;
             self.engine.switch_agent(id, agent.id.clone());
-            self.picker = None;
-            self.picker_anchors.pending = Some(PickerKind::Agent);
-            cx.notify();
+        } else {
+            self.selected_agent = Some(agent.id.clone());
+            self.pending_agent_choice = Some(agent);
         }
+        cx.notify();
     }
 
     fn render_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -7527,6 +8285,40 @@ impl VelaApp {
         let Some(id) = self.active_id.clone() else {
             return;
         };
+        if self.draft_workspace.as_deref() == Some(id.as_str()) {
+            let mut text = self.composer.trim().to_string();
+            if text.is_empty() && self.attachments.is_empty() {
+                return;
+            }
+            if text.is_empty() {
+                text = "Review the attached files.".into();
+            }
+            let files = self.take_prompt_files(&text);
+            let Some(directory) = self
+                .engine
+                .view(&id)
+                .map(|view| view.summary().directory)
+                .filter(|directory| !directory.is_empty())
+            else {
+                return;
+            };
+            self.pending_prompt_after_session = Some((directory.clone(), text, files));
+            self.workspace_hint = Some(directory.clone());
+            self.workspace_open_adds = false;
+            self.loading = true;
+            self.engine.open_directory(directory);
+            self.composer.clear();
+            self.composer_input
+                .update(cx, |input, cx| input.set_text(String::new(), cx));
+            self.reference_files.clear();
+            self.reference_pending = None;
+            self.reference_selected = 0;
+            self.picker = None;
+            self.stick = true;
+            window.focus(&self.composer_focus, cx);
+            cx.notify();
+            return;
+        }
         let mut text = self.composer.trim().to_string();
         if text.is_empty() && self.attachments.is_empty() {
             return;
@@ -7562,14 +8354,19 @@ impl VelaApp {
         }
         let files = self.take_prompt_files(&text);
         self.request_turn_anchor(&id, &text);
-        self.engine.prompt_with_behavior(
-            id.clone(),
-            text,
-            files,
-            self.phase
-                .is_active()
-                .then_some(self.settings.follow_up_behavior),
-        );
+        let delivery = self
+            .phase
+            .is_active()
+            .then_some(self.settings.follow_up_behavior);
+        if delivery == Some(vela_engine::message_queue::FollowUpBehavior::Queue) {
+            // The submitted prompt moves out of the composer immediately, so
+            // say where it went instead of leaving only the small queue strip.
+            let preview = inbox::first_line(&text);
+            self.toasts
+                .update(cx, |toasts, cx| toasts.push(format!("Queued: {preview}"), false, cx));
+        }
+        self.engine
+            .prompt_with_behavior(id.clone(), text, files, delivery);
         self.engine.set_draft(id.clone(), String::new());
         self.composer.clear();
         self.composer_input
@@ -7758,8 +8555,8 @@ impl VelaApp {
             && (!self.composer.trim().is_empty() || !self.attachments.is_empty())
     }
 
-    fn is_codex(&self) -> bool {
-        self.ui_shell == UiShell::Codex
+    fn is_default_shell(&self) -> bool {
+        self.ui_shell == UiShell::Default
     }
 
     fn render_rail(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -7776,15 +8573,15 @@ impl VelaApp {
             .id("activity-rail")
             .role(Role::Navigation)
             .aria_label("Workspace views")
-            .w(px(if self.is_codex() { RAIL_WIDTH } else { 44.2 }))
+            .w(px(if self.is_default_shell() { RAIL_WIDTH } else { 44.2 }))
             .h_full()
             .flex_shrink_0()
             .bg(theme.rail)
             .flex()
             .flex_col()
             .items_center()
-            .gap(if self.is_codex() { px(6.0) } else { px(10.0) });
-        if self.is_codex() {
+            .gap(if self.is_default_shell() { px(6.0) } else { px(10.0) });
+        if self.is_default_shell() {
             rail = rail.py(px(14.0));
         } else {
             rail = rail
@@ -7799,7 +8596,7 @@ impl VelaApp {
             "eac7",
             sessions_active,
             theme,
-            self.is_codex(),
+            self.is_default_shell(),
             weak.clone(),
             |app, _, cx| app.activate_sidebar_tab(SidebarTab::Sessions, cx),
         ))
@@ -7807,7 +8604,7 @@ impl VelaApp {
             "eaf0",
             files_active,
             theme,
-            self.is_codex(),
+            self.is_default_shell(),
             weak.clone(),
             |app, _, cx| app.activate_sidebar_tab(SidebarTab::Files, cx),
         ))
@@ -7815,7 +8612,7 @@ impl VelaApp {
             "ea85",
             terminal_active,
             theme,
-            self.is_codex(),
+            self.is_default_shell(),
             weak.clone(),
             |app, window, cx| app.toggle_terminal(window, cx),
         ))
@@ -7823,7 +8620,7 @@ impl VelaApp {
             "eae1",
             changes_active,
             theme,
-            self.is_codex(),
+            self.is_default_shell(),
             weak.clone(),
             |app, _, cx| app.toggle_changes(cx),
         ))
@@ -7831,7 +8628,7 @@ impl VelaApp {
             "eb01",
             false,
             theme,
-            self.is_codex(),
+            self.is_default_shell(),
             weak.clone(),
             |app, window, cx| app.new_browser_tab(window, cx),
         ))
@@ -7839,7 +8636,7 @@ impl VelaApp {
         .child(settings_rail_tool(
             settings_active,
             theme,
-            self.is_codex(),
+            self.is_default_shell(),
             weak,
             |app, _, cx| {
                 if !app.settings_open {
@@ -7858,7 +8655,7 @@ impl VelaApp {
         .into_any_element()
     }
 
-    fn render_codex_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_default_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::default();
         let rail = self.render_rail(cx);
         let sidebar = self.render_sidebar(cx);
@@ -7872,7 +8669,7 @@ impl VelaApp {
             .flex()
             .bg(theme.top)
             .child(rail)
-            .child(codex_card(
+            .child(shell_card(
                 div()
                     .flex_1()
                     .min_w_0()
@@ -7923,12 +8720,12 @@ impl VelaApp {
                 .min_w_0()
                 .h_full()
                 .flex()
-                .when(!self.is_codex(), |root| root.gap(px(10.0)))
+                .when(!self.is_default_shell(), |root| root.gap(px(10.0)))
                 .child(body)
                 .into_any_element();
         }
-        let codex = self.is_codex();
-        // Codex is conversation-first: when no document/browser/diff/terminal
+        let default_shell = self.is_default_shell();
+        // Default is conversation-first: when no document/browser/diff/terminal
         // owns the workspace, the conversation fills the space beside the rail
         // and sidebar instead of leaving an empty editor column.
         if self.conversation_fills_workspace() {
@@ -7945,7 +8742,7 @@ impl VelaApp {
             };
             self.agent_mode = was_agent_mode;
             return div()
-                .debug_selector(|| "codex-conversation-root".into())
+                .debug_selector(|| "default-conversation-root".into())
                 .flex_1()
                 .min_w_0()
                 .h_full()
@@ -7959,7 +8756,7 @@ impl VelaApp {
         } else {
             div().into_any_element()
         };
-        let surface = if codex {
+        let surface = if default_shell {
             div()
                 .flex_1()
                 .min_h_0()
@@ -7997,7 +8794,6 @@ impl VelaApp {
             .h_full()
             .flex()
             .flex_col()
-            .when(self.tray.open, |column| column.gap(px(10.0)))
             .child(surface)
             .child(terminal);
         let agent = if self.agent_panel_open {
@@ -8010,7 +8806,7 @@ impl VelaApp {
             .min_w_0()
             .h_full()
             .flex()
-            .when(!codex, |row| row.gap(px(10.0)))
+            .when(!default_shell, |row| row.gap(px(10.0)))
             .child(editor_column)
             .child(agent)
             .into_any_element()
@@ -8090,6 +8886,55 @@ impl VelaApp {
         self.provider_usage_request = Some(request);
         self.provider_usage_loading = true;
         self.engine.load_provider_usage(request);
+        cx.notify();
+    }
+
+    fn refresh_mobile_status(&mut self, cx: &mut Context<Self>) {
+        if self.mobile_loading {
+            return;
+        }
+        self.file_request += 1;
+        let request = self.file_request;
+        self.mobile_request = Some(request);
+        self.mobile_loading = true;
+        self.engine.check_mobile(request);
+        cx.notify();
+    }
+
+    fn request_mobile_pairing(&mut self, cx: &mut Context<Self>) {
+        if self.mobile_pairing_creating {
+            return;
+        }
+        self.file_request += 1;
+        let request = self.file_request;
+        self.mobile_pairing_request = Some(request);
+        self.mobile_pairing_creating = true;
+        self.mobile_pairing_error = None;
+        self.mobile_pairing_copied = false;
+        self.engine.request_mobile_pairing(request);
+        cx.notify();
+    }
+
+    fn copy_mobile_pairing_link(&mut self, cx: &mut Context<Self>) {
+        let Some(pairing) = &self.mobile_pairing else {
+            return;
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+            pairing.connection_url.clone(),
+        ));
+        self.mobile_pairing_copied = true;
+        cx.notify();
+    }
+
+    fn check_app_update(&mut self, cx: &mut Context<Self>) {
+        if self.app_update_loading {
+            return;
+        }
+        self.file_request += 1;
+        let request = self.file_request;
+        self.app_update_request = Some(request);
+        self.app_update_loading = true;
+        self.engine.check_app_update(request);
         cx.notify();
     }
 
@@ -9756,7 +10601,7 @@ impl VelaApp {
     }
 
     fn conversation_fills_workspace(&self) -> bool {
-        self.is_codex()
+        self.is_default_shell()
             && self.active_document_key().is_none()
             && !self.browser_open
             && self.diff.is_none()
@@ -9766,7 +10611,7 @@ impl VelaApp {
 
     fn tiled_panel_width(&self, viewport: f32) -> f32 {
         if self.agent_mode {
-            let rail = if self.is_codex() { RAIL_WIDTH } else { 44.2 };
+            let rail = if self.is_default_shell() { RAIL_WIDTH } else { 44.2 };
             (viewport - rail).max(0.)
         } else if self.conversation_fills_workspace() {
             let sidebar = if self.sidebar_open { self.sidebar_width } else { 0. };
@@ -10067,7 +10912,7 @@ impl VelaApp {
                 .child(self.forms.clone())
                 .child(composer_column(self.render_composer(window, cx)))
                 .child(self.render_picker(cx))
-                .when(!self.is_codex() && (timer.is_some() || options.is_some()), |body| {
+                .when(!self.is_default_shell() && (timer.is_some() || options.is_some()), |body| {
                     let mut row = div()
                         .absolute()
                         .top_0()
@@ -10150,7 +10995,7 @@ impl VelaApp {
         if !self.agent_mode {
             panel = panel.w(px(self.agent_width));
         }
-        panel = if self.is_codex() {
+        panel = if self.is_default_shell() {
             panel.border_l_1().border_color(theme.border)
         } else {
             panel
@@ -10172,7 +11017,7 @@ impl VelaApp {
             .child(body)
             .when_some(usage_popup, |content, popup| content.child(popup))
             .into_any_element();
-        let panel = panel.child(if self.is_codex() {
+        let panel = panel.child(if self.is_default_shell() {
             content
         } else {
             RoundedSurface::new(content, px(PANEL_RADIUS - 1.)).into_any_element()
@@ -10209,20 +11054,23 @@ impl VelaApp {
     fn render_settings_nav(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::default();
         let mut nav = div()
-            .w(px(if self.is_codex() {
+            .id("settings-nav")
+            .w(px(if self.is_default_shell() {
                 self.sidebar_width - 1.
             } else {
                 self.sidebar_width
             }))
             .h_full()
             .flex_shrink_0()
-            .when(self.is_codex(), |nav| nav.border_r_1())
-            .when(!self.is_codex(), |nav| {
+            .when(self.is_default_shell(), |nav| nav.border_r_1())
+            .when(!self.is_default_shell(), |nav| {
                 nav.border_1().rounded(px(PANEL_RADIUS))
             })
             .border_color(theme.border)
             .bg(theme.panel)
             .overflow_hidden()
+            .role(Role::Navigation)
+            .aria_label("Settings sections")
             .flex()
             .flex_col()
             .child(
@@ -10312,15 +11160,15 @@ impl VelaApp {
         let theme = Theme::default();
         let hover = gpui::Rgba {
             a: 0.07,
-            ..if self.is_codex() {
+            ..if self.is_default_shell() {
                 theme.text
             } else {
                 theme.accent
             }
         };
-        let gap = if self.is_codex() { 10. } else { 12. };
+        let gap = if self.is_default_shell() { 10. } else { 12. };
         let visible_sidebar = self.settings_open || self.sidebar_open;
-        let workspace_left = if self.is_codex() {
+        let workspace_left = if self.is_default_shell() {
             RAIL_WIDTH + if visible_sidebar { self.sidebar_width } else { 0. }
         } else {
             10. + 44.2
@@ -10432,7 +11280,7 @@ impl VelaApp {
             .pr(px(12.))
             .gap(px(gap))
             .bg(theme.top)
-            .when(!self.is_codex(), |bar| {
+            .when(!self.is_default_shell(), |bar| {
                 bar.border_b_1().border_color(theme.border)
             })
             .child(
@@ -10483,7 +11331,7 @@ impl VelaApp {
                     .child(add)
                     .child(agent),
             )
-            .when(self.is_codex(), |bar| {
+            .when(self.is_default_shell(), |bar| {
                 bar.child(
                     div()
                         .absolute()
@@ -10506,6 +11354,7 @@ impl VelaApp {
         let session_list = self.render_session_rows(
             self.filtered_sessions.clone(),
             self.session_list.clone(),
+            session_sidebar::SessionBulkScope::Recents,
             cx,
         );
 
@@ -10516,7 +11365,7 @@ impl VelaApp {
         };
         let mut sidebar = div()
             .debug_selector(|| "sidebar-root".into())
-            .w(px(if self.is_codex() {
+            .w(px(if self.is_default_shell() {
                 self.sidebar_width - 1.
             } else {
                 self.sidebar_width
@@ -10527,7 +11376,7 @@ impl VelaApp {
             .overflow_hidden()
             .flex()
             .flex_col();
-        sidebar = if self.is_codex() {
+        sidebar = if self.is_default_shell() {
             sidebar.border_r_1().border_color(theme.border)
         } else {
             sidebar
@@ -10565,7 +11414,7 @@ impl VelaApp {
                             .debug_selector(|| "sidebar-brand".into())
                             .flex_1()
                             .text_size(px(18.0))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::BOLD)
                             .text_color(theme.text)
                             .child("Vela"),
                     )
@@ -10605,7 +11454,7 @@ impl VelaApp {
             )
             .child(body)
             .into_any_element();
-        let sidebar = sidebar.child(if self.is_codex() {
+        let sidebar = sidebar.child(if self.is_default_shell() {
             content
         } else {
             RoundedSurface::new(content, px(PANEL_RADIUS - 1.)).into_any_element()
@@ -10635,12 +11484,17 @@ impl VelaApp {
             .into_any_element()
     }
 
-    fn render_sessions_body(&self, cx: &mut Context<Self>, session_list: gpui::List) -> AnyElement {
+    fn render_sessions_body(
+        &self,
+        cx: &mut Context<Self>,
+        session_list: gpui::List,
+    ) -> AnyElement {
         let theme = Theme::default();
         let mut body = div().flex_1().min_h_0().w_full().flex().flex_col();
         if self.session_search_open {
             body = body.child(
                 div()
+                    .debug_selector(|| "session-filter".into())
                     .ml(px(8.))
                     .mr(px(6.))
                     .mt(px(2.))
@@ -10693,6 +11547,9 @@ impl VelaApp {
                     ),
             ),
         );
+        if self.session_bulk_selection.is_some() {
+            body = body.child(self.render_session_bulk_bar(cx));
+        }
         if !self.filtered_pinned_sessions.is_empty() {
             body = body
                 .child(
@@ -10703,10 +11560,18 @@ impl VelaApp {
                         .pr(px(6.))
                         .flex()
                         .items_center()
+                        .group("pinned-section")
                         .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.faint)
-                        .child("Pinned"),
+                        .child("Pinned")
+                        .child(div().flex_1())
+                        .child(self.render_session_bulk_button(
+                            session_sidebar::SessionBulkScope::Pinned,
+                            "pinned-section".into(),
+                            "pinned".into(),
+                            cx,
+                        )),
                 )
                 .child(
                     div()
@@ -10721,6 +11586,7 @@ impl VelaApp {
                         .child(self.render_session_rows(
                             self.filtered_pinned_sessions.clone(),
                             self.pinned_session_list.clone(),
+                            session_sidebar::SessionBulkScope::Pinned,
                             cx,
                         )),
                 );
@@ -10736,7 +11602,7 @@ impl VelaApp {
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .text_size(px(12.5))
+                .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.faint)
                 .id("session-projects-toggle")
@@ -10783,7 +11649,13 @@ impl VelaApp {
                             cx.stop_propagation();
                             this.choose_saved_workspace(cx);
                         })),
-                ),
+                )
+                .child(self.render_session_bulk_button(
+                    session_sidebar::SessionBulkScope::AllProjects,
+                    "projects-section".into(),
+                    "projects".into(),
+                    cx,
+                )),
         );
         if self.session_projects_open && !self.settings.workspaces.is_empty() {
             body = body.child(self.render_workspaces(cx));
@@ -10797,11 +11669,12 @@ impl VelaApp {
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .text_size(px(12.5))
+                .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.faint)
                 .id("session-recents-toggle")
                 .debug_selector(|| "session-recents-toggle".into())
+                .group("recents-section")
                 .role(Role::Button)
                 .aria_label(if self.session_recents_open {
                     "Collapse Recents"
@@ -10827,7 +11700,14 @@ impl VelaApp {
                         } else {
                             "›"
                         }),
-                ),
+                )
+                .child(div().flex_1())
+                .child(self.render_session_bulk_button(
+                    session_sidebar::SessionBulkScope::Recents,
+                    "recents-section".into(),
+                    "recents".into(),
+                    cx,
+                )),
         );
         body.child(
             div()
@@ -10840,17 +11720,8 @@ impl VelaApp {
                 .pb(px(8.0))
                 .flex()
                 .flex_col()
-                .when(self.session_recents_open, |body| {
-                    if self.filtered_sessions.is_empty() {
-                        body.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme.faint)
-                                .child("No sessions yet."),
-                        )
-                    } else {
-                        body.child(session_list)
-                    }
+                .when(self.session_recents_open && !self.filtered_sessions.is_empty(), |body| {
+                    body.child(session_list)
                 }),
         )
         .into_any_element()
@@ -11285,11 +12156,11 @@ impl VelaApp {
     }
 
     fn render_transcript(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.transcript_ui.user_text_session.as_deref() != self.active_id.as_deref() {
-            self.transcript_ui.user_text_selection = None;
-            self.transcript_ui.user_message_segments.clear();
-            self.transcript_ui.user_message_images.clear();
-            self.transcript_ui.user_text_session = self.active_id.clone();
+        if self.transcript_ui.text_session.as_deref() != self.active_id.as_deref() {
+            self.transcript_ui.text_selection = None;
+            self.transcript_ui.selection_segments.clear();
+            self.transcript_ui.selection_images.clear();
+            self.transcript_ui.text_session = self.active_id.clone();
         }
         if self.active_id.is_none() {
             return self.render_empty_transcript();
@@ -11369,7 +12240,7 @@ impl VelaApp {
                 |column| {
                     // With no rendered timeline the reference's :has(light
                     // timeline) selector leaves the original station visible.
-                    let width = ((AGENT_WIDTH - if self.is_codex() { 1. } else { 2. }) * 0.6)
+                    let width = ((AGENT_WIDTH - if self.is_default_shell() { 1. } else { 2. }) * 0.6)
                         .clamp(150., 240.);
                     column.child(
                         div()
@@ -11676,10 +12547,10 @@ impl VelaApp {
         let mut first_tabs = self.render_terminal_tabs(active, cx);
         let remaining_tabs = first_tabs.split_off(first_tabs.len().min(1));
         let panel = div()
-            .h(px((self.tray.height - 5.).max(0.)))
+            .h(px(self.tray.height))
             .w_full()
             .flex_shrink_0()
-            .rounded(px(PANEL_RADIUS))
+            .rounded_t(px(PANEL_RADIUS))
             .border_1()
             .border_color(theme.border)
             .bg(theme.editor)
@@ -11809,17 +12680,22 @@ impl VelaApp {
             .h(px(self.tray.height))
             .w_full()
             .flex_shrink_0()
+            .relative()
             .overflow_hidden()
+            .bg(theme.editor)
             .flex()
             .flex_col()
+            .child(panel)
             .child(
                 div()
                     .id("terminal-resize-divider")
                     .role(Role::Group)
                     .aria_label("Resize terminal panel")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
                     .h(px(5.))
-                    .w_full()
-                    .flex_shrink_0()
                     .cursor(gpui::CursorStyle::ResizeRow)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -11831,7 +12707,6 @@ impl VelaApp {
                         }),
                     ),
             )
-            .child(panel)
             .into_any_element()
     }
 
@@ -12318,37 +13193,163 @@ impl VelaApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::default();
+        let workspace = key
+            .as_ref()
+            .map(|key| key.workspace.clone())
+            .unwrap_or_else(|| self.document_workspace());
+        let is_active = self.active_editor_group(&workspace) == index;
+        let activation_key = key.clone();
         let body = match key {
             Some(key) => {
+                let workspace_name = std::path::Path::new(&key.directory)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let path = self.render_editor_path(
+                    &workspace_name,
+                    &key.rel,
+                    true,
+                    &format!("editor-breadcrumb-pane-{index}"),
+                );
                 let editor = self.editor_view(key, cx);
-                div().size_full().child(editor).into_any_element()
+                let mut actions = div().flex().items_center().gap(px(2.));
+                if index == 0 {
+                    actions = actions.child(
+                        div()
+                            .id(SharedString::from(format!("editor-group-split-{index}")))
+                            .role(Role::Button)
+                            .aria_label("Split editor right")
+                            .size(px(24.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(theme.dim)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.selected).text_color(theme.text))
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.add_editor_group(window, cx);
+                            }))
+                            .child(crate::icons::inherited_glyph("split-editor", 16.)),
+                    );
+                }
+                if index > 0 {
+                    actions = actions.child(
+                        div()
+                            .id(SharedString::from(format!("editor-group-close-{index}")))
+                            .debug_selector({
+                                let selector = format!("editor-group-close-{index}");
+                                move || selector.clone()
+                            })
+                            .role(Role::Button)
+                            .aria_label(format!("Close editor group {}", index + 1))
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .text_size(px(12.))
+                            .text_color(theme.faint)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.selected).text_color(theme.text))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.close_editor_group(index - 1, cx);
+                            }))
+                            .child("×"),
+                    );
+                }
+                div()
+                    .size_full()
+                    .bg(theme.editor)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(40.))
+                            .flex_shrink_0()
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .when(is_active, |header| header.bg(theme.selected))
+                            .child(path)
+                            .child(div().flex_1())
+                            .child(actions),
+                    )
+                    .child(div().flex_1().min_h_0().child(editor))
+                    .into_any_element()
             }
-            None => div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .bg(theme.editor)
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.dim)
-                        .child("Empty editor group"),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(theme.faint)
-                        .child("Open a file from the Explorer to show it here."),
-                )
-                .into_any_element(),
+            None => {
+                let mut header = div()
+                    .h(px(40.))
+                    .flex_shrink_0()
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(div().flex_1());
+                if index > 0 {
+                    header = header.child(
+                        div()
+                            .id(SharedString::from(format!("editor-group-close-{index}")))
+                            .debug_selector({
+                                let selector = format!("editor-group-close-{index}");
+                                move || selector.clone()
+                            })
+                            .role(Role::Button)
+                            .aria_label(format!("Close editor group {}", index + 1))
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .text_size(px(12.))
+                            .text_color(theme.faint)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.selected).text_color(theme.text))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.close_editor_group(index - 1, cx);
+                            }))
+                            .child("×"),
+                    );
+                }
+                div()
+                    .size_full()
+                    .bg(theme.editor)
+                    .flex()
+                    .flex_col()
+                    .child(header)
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.dim)
+                                    .child("Empty editor group"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme.faint)
+                                    .child("Open a file from the Explorer to show it here."),
+                            ),
+                    )
+                    .into_any_element()
+            }
         };
         let group_id = format!("editor-group-{index}");
         let selector = group_id.clone();
-        let mut pane = div()
+        let pane = div()
             .id(SharedString::from(group_id))
             .debug_selector(move || selector.clone())
             .role(Role::Group)
@@ -12367,36 +13368,13 @@ impl VelaApp {
             .on_drop(cx.listener(move |app, drag: &tabs::DraggedEditorTab, window, cx| {
                 app.move_document_to_editor_group(drag.key.clone(), index, window, cx);
             }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |app, _, window, cx| {
+                    app.activate_editor_group(index, activation_key.clone(), window, cx);
+                }),
+            )
             .child(body);
-        if index > 0 {
-            let close_index = index - 1;
-            let close_id = format!("editor-group-close-{index}");
-            let close_selector = close_id.clone();
-            pane = pane.child(
-                div()
-                    .id(SharedString::from(close_id))
-                    .debug_selector(move || close_selector.clone())
-                    .role(Role::Button)
-                    .aria_label(format!("Close editor group {}", index + 1))
-                    .absolute()
-                    .top(px(6.))
-                    .right(px(8.))
-                    .size(px(18.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(4.))
-                    .bg(theme.panel)
-                    .text_size(px(12.))
-                    .text_color(theme.faint)
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme.selected).text_color(theme.text))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.close_editor_group(close_index, cx);
-                    }))
-                    .child("×"),
-            );
-        }
         pane.into_any_element()
     }
 
@@ -12420,34 +13398,20 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
     }
 }
 
-    fn render_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        self.reconcile_editor_groups();
+    fn render_editor_path(
+        &self,
+        workspace_name: &str,
+        rel: &str,
+        compact: bool,
+        id: &str,
+    ) -> AnyElement {
         let theme = Theme::default();
-        let workspace_name = self
-            .active_id
-            .as_ref()
-            .and_then(|id| self.engine.view(id))
-            .and_then(|view| {
-                std::path::Path::new(&view.summary().directory)
-                    .file_name()
-                    .map(|name| name.to_string_lossy().to_string())
-            })
-            .unwrap_or_default();
-        let workspace = self.document_workspace();
-        let documents = self.documents.borrow();
-        let Some(key) = documents.active_key(&workspace) else {
-            return div().into_any_element();
-        };
-        let rel = key.rel.clone();
-        let Some(editor) = documents.get(key) else {
-            return div().flex_1().child("Loading file…").into_any_element();
-        };
-        let dirty = editor.dirty();
-        let conflict = editor.conflict.clone();
-        let has_conflict = conflict.is_some();
-        let deleted = editor.deleted;
         let mut path = div()
-            .id("editor-breadcrumb-path")
+            .id(SharedString::from(format!("{id}-path")))
+            .debug_selector({
+                let selector = id.to_owned();
+                move || selector.clone()
+            })
             .h(px(30.))
             .min_w_0()
             .px(px(16.))
@@ -12461,16 +13425,23 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
             .overflow_hidden()
             .role(gpui::Role::Group)
             .aria_label("File path");
-        let compact = f32::from(window.viewport_size().width) < 900.;
-        let segments = Self::breadcrumb_segments(&workspace_name, &rel, compact);
+        let segments = Self::breadcrumb_segments(workspace_name, rel, compact);
         for (index, segment) in segments.iter().enumerate() {
             if index > 0 {
                 path = path.child(
                     div()
+                        .debug_selector({
+                            let selector = format!("breadcrumb-chevron-{index}");
+                            move || selector.clone()
+                        })
                         .size(px(16.))
                         .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .font_family("codicon")
                         .text_size(px(16.))
+                        .line_height(px(16.))
                         .text_color(theme.faint)
                         .child(icon("eab6")),
                 );
@@ -12501,6 +13472,37 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                     .child(SharedString::from(segment.clone())),
             );
         }
+        path.into_any_element()
+    }
+
+    fn render_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.reconcile_editor_groups();
+        let theme = Theme::default();
+        let workspace_name = self
+            .active_id
+            .as_ref()
+            .and_then(|id| self.engine.view(id))
+            .and_then(|view| {
+                std::path::Path::new(&view.summary().directory)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+            })
+            .unwrap_or_default();
+        let workspace = self.document_workspace();
+        let documents = self.documents.borrow();
+        let Some(key) = documents.active_key(&workspace) else {
+            return div().into_any_element();
+        };
+        let rel = key.rel.clone();
+        let Some(editor) = documents.get(key) else {
+            return div().flex_1().child("Loading file…").into_any_element();
+        };
+        let dirty = editor.dirty();
+        let conflict = editor.conflict.clone();
+        let has_conflict = conflict.is_some();
+        let deleted = editor.deleted;
+        let compact = f32::from(window.viewport_size().width) < 900.;
+        let path = self.render_editor_path(&workspace_name, &rel, compact, "editor-breadcrumb");
         let can_save = dirty && conflict.is_none();
         let (cursor_line, cursor_col) = editor.line_col();
         let key = key.clone();
@@ -12541,6 +13543,12 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                     div()
                         .id(SharedString::from(id))
                         .debug_selector(move || selector.clone())
+                        .role(Role::Group)
+                        .aria_label(match index {
+                            0 => "Primary editor".to_owned(),
+                            1 => "Secondary editor".to_owned(),
+                            other => format!("Editor group {}", other + 1),
+                        })
                         .absolute()
                         .left(relative(cell.left / 100.))
                         .top(relative(cell.top / 100.))
@@ -12633,6 +13641,29 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                         theme.border
                     })
                     .cursor(CursorStyle::ResizeColumn)
+                    .role(Role::Splitter)
+                    .aria_label("Resize editor columns")
+                    .aria_orientation(gpui::Orientation::Vertical)
+                    .aria_numeric_value(f64::from(fraction_x) * 100.)
+                    .aria_numeric_value_step(5.)
+                    .tab_index(0)
+                    .on_key_down(cx.listener(|app, event: &KeyDownEvent, _, cx| {
+                        let Some(extent) = app
+                            .editor_group_bounds
+                            .map(|bounds| f32::from(bounds.size.width))
+                        else {
+                            return;
+                        };
+                        let delta = match event.keystroke.key.as_str() {
+                            "left" => -0.05 * extent,
+                            "right" => 0.05 * extent,
+                            _ => return,
+                        };
+                        app.editor_group_fraction_x =
+                            resized_split_fraction(app.editor_group_fraction_x, delta, extent);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|app, event: &MouseDownEvent, _, cx| {
@@ -12662,6 +13693,29 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                             theme.border
                         })
                         .cursor(CursorStyle::ResizeRow)
+                        .role(Role::Splitter)
+                        .aria_label("Resize editor rows")
+                        .aria_orientation(gpui::Orientation::Horizontal)
+                        .aria_numeric_value(f64::from(fraction_y) * 100.)
+                        .aria_numeric_value_step(5.)
+                        .tab_index(0)
+                        .on_key_down(cx.listener(|app, event: &KeyDownEvent, _, cx| {
+                            let Some(extent) = app
+                                .editor_group_bounds
+                                .map(|bounds| f32::from(bounds.size.height))
+                            else {
+                                return;
+                            };
+                            let delta = match event.keystroke.key.as_str() {
+                                "up" => -0.05 * extent,
+                                "down" => 0.05 * extent,
+                                _ => return,
+                            };
+                            app.editor_group_fraction_y =
+                                resized_split_fraction(app.editor_group_fraction_y, delta, extent);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|app, event: &MouseDownEvent, _, cx| {
@@ -12696,7 +13750,8 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
             .relative()
             .flex()
             .flex_col()
-            .child(
+            .when(group_count == 1, |root| {
+                root.child(
                 div()
                     .h(px(52.))
                     .flex_shrink_0()
@@ -12739,12 +13794,11 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                             } else {
                                 "Split editor right"
                             })
-                            .h(px(24.))
-                            .px(px(8.))
+                            .size(px(24.))
                             .rounded(px(6.))
                             .flex()
                             .items_center()
-                            .text_size(px(10.5))
+                            .justify_center()
                             .text_color(if at_limit { theme.faint } else { theme.dim })
                             .opacity(if at_limit { 0.5 } else { 1.0 });
                         if !at_limit {
@@ -12755,11 +13809,9 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                                     app.add_editor_group(window, cx)
                                 }));
                         }
-                        controls = controls.child(split.child(if at_limit {
-                            "Split (4 max)"
-                        } else {
-                            "Split"
-                        }));
+                        controls = controls.child(
+                            split.child(crate::icons::inherited_glyph("split-editor", 16.)),
+                        );
                         if group_count > 1 {
                             controls = controls.child(
                                 div()
@@ -12858,7 +13910,8 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                                 .size_full(),
                             ),
                     ),
-            )
+                )
+            })
             .when(deleted, |root| {
                 root.child(
                     div()
@@ -13295,7 +14348,7 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
             body,
             padding,
             self.settings_scroll.clone(),
-            self.is_codex(),
+            self.is_default_shell(),
         )
     }
 
@@ -13567,6 +14620,24 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                 self.engine.load_providers(request, session);
             }
         }
+        if self.settings_section == SettingsSection::Mobile {
+            if self.mobile_status.is_none()
+                && !self.mobile_loading
+                && self.mobile_request.is_none()
+            {
+                self.refresh_mobile_status(cx);
+            }
+        } else {
+            self.mobile_status = None;
+            self.mobile_request = None;
+            self.mobile_loading = false;
+            self.mobile_pairing = None;
+            self.mobile_pairing_error = None;
+            self.mobile_pairing_request = None;
+            self.mobile_pairing_creating = false;
+            self.mobile_pairing_copied = false;
+            self.mobile_pairing_tick = false;
+        }
         match self.settings_section {
             SettingsSection::Appearance => {
                 let theme = Theme::default();
@@ -13607,6 +14678,90 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
 
     fn render_settings_about(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::default();
+        let checking = self.app_update_loading;
+        let label = if checking { "Checking…" } else { "Check for updates" };
+        let button = div()
+            .id("app-update-check")
+            .debug_selector(|| "app-update-check".into())
+            .role(Role::Button)
+            .aria_label(label)
+            .flex_shrink_0()
+            .px(px(12.))
+            .py(px(7.))
+            .border_1()
+            .border_color(theme.border_strong)
+            .rounded(px(999.))
+            .bg(theme.inset)
+            .text_size(px(10.5))
+            .text_color(if checking { theme.faint } else { theme.text })
+            .when(!checking, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(theme.accent).border_color(theme.accent))
+            })
+            .when(checking, |button| button.opacity(0.5))
+            .on_click(cx.listener(|this, _, _, cx| this.check_app_update(cx)))
+            .child(label);
+        let control = crate::scroll::focus_control(
+            "app-update-check",
+            self.settings_scroll.clone(),
+            !checking,
+            button,
+        );
+        let mut updates = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(settings_list(setting_row(
+                "GitHub Releases",
+                "Check the latest published release for a newer Vela build. Signed download and install ship with the packaged app.",
+                control,
+            )));
+        if let Some(status) = self.app_update.clone() {
+            let color = match status.state {
+                vela_engine::AppUpdateState::Blocked => theme.red,
+                vela_engine::AppUpdateState::Available => theme.green,
+                _ => theme.dim,
+            };
+            let feedback = app_update_feedback(&status);
+            let mut line = div()
+                .id("app-update-feedback")
+                .debug_selector(|| "app-update-feedback".into())
+                .mt(px(12.))
+                .mx(px(2.))
+                .text_size(px(11.))
+                .line_height(gpui::relative(1.5))
+                .text_color(color)
+                .whitespace_normal()
+                .role(gpui::Role::Status)
+                .aria_label(feedback.clone())
+                .child(feedback);
+            if status.state == vela_engine::AppUpdateState::Available {
+                let release = status.release_url.clone();
+                line = line.child(
+                    div()
+                        .id("app-update-release")
+                        .debug_selector(|| "app-update-release".into())
+                        .role(Role::Button)
+                        .aria_label("Open the GitHub release")
+                        .mt(px(4.))
+                        .text_size(px(11.))
+                        .text_color(theme.accent)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            if let Some(url) = release
+                                .as_deref()
+                                .and_then(vela_browser::safe_external_url)
+                            {
+                                cx.open_url(&url);
+                            }
+                        }))
+                        .child("Open GitHub release"),
+                );
+            }
+            updates = updates.child(line);
+        }
         let body = div().w_full().min_w_0().flex().flex_col()
             .child(div().w_full().min_w_0().p(px(26.)).rounded(px(12.)).border_1()
                 .border_color(theme.border).bg(theme.panel).flex().items_center().gap(px(24.))
@@ -13618,9 +14773,7 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                     .child(div().text_size(px(13.)).text_color(theme.faint)
                         .child("A native desktop cockpit for coding agents."))))
             .child(settings_group_title("APP UPDATES"))
-            .child(settings_list(setting_row("Development build",
-                "GitHub app updates are disabled here. Develop and test this local checkout; source edits do not update the installed app through the release updater.",
-                div().w(px(80.)).flex_shrink_0().whitespace_normal().text_size(px(10.5)).text_color(theme.faint).child("Updater disabled"))));
+            .child(updates);
         self.render_settings_body(
             "About",
             "Version and product information for this installation.",
@@ -13826,6 +14979,165 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                     .text_color(theme.faint)
                     .child("The code includes this Mac's reachable network address and a relay route when available. For manual setup, use an address the phone can reach—never localhost."),
             );
+        let status = self.mobile_status.clone();
+        let loading = self.mobile_loading;
+        let label = mobile_status_label(status.as_ref(), loading);
+        let dot = match status.as_ref().map(|status| status.state) {
+            Some(vela_engine::MobileState::Ready) => theme.green,
+            Some(vela_engine::MobileState::Offline)
+            | Some(vela_engine::MobileState::SetupRequired) => theme.red,
+            _ => theme.faint,
+        };
+        let check = div()
+            .id("mobile-check-again")
+            .debug_selector(|| "mobile-check-again".into())
+            .role(Role::Button)
+            .aria_label("Check mobile server again")
+            .h(px(28.0))
+            .w_full()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(10.5))
+            .text_color(theme.text)
+            .cursor_pointer()
+            .hover(|style| style.border_color(theme.accent).text_color(theme.accent))
+            .on_click(cx.listener(|this, _, _, cx| this.refresh_mobile_status(cx)))
+            .child("Check again");
+        let show_check = !loading
+            && !status
+                .as_ref()
+                .is_some_and(|status| status.state == vela_engine::MobileState::Ready);
+        let ready = !loading
+            && status
+                .as_ref()
+                .is_some_and(|status| status.state == vela_engine::MobileState::Ready);
+        let pairing = self.mobile_pairing.clone();
+        let creating = self.mobile_pairing_creating;
+        let copied = self.mobile_pairing_copied;
+        let pairing_error = self.mobile_pairing_error.clone();
+        let expired = pairing
+            .as_ref()
+            .is_some_and(|pairing| utc_epoch(&pairing.expires_at).is_some_and(|expires| expires <= now_epoch()));
+        let middle = if let Some(pairing) = &pairing {
+            if expired {
+                div()
+                    .flex_1()
+                    .min_h(px(150.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("mobile-pairing-expired")
+                            .debug_selector(|| "mobile-pairing-expired".into())
+                            .role(Role::Status)
+                            .text_center()
+                            .whitespace_normal()
+                            .text_size(px(10.5))
+                            .line_height(px(16.0))
+                            .text_color(theme.faint)
+                            .child("This code expired. Generate a new one to pair your phone."),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(mobile_qr::render(&pairing.connection_url, 190., theme.text))
+                    .child(
+                        div()
+                            .text_center()
+                            .text_size(px(10.0))
+                            .text_color(theme.faint)
+                            .child(format!(
+                                "One use · {} · {}",
+                                pairing.server_label,
+                                pairing_remaining(&pairing.expires_at, now_epoch())
+                            )),
+                    )
+                    .into_any_element()
+            }
+        } else {
+            div()
+                .flex_1()
+                .min_h(px(150.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(54.0))
+                        .font_family(theme::FONT_MONO)
+                        .text_color(theme.accent_soft)
+                        .child("⌜     ⌝\n       \n⌞     ⌟"),
+                )
+                .child(
+                    div()
+                        .text_center()
+                        .text_size(px(10.0))
+                        .text_color(theme.faint)
+                        .child("Your pairing code will appear here."),
+                )
+                .into_any_element()
+        };
+        let copy = div()
+            .id("mobile-copy-link")
+            .debug_selector(|| "mobile-copy-link".into())
+            .role(Role::Button)
+            .aria_label("Copy pairing link")
+            .h(px(28.0))
+            .w_full()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(10.5))
+            .text_color(theme.text)
+            .cursor_pointer()
+            .hover(|style| style.border_color(theme.accent).text_color(theme.accent))
+            .on_click(cx.listener(|this, _, _, cx| this.copy_mobile_pairing_link(cx)))
+            .child(if copied { "Copied" } else { "Copy pairing link" });
+        let generate_label = if creating {
+            "Creating secure code…"
+        } else if pairing.is_some() {
+            "Generate a new pairing QR"
+        } else {
+            "Generate pairing QR"
+        };
+        let generate = div()
+            .id("mobile-generate")
+            .debug_selector(|| "mobile-generate".into())
+            .role(Role::Button)
+            .aria_label("Generate pairing QR")
+            .h(px(34.0))
+            .w_full()
+            .rounded(px(8.0))
+            .bg(theme.accent)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.bg)
+            .when(ready && !creating, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.9))
+                    .on_click(cx.listener(|this, _, _, cx| this.request_mobile_pairing(cx)))
+            })
+            .when(!ready || creating, |button| button.opacity(0.5))
+            .child(generate_label);
         let right = div()
             .w(px(390.0))
             .flex_shrink_0()
@@ -13855,56 +15167,45 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
             )
             .child(
                 div()
+                    .id("mobile-status")
+                    .debug_selector(|| "mobile-status".into())
                     .flex()
                     .items_center()
                     .gap(px(5.0))
                     .text_size(px(10.0))
                     .text_color(theme.dim)
-                    .child(div().size(px(5.0)).rounded(px(2.5)).bg(theme.green))
-                    .child("Ready to pair"),
+                    .child(div().size(px(5.0)).rounded(px(2.5)).bg(dot))
+                    .child(label),
             )
             .child(div().h(px(1.0)).w_full().bg(theme.border).my(px(4.0)))
+            .child(middle)
+            .when_some(pairing_error, |card, error| {
+                card.child(
+                    div()
+                        .id("mobile-pairing-error")
+                        .debug_selector(|| "mobile-pairing-error".into())
+                        .role(Role::Alert)
+                        .whitespace_normal()
+                        .text_size(px(10.0))
+                        .line_height(px(15.0))
+                        .text_color(theme.red)
+                        .child(error),
+                )
+            })
+            .when(pairing.is_some() && !expired, |card| card.child(copy))
             .child(
                 div()
-                    .flex_1()
-                    .min_h(px(150.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(54.0))
-                    .font_family(theme::FONT_MONO)
-                    .text_color(theme.accent_soft)
-                    .child("⌜     ⌝\n       \n⌞     ⌟"),
-            )
-            .child(
-                div()
-                    .text_center()
-                    .text_size(px(10.0))
-                    .text_color(theme.faint)
-                    .child("Your pairing code will appear here."),
-            )
-            .child(
-                div()
+                    .id("mobile-status-copy")
+                    .debug_selector(|| "mobile-status-copy".into())
+                    .role(Role::Status)
+                    .aria_label(mobile_status_description(status.as_ref(), loading))
                     .text_size(px(10.0))
                     .line_height(px(15.0))
                     .text_color(theme.faint)
-                    .child("The desktop companion server is running. Generate a one-time code for your phone."),
+                    .child(mobile_status_description(status.as_ref(), loading)),
             )
-            .child(
-                div()
-                    .id("generate-pairing")
-                    .h(px(34.0))
-                    .w_full()
-                    .rounded(px(8.0))
-                    .bg(theme.accent)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.bg)
-                    .child("Generate pairing QR"),
-            );
+            .when(show_check, |card| card.child(check))
+            .child(generate);
         let body = div()
             .w_full()
             .flex()
@@ -13928,7 +15229,7 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
     ) -> AnyElement {
         let theme = Theme::default();
         let padding = (f32::from(window.viewport_size().width) * 0.04).clamp(20., 48.);
-        let hover = if self.ui_shell == UiShell::Codex {
+        let hover = if self.ui_shell == UiShell::Default {
             theme.text
         } else {
             theme.accent
@@ -14224,61 +15525,73 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                 div()
                     .w_full()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(16.))
+                    .flex_col()
+                    .gap(px(20.))
                     .pb(px(24.))
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
                         div()
+                            .w_full()
                             .flex()
-                            .flex_col()
-                            .gap(px(5.))
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap(px(12.))
                             .child(
                                 div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Interface"),
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Interface"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(theme.dim)
+                                            .line_height(px(18.))
+                                            .child("Choose your workspace layout."),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.))
-                                    .text_color(theme.dim)
-                                    .line_height(px(18.))
-                                    .child("Choose your workspace layout."),
+                                    .h(px(38.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(9.))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.inset)
+                                    .p(px(2.))
+                                    .child(shell_choice(
+                                        UiShell::Default,
+                                        "Default",
+                                        "shell-default",
+                                    ))
+                                    .child(shell_choice(
+                                        UiShell::Classic,
+                                        "Classic",
+                                        "shell-classic",
+                                    )),
                             ),
                     )
                     .child(
                         div()
-                            .h(px(38.))
+                            .w_full()
                             .flex()
-                            .items_center()
-                            .rounded(px(9.))
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.inset)
-                            .p(px(2.))
-                            .child(shell_choice(
-                                UiShell::Codex,
-                                "Codex interface",
-                                "shell-codex",
-                            ))
-                            .child(shell_choice(
-                                UiShell::Classic,
-                                "Classic interface",
-                                "shell-classic",
-                            )),
-                    )
-                    .child(
-                        div()
-                            .ml_auto()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
+                            .items_start()
+                            .justify_between()
+                            .gap(px(16.))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.))
@@ -14289,14 +15602,20 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                                             .child("Experimental art"),
                                     )
                                     .child(
-                                        div().text_size(px(11.)).text_color(theme.dim).child(
-                                            "Show optional artwork in the empty agent panel.",
-                                        ),
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(theme.dim)
+                                            .line_height(px(16.))
+                                            .whitespace_normal()
+                                            .child(
+                                                "Show optional artwork in the empty agent panel.",
+                                            ),
                                     ),
                             )
                             .child(
                                 div()
                                     .id("experimental-art")
+                                    .debug_selector(|| "experimental-art".into())
                                     .role(gpui::Role::Switch)
                                     .aria_label("Experimental art")
                                     .aria_toggled(if art {
@@ -14588,6 +15907,7 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
 
 impl Render for VelaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::startup::mark_first_render();
         self.apply_pending_editor_jump(window, cx);
         self.advance_workspace_closes(cx);
         self.synchronize_terminal_workspace(cx);
@@ -14655,7 +15975,7 @@ impl Render for VelaApp {
         if let Some(anchor) = self.picker_anchors.take_pending() {
             if self.settings_open {
                 window.focus(&self.settings_model_focus, cx);
-            } else if self.agent_panel_open {
+            } else {
                 window.focus(&anchor, cx);
             }
         }
@@ -14726,8 +16046,8 @@ impl Render for VelaApp {
                 };
             } else if action == "classic" {
                 self.set_shell(UiShell::Classic, cx);
-            } else if action == "codex" {
-                self.set_shell(UiShell::Codex, cx);
+            } else if action == "default" {
+                self.set_shell(UiShell::Default, cx);
             } else if action == "picker" {
                 self.open_model_picker(cx);
             } else if action == "changes" {
@@ -14763,7 +16083,7 @@ impl Render for VelaApp {
         let body = if self.settings_open {
             let settings = self.render_settings(window, cx);
             let nav = self.render_settings_nav(cx);
-            crate::settings::shell(rail, nav, settings, self.is_codex())
+            crate::settings::shell(rail, nav, settings, self.is_default_shell())
         } else if self.agent_mode {
             let rail = self.render_rail(cx);
             let workspace = self.render_workspace(window, cx);
@@ -14776,9 +16096,9 @@ impl Render for VelaApp {
                 .child(rail)
                 .child(workspace)
                 .into_any_element()
-        } else if self.is_codex() {
+        } else if self.is_default_shell() {
             if self.sidebar_open {
-                self.render_codex_shell(window, cx)
+                self.render_default_shell(window, cx)
             } else {
                 let rail = self.render_rail(cx);
                 let workspace = self.render_workspace(window, cx);
@@ -14788,7 +16108,7 @@ impl Render for VelaApp {
                     .flex()
                     .bg(theme.top)
                     .child(rail)
-                    .child(codex_card(
+                    .child(shell_card(
                         div().flex_1().min_w_0().h_full().flex().child(workspace),
                     ))
                     .into_any_element()
@@ -14810,6 +16130,10 @@ impl Render for VelaApp {
         let connection_recovery = self.render_connection_recovery(cx);
         #[cfg(feature = "transcript-bench")]
         transcript_native_bench::record_rendered_revision(self, cx);
+        // ---- performance harness signpost: records the rendered revision.
+        #[cfg(feature = "perf-bench")]
+        perf_bench::record_render(self, cx);
+        // ---- end performance harness signpost
         div()
             .size_full()
             .relative()
@@ -14829,7 +16153,41 @@ impl Render for VelaApp {
             .on_action(cx.listener(|_, _: &crate::input::ZoomWindow, window, _| {
                 window.zoom_window();
             }))
+            .on_action(cx.listener(|this, _: &crate::input::ZoomIn, _, cx| {
+                if this.browser_open {
+                    let active = this.browser_active;
+                    let zoom = this
+                        .browser_tabs
+                        .get(active)
+                        .map(|tab| tab.zoom)
+                        .unwrap_or(1.0);
+                    this.set_browser_zoom(active, zoom + 0.1, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::input::ZoomOut, _, cx| {
+                if this.browser_open {
+                    let active = this.browser_active;
+                    let zoom = this
+                        .browser_tabs
+                        .get(active)
+                        .map(|tab| tab.zoom)
+                        .unwrap_or(1.0);
+                    this.set_browser_zoom(active, zoom - 0.1, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::input::ActualSize, _, cx| {
+                if this.browser_open {
+                    this.set_browser_zoom(this.browser_active, 1.0, cx);
+                }
+            }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && this.picker.is_some() {
+                    this.picker = None;
+                    this.picker_anchors.pending = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if this.picker_anchors.keyboard.key_down() {
                     cx.notify();
                 }
@@ -14898,7 +16256,7 @@ impl Render for VelaApp {
             .flex_col()
             .child(titlebar)
             .child(connection_recovery)
-            .child(if self.is_codex() {
+            .child(if self.is_default_shell() {
                 div()
                     .flex_1()
                     .min_h_0()
@@ -14920,6 +16278,7 @@ impl Render for VelaApp {
             .child(self.render_tab_overflow(window, cx))
             .child(self.render_saved_workspace_menu(window, cx))
             .child(self.render_session_context_menu(window, cx))
+            .child(self.render_session_bulk_menu(window, cx))
             .child(self.render_explorer_menu(window, cx))
             .child(self.toasts.clone())
             .child(self.render_recovery_notice(cx))
@@ -15678,7 +17037,7 @@ fn browser_button(
 fn settings_rail_tool(
     active: bool,
     theme: Theme,
-    codex: bool,
+    default_shell: bool,
     weak: gpui::WeakEntity<VelaApp>,
     action: impl Fn(&mut VelaApp, &mut Window, &mut Context<VelaApp>) + 'static,
 ) -> AnyElement {
@@ -15708,7 +17067,7 @@ fn settings_rail_tool(
         .line_height(gpui::relative(1.))
         .font_family("codicon")
         .text_color(if active {
-            if codex { theme.text } else { theme.accent }
+            if default_shell { theme.text } else { theme.accent }
         } else {
             theme.dim
         })
@@ -15716,9 +17075,9 @@ fn settings_rail_tool(
             style
                 .bg(gpui::Rgba {
                     a: 0.07,
-                    ..if codex { theme.text } else { theme.accent }
+                    ..if default_shell { theme.text } else { theme.accent }
                 })
-                .text_color(if codex { theme.text } else { theme.accent })
+                .text_color(if default_shell { theme.text } else { theme.accent })
         })
         .on_click(move |_, window, cx| {
             let _ = weak.update(cx, |app, cx| action(app, window, cx));
@@ -15731,7 +17090,7 @@ fn rail_tool(
     icon_code: &'static str,
     active: bool,
     theme: Theme,
-    codex: bool,
+    default_shell: bool,
     weak: gpui::WeakEntity<VelaApp>,
     action: impl Fn(&mut VelaApp, &mut Window, &mut Context<VelaApp>) + 'static,
 ) -> AnyElement {
@@ -15771,7 +17130,7 @@ fn rail_tool(
         .line_height(gpui::relative(1.))
         .font_family("codicon")
         .text_color(if active {
-            if codex { theme.text } else { theme.accent }
+            if default_shell { theme.text } else { theme.accent }
         } else {
             theme.dim
         })
@@ -15779,9 +17138,9 @@ fn rail_tool(
             style
                 .bg(gpui::Rgba {
                     a: 0.07,
-                    ..if codex { theme.text } else { theme.accent }
+                    ..if default_shell { theme.text } else { theme.accent }
                 })
-                .text_color(if codex { theme.text } else { theme.accent })
+                .text_color(if default_shell { theme.text } else { theme.accent })
         })
         .on_click(move |_, window, cx| {
             let _ = weak.update(cx, |app, cx| action(app, window, cx));
@@ -16475,19 +17834,19 @@ mod tests {
         let (selected, anchor, head) = app
             .read_with(cx, |app, _| {
                 app.transcript_ui
-                    .user_text_selection
+                    .text_selection
                     .as_ref()
                     .map(|selection| {
                         (
-                            selection.selected_text(&app.transcript_ui.user_message_segments),
+                            selection.selected_text(&app.transcript_ui.selection_segments),
                             selection.anchor,
                             selection.head,
                         )
                     })
             })
             .expect("dragging spans two user messages");
-        assert_eq!(anchor.message, 0);
-        assert_eq!(head.message, 1);
+        assert_eq!(anchor.unit, 0);
+        assert_eq!(head.unit, 1);
         assert!(
             selected.contains("First message.") && selected.contains("Second message."),
             "both selected messages are copied in order: {selected:?}"
@@ -16515,10 +17874,10 @@ mod tests {
         let reversed = app
             .read_with(cx, |app, _| {
                 app.transcript_ui
-                    .user_text_selection
+                    .text_selection
                     .as_ref()
                     .map(|selection| {
-                        selection.selected_text(&app.transcript_ui.user_message_segments)
+                        selection.selected_text(&app.transcript_ui.selection_segments)
                     })
             })
             .expect("a reverse drag keeps the selection");
@@ -16548,7 +17907,7 @@ mod tests {
         });
         draw(cx);
         assert!(
-            app.read_with(cx, |app, _| app.transcript_ui.user_text_selection.is_none()),
+            app.read_with(cx, |app, _| app.transcript_ui.text_selection.is_none()),
             "switching sessions clears the cross-message selection"
         );
         runtime.block_on(engine.shutdown_and_wait());
@@ -16638,9 +17997,9 @@ mod tests {
         let selected = app
             .read_with(cx, |app, _| {
                 app.transcript_ui
-                    .user_text_selection
+                    .text_selection
                     .as_ref()
-                    .map(|selection| selection.selected_text(&app.transcript_ui.user_message_segments))
+                    .map(|selection| selection.selected_text(&app.transcript_ui.selection_segments))
             })
             .expect("dragging selects the code block too");
         assert!(
@@ -16658,6 +18017,160 @@ mod tests {
                 "Before text.\nlet x = 1;\nlet y = 2;\nAfter text.".to_string()
             ),
             "Cmd+A copies prose and fenced code in document order"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn answer_prose_is_selectable_and_copies_with_prompt_text(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        cx.update(|_, cx| crate::input::install_menu(cx));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        let block = |id: &str, kind, text: &str| Block {
+            id: id.into(),
+            message_id: format!("message-{id}").into(),
+            part_id: id.into(),
+            kind,
+            text: text.into(),
+            detail: String::new().into(),
+            output: String::new().into(),
+            status: ToolStatus::None,
+            streaming: false,
+            agent: Some("build".into()),
+            model: Some("claude".into()),
+            created_at: 1_600_000_000_000,
+            completed_at: None,
+            child_session_id: None,
+            files: Vec::new(),
+            sub_calls: Vec::new(),
+            attachments: Vec::new(),
+            progress: Arc::from(""),
+            interrupted: false,
+        };
+        app.update(cx, |app, _| {
+            app.active_id = Some("ses_answer_selection".into());
+            app.loading = false;
+            app.workspace_closed = false;
+            app.blocks = Arc::new(vec![
+                block("user-answer", BlockKind::User, "Question text."),
+                block(
+                    "answer-answer",
+                    BlockKind::Assistant,
+                    "# Answer heading\n\nSelectable **answer** paragraph.",
+                ),
+            ]);
+            let rows = transcript_view::project(
+                &app.blocks,
+                false,
+                "ses_answer_selection",
+                &app.transcript_ui,
+            );
+            app.transcript_list =
+                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_rows = Arc::new(rows);
+        });
+        draw(cx);
+        let bubble = cx
+            .debug_bounds("user-bubble:user-answer")
+            .expect("the prompt renders");
+        let answer = cx
+            .debug_bounds("label:answer-answer:1")
+            .expect("the answer paragraph renders");
+        assert!(
+            cx.debug_bounds("label:answer-answer:0").is_some(),
+            "the answer heading renders"
+        );
+        let start = point(bubble.left() + px(16.), bubble.center().y);
+        let end = point(answer.right() - px(1.), answer.center().y);
+        cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_move(
+            end,
+            Some(gpui::MouseButton::Left),
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(end, gpui::MouseButton::Left, gpui::Modifiers::default());
+        draw(cx);
+        let (selected, anchor, head) = app
+            .read_with(cx, |app, _| {
+                app.transcript_ui
+                    .text_selection
+                    .as_ref()
+                    .map(|selection| {
+                        (
+                            selection.selected_text(&app.transcript_ui.selection_segments),
+                            selection.anchor,
+                            selection.head,
+                        )
+                    })
+            })
+            .expect("dragging over answer prose starts a selection");
+        assert_eq!((anchor.unit, head.unit), (0, 1), "the drag spans prompt and answer");
+        assert!(
+            selected.contains("Question text.")
+                && selected.contains("Answer heading")
+                && selected.contains("Selectable answer paragraph."),
+            "the selection carries prompt and answer text: {selected:?}"
+        );
+        cx.simulate_keystrokes("cmd-c");
+        draw(cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(selected),
+            "Cmd+C copies the answer selection"
+        );
+
+        // A drag that begins inside the answer selects only answer prose.
+        let start = point(answer.left() + px(1.), answer.center().y);
+        let end = point(answer.right() - px(1.), answer.center().y);
+        cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_move(
+            end,
+            Some(gpui::MouseButton::Left),
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(end, gpui::MouseButton::Left, gpui::Modifiers::default());
+        draw(cx);
+        let answer_only = app
+            .read_with(cx, |app, _| {
+                app.transcript_ui.text_selection.as_ref().map(|selection| {
+                    (
+                        selection.selected_text(&app.transcript_ui.selection_segments),
+                        selection.anchor.unit,
+                        selection.head.unit,
+                    )
+                })
+            })
+            .expect("dragging inside answer prose starts a selection");
+        assert_eq!((answer_only.1, answer_only.2), (1, 1));
+        assert_eq!(answer_only.0, "Selectable answer paragraph.");
+
+        cx.simulate_keystrokes("cmd-a");
+        draw(cx);
+        cx.simulate_keystrokes("cmd-c");
+        draw(cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(
+                "Question text.\nAnswer heading\nSelectable answer paragraph.".to_string()
+            ),
+            "Cmd+A copies prompt and answer in transcript order"
         );
         runtime.block_on(engine.shutdown_and_wait());
     }
@@ -16722,7 +18235,7 @@ mod tests {
         });
         draw(cx);
         assert_eq!(
-            app.read_with(cx, |app, _| app.transcript_ui.user_message_segments.len()),
+            app.read_with(cx, |app, _| app.transcript_ui.selection_segments.len()),
             30,
             "all user-message text is projected before any row paints"
         );
@@ -16828,10 +18341,10 @@ mod tests {
         let selected = app
             .read_with(cx, |app, _| {
                 app.transcript_ui
-                    .user_text_selection
+                    .text_selection
                     .as_ref()
                     .map(|selection| {
-                        selection.selected_text(&app.transcript_ui.user_message_segments)
+                        selection.selected_text(&app.transcript_ui.selection_segments)
                     })
             })
             .expect("dragging inside tab-laid-out code selects it");
@@ -16947,9 +18460,9 @@ mod tests {
         let selected = app
             .read_with(cx, |app, _| {
                 app.transcript_ui
-                    .user_text_selection
+                    .text_selection
                     .as_ref()
-                    .map(|selection| selection.selected_text(&app.transcript_ui.user_message_segments))
+                    .map(|selection| selection.selected_text(&app.transcript_ui.selection_segments))
             })
             .expect("dragging selects across the image");
         assert!(
@@ -16960,7 +18473,7 @@ mod tests {
         cx.simulate_keystrokes("cmd-a");
         draw(cx);
         let (payload_text, payload_images) = app
-            .read_with(cx, |app, _| app.user_clipboard_payload())
+            .read_with(cx, |app, _| app.text_clipboard_payload())
             .expect("select-all produces a clipboard payload");
         assert_eq!(payload_text, "Before image.\ndiagram\nAfter image.");
         assert_eq!(payload_images.len(), 1);
@@ -17043,12 +18556,20 @@ mod tests {
                 .unwrap();
             let mut waiting =
                 crate::panels::PanelState::new("ses_waiting", "Waiting thread");
-            waiting.blocks = Arc::new(vec![block(
-                "user-1",
-                "message-1",
-                BlockKind::User,
-                "inactive selection text",
-            )]);
+            waiting.blocks = Arc::new(vec![
+                block(
+                    "user-1",
+                    "message-1",
+                    BlockKind::User,
+                    "inactive selection text",
+                ),
+                block(
+                    "answer-1",
+                    "message-1",
+                    BlockKind::Assistant,
+                    "inactive answer text",
+                ),
+            ]);
             app.panels.open(waiting).unwrap();
             app.panels.activate("ses_active");
         });
@@ -17074,7 +18595,7 @@ mod tests {
         draw(cx);
         let dragged = app
             .read_with(cx, |app, _| {
-                Some(app.user_selection_text_for("ses_waiting"))
+                Some(app.selection_text_for("ses_waiting"))
             })
             .expect("dragging starts a selection in the inactive tile");
         assert!(
@@ -17094,14 +18615,45 @@ mod tests {
             "Cmd+C copies the dragged inactive-tile selection"
         );
 
+        let answer = cx
+            .debug_bounds("label:answer-1:0")
+            .expect("inactive tile answer renders selectable Markdown");
+        let start = point(answer.left() + px(1.), answer.center().y);
+        let end = point(answer.right() - px(1.), answer.center().y);
+        cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_move(
+            end,
+            Some(gpui::MouseButton::Left),
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(end, gpui::MouseButton::Left, gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.selection_text_for("ses_waiting")),
+            "inactive answer text",
+            "dragging selects inactive tile answer prose"
+        );
+        assert_eq!(
+            app.read_with(cx, |app, _| app.active_id.clone()),
+            Some("ses_active".into()),
+            "selecting answer text does not activate the inactive tile"
+        );
+        cx.simulate_keystrokes("cmd-c");
+        draw(cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("inactive answer text".to_string()),
+            "Cmd+C copies the inactive tile answer selection"
+        );
+
         cx.simulate_keystrokes("cmd-a");
         draw(cx);
         cx.simulate_keystrokes("cmd-c");
         draw(cx);
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
-            Some("inactive selection text".to_string()),
-            "Cmd+A copies the whole inactive tile message"
+            Some("inactive selection text\ninactive answer text".to_string()),
+            "Cmd+A copies the whole inactive tile conversation"
         );
         runtime.block_on(engine.shutdown_and_wait());
     }
@@ -17338,6 +18890,84 @@ mod tests {
     }
 
     #[gpui::test]
+    fn explorer_new_file_button_builds_a_file_not_a_folder(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.active_id = Some("ses_files".into());
+            app.test_workspace_directory = Some("/workspace".into());
+            app.sidebar_open = true;
+            app.sidebar_tab = SidebarTab::Files;
+            app.settings_open = false;
+        });
+        draw(cx);
+        let file_button = cx
+            .debug_bounds("create-file-")
+            .expect("New File create control");
+        let folder_button = cx
+            .debug_bounds("create-folder-")
+            .expect("New Folder create control");
+        assert!(
+            !file_button.intersects(&folder_button),
+            "new file and new folder controls overlap: {file_button:?} / {folder_button:?}"
+        );
+        cx.simulate_click(file_button.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(
+            app.read_with(cx, |app, _| app
+                .pending_create
+                .as_ref()
+                .is_some_and(|form| !form.is_dir)),
+            "clicking the New File control started a folder create"
+        );
+    }
+
+    #[gpui::test]
+    fn new_session_and_open_workspace_share_the_same_sidebar_position(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.active_id = None;
+            app.sidebar_open = true;
+            app.sidebar_tab = SidebarTab::Sessions;
+        });
+        draw(cx);
+        let new_session = cx.debug_bounds("new-session").expect("New Session");
+        app.update(cx, |app, _| app.sidebar_tab = SidebarTab::Files);
+        draw(cx);
+        let open_workspace = cx
+            .debug_bounds("explorer-open-workspace")
+            .expect("Open Workspace");
+        assert_eq!(new_session.left(), open_workspace.left());
+        assert_eq!(new_session.top(), open_workspace.top());
+        assert_eq!(new_session.size.height, open_workspace.size.height);
+    }
+
+    #[gpui::test]
     fn empty_workspace_files_sidebar_offers_open_workspace(cx: &mut gpui::TestAppContext) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -17461,6 +19091,43 @@ mod tests {
             }),
             vec!["a.txt".to_owned()]
         );
+
+        let second_cell = cx
+            .debug_bounds("editor-group-cell-1")
+            .expect("secondary editor cell");
+        cx.simulate_click(second_cell.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.active_editor_group("scope-a")),
+            1,
+            "clicking the secondary pane makes it the active editor"
+        );
+        let third = DocumentKey::in_workspace(
+            "scope-a".into(),
+            "/workspace".into(),
+            "c.txt".into(),
+        );
+        app.update_in(cx, |app, window, cx| {
+            app.open_document_tab(third.clone(), false, window, cx);
+            let request = app.file_request;
+            app.documents
+                .borrow_mut()
+                .finish_load(request, "c.txt", Some("gamma".into()));
+        });
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| {
+                app.editor_group_layout("scope-a")
+                    .first()
+                    .cloned()
+                    .flatten()
+            }),
+            Some(third),
+            "opening a file while the secondary pane is active targets that pane"
+        );
+        app.update(cx, |app, _| {
+            app.documents.borrow_mut().activate(&first);
+        });
 
         app.update(cx, |app, _| {
             app.active_id = Some("ses_b".into());
@@ -17976,6 +19643,21 @@ mod tests {
             Some(Arc::from("answer")),
             "hovering the tile answer reveals its footer"
         );
+        // The pointer has to travel from the answer body onto the footer
+        // control. That crossing must not clear the hover state, or the copy
+        // button vanishes exactly as the user reaches for it.
+        let copy_position = cx
+            .debug_bounds("answer-copy:ses_waiting:answer")
+            .expect("tile answer copy")
+            .center();
+        cx.simulate_mouse_move(copy_position, None, gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app
+                .hovered_answer_for("ses_waiting")),
+            Some(Arc::from("answer")),
+            "the footer stays visible while the pointer is over its copy control"
+        );
         let copy = cx
             .debug_bounds("answer-copy:ses_waiting:answer")
             .expect("tile answer copy");
@@ -18000,7 +19682,84 @@ mod tests {
     }
 
     #[gpui::test]
-    fn saved_project_row_toggles_and_name_opens_workspace(cx: &mut gpui::TestAppContext) {
+    fn sidebar_session_filter_fills_its_pill(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, cx| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.session_search_open = true;
+            cx.notify();
+        });
+        draw(cx);
+        let pill = cx
+            .debug_bounds("session-filter")
+            .expect("the sidebar draws the filter pill");
+        let input = cx
+            .debug_bounds("session-filter-input")
+            .expect("the sidebar draws the filter field");
+        assert!(
+            input.size.height >= pill.size.height - px(0.5),
+            "the filter field fills the pill ({:?} of {:?}) instead of measuring \
+             itself at the raw line height and clipping its own placeholder",
+            input.size.height,
+            pill.size.height
+        );
+        assert!(
+            input.origin.y >= pill.origin.y && input.origin.y <= pill.origin.y + px(0.5),
+            "the filter field starts at the top of the pill"
+        );
+        assert!(
+            input.origin.y + input.size.height <= pill.origin.y + pill.size.height + px(0.5),
+            "the filter field stays inside the pill instead of overflowing its mask"
+        );
+        assert!(
+            (pill.size.width - input.size.width - px(20.)).abs() <= px(0.5),
+            "the filter field keeps Source's 10px inset on both sides"
+        );
+    }
+
+    #[gpui::test]
+    fn opening_a_draft_workspace_does_not_create_a_session(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        app.update(cx, |app, cx| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.on_update(
+                EngineUpdate::DraftWorkspaceOpened {
+                    id: "draft_test".into(),
+                    directory: "/draft-project".into(),
+                },
+                cx,
+            );
+            assert_eq!(app.active_id.as_deref(), Some("draft_test"));
+            assert_eq!(app.draft_workspace.as_deref(), Some("draft_test"));
+            assert!(
+                app.sessions.is_empty(),
+                "a draft workspace must not add a recent session"
+            );
+            assert!(matches!(app.sidebar_tab, SidebarTab::Files));
+        });
+    }
+
+    #[gpui::test]
+    fn saved_project_row_toggles_history(cx: &mut gpui::TestAppContext) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -18054,16 +19813,6 @@ mod tests {
                 .expanded_session_projects
                 .contains("/workspace")),
             "clicking the project row toggles its history like Source"
-        );
-        let open = cx
-            .debug_bounds("project-open-0")
-            .expect("project name button");
-        cx.simulate_click(open.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert_eq!(
-            app.read_with(cx, |app, _| app.active_id.clone()),
-            Some("ses_project".into()),
-            "the project name opens the workspace"
         );
         runtime.block_on(engine.shutdown_and_wait());
     }
@@ -18325,7 +20074,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn attached_workspaces_are_remembered_once(cx: &mut gpui::TestAppContext) {
+    fn only_the_projects_plus_button_saves_a_project(cx: &mut gpui::TestAppContext) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -18339,13 +20088,43 @@ mod tests {
         });
         app.update(cx, |app, cx| {
             app.settings.workspaces.clear();
-            app.remember_workspace("/work/demo", cx);
-            app.remember_workspace("/work/demo", cx);
+            app.sessions = Arc::new(vec![
+                SessionSummary {
+                    id: "ses_scratch".into(),
+                    title: "Scratch".into(),
+                    directory: "/work/scratch".into(),
+                    updated_at: 2,
+                    parent_id: None,
+                    agent: None,
+                },
+                SessionSummary {
+                    id: "ses_other".into(),
+                    title: "Other".into(),
+                    directory: "/work/other".into(),
+                    updated_at: 1,
+                    parent_id: None,
+                    agent: None,
+                },
+            ]);
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.open_session("ses_scratch".into(), cx);
+            app.open_session("ses_other".into(), cx);
+            assert!(
+                app.settings.workspaces.is_empty(),
+                "opening sessions must not add projects"
+            );
+
+            app.finish_workspace_choice(true, Some("/work/saved".into()), cx);
+            assert_eq!(app.settings.workspaces.len(), 1);
+            assert_eq!(app.settings.workspaces[0].directory, "/work/saved");
+            assert_eq!(app.settings.workspaces[0].name, "saved");
+            assert!(
+                app.expanded_session_projects.contains("/work/saved"),
+                "a newly saved project should reveal its new-session action"
+            );
         });
-        let workspaces = app.read_with(cx, |app, _| app.settings.workspaces.clone());
-        assert_eq!(workspaces.len(), 1);
-        assert_eq!(workspaces[0].directory, "/work/demo");
-        assert_eq!(workspaces[0].name, "demo");
         runtime.block_on(engine.shutdown_and_wait());
     }
 
@@ -19404,18 +21183,39 @@ mod tests {
     }
 
     #[test]
-    fn slash_commands_split_once_and_ignore_plain_or_empty_names() {
+    fn slash_commands_follow_sources_composer_grammar() {
+        // Source Composer.tsx: /^\/([^/\s]\S*)(?:\s+([\s\S]*))?$/ after trim.
         assert_eq!(
             parse_slash_command("/compact"),
+            Some(("compact".into(), String::new()))
+        );
+        assert_eq!(
+            parse_slash_command("  /compact   "),
             Some(("compact".into(), String::new()))
         );
         assert_eq!(
             parse_slash_command("/review src/lib.rs now"),
             Some(("review".into(), "src/lib.rs now".into()))
         );
-        assert_eq!(parse_slash_command(" /compact"), None);
+        assert_eq!(
+            parse_slash_command("/compact  two  spaces"),
+            Some(("compact".into(), "two  spaces".into()))
+        );
+        assert_eq!(
+            parse_slash_command("/cmd\tone\ttwo"),
+            Some(("cmd".into(), "one\ttwo".into()))
+        );
+        assert_eq!(
+            parse_slash_command("/a/b c"),
+            Some(("a/b".into(), "c".into()))
+        );
+        assert_eq!(
+            parse_slash_command("/über args"),
+            Some(("über".into(), "args".into()))
+        );
+        assert_eq!(parse_slash_command("/ a"), None);
+        assert_eq!(parse_slash_command("//a"), None);
         assert_eq!(parse_slash_command("/"), None);
-        assert_eq!(parse_slash_command("/a/b"), None);
         assert_eq!(parse_slash_command("normal prompt"), None);
     }
 
@@ -19771,9 +21571,9 @@ mod tests {
         let expected = app
             .read_with(cx, |app, _| {
                 app.transcript_ui
-                    .user_text_selection
+                    .text_selection
                     .as_ref()
-                    .map(|selection| selection.selected_text(&app.transcript_ui.user_message_segments))
+                    .map(|selection| selection.selected_text(&app.transcript_ui.selection_segments))
             })
             .expect("dragging selects user text");
         assert!(!expected.is_empty(), "drag produced a non-empty selection");
@@ -19790,9 +21590,9 @@ mod tests {
         let all = app
             .read_with(cx, |app, _| {
                 app.transcript_ui
-                    .user_text_selection
+                    .text_selection
                     .as_ref()
-                    .map(|selection| selection.selected_text(&app.transcript_ui.user_message_segments))
+                    .map(|selection| selection.selected_text(&app.transcript_ui.selection_segments))
             })
             .expect("Cmd+A keeps a selection");
         assert_eq!(all, "hello brave world");
@@ -19884,11 +21684,11 @@ mod tests {
         let (selected, anchor, head) = app
             .read_with(cx, |app, _| {
                 app.transcript_ui
-                    .user_text_selection
+                    .text_selection
                     .as_ref()
                     .map(|selection| {
                         (
-                            selection.selected_text(&app.transcript_ui.user_message_segments),
+                            selection.selected_text(&app.transcript_ui.selection_segments),
                             selection.anchor,
                             selection.head,
                         )
@@ -20045,7 +21845,7 @@ mod tests {
             std::path::PathBuf::from("/c"),
         ]);
         assert_eq!(
-            pending.take(),
+            pending.take().0,
             vec![
                 std::path::PathBuf::from("/a"),
                 std::path::PathBuf::from("/b"),
@@ -20055,10 +21855,34 @@ mod tests {
         for index in 0..12 {
             pending.push(vec![std::path::PathBuf::from(format!("/p{index}"))]);
         }
-        let paths = pending.take();
+        let paths = pending.take().0;
         assert_eq!(paths.len(), MAX_PENDING_PATHS);
         assert_eq!(paths[0], std::path::PathBuf::from("/p0"));
         assert_eq!(paths[9], std::path::PathBuf::from("/p9"));
+    }
+
+    #[test]
+    fn launch_queue_paths_and_focus_drain_into_pending_paths() {
+        let queue = std::sync::Arc::new(LaunchQueue::new());
+        queue.push(vec![std::path::PathBuf::from("/a")], false);
+        queue.push(
+            vec![std::path::PathBuf::from("/b"), std::path::PathBuf::from("/a")],
+            true,
+        );
+        let mut pending = PendingOpenPaths::default();
+        pending.attach_launch(queue.clone());
+        let (paths, focus) = pending.take();
+        assert_eq!(
+            paths,
+            vec![
+                std::path::PathBuf::from("/a"),
+                std::path::PathBuf::from("/b")
+            ]
+        );
+        assert!(focus, "the later launch activates the running window");
+        let (paths, focus) = pending.take();
+        assert!(paths.is_empty());
+        assert!(!focus, "focus is consumed once");
     }
 
     struct SplitDragProbe {
@@ -20264,6 +22088,361 @@ mod tests {
         runtime.block_on(engine.shutdown_and_wait());
     }
 
+    #[test]
+    fn about_update_feedback_matches_release_states() {
+        use vela_engine::{AppUpdateState, AppUpdateStatus};
+        let status = |state, latest: Option<&str>, message: Option<&str>| AppUpdateStatus {
+            state,
+            current_version: "0.1.0".into(),
+            latest_version: latest.map(str::to_owned),
+            release_url: None,
+            message: message.map(str::to_owned),
+        };
+        let available = app_update_feedback(&status(AppUpdateState::Available, Some("0.2.0"), None));
+        assert!(available.contains("Vela 0.1.0 is installed"), "{available}");
+        assert!(available.contains("release 0.2.0 is available"), "{available}");
+        let current = app_update_feedback(&status(AppUpdateState::Current, Some("0.1.0"), None));
+        assert!(current.contains("up to date"), "{current}");
+        assert_eq!(
+            app_update_feedback(&status(AppUpdateState::Blocked, None, Some("offline"))),
+            "offline"
+        );
+    }
+
+    #[gpui::test]
+    fn composer_ime_composition_defers_shortcuts_and_submit(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::EntityInputHandler;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, cx| {
+            app.active_id = Some("ses_ime".into());
+            app.loading = false;
+            app.agents = vec![
+                AgentInfo {
+                    id: "plan".into(),
+                    name: "Plan".into(),
+                },
+                AgentInfo {
+                    id: "build".into(),
+                    name: "Build".into(),
+                },
+            ];
+            app.selected_agent = Some("plan".into());
+            app.composer_input
+                .update(cx, |input, cx| input.set_text("hello".into(), cx));
+            cx.notify();
+        });
+        draw(cx);
+        cx.update(|window, cx| window.focus(&app.read(cx).composer_focus.clone(), cx));
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.composer_input.update(cx, |input, cx| {
+                    input.replace_and_mark_text_in_range(
+                        Some(0..5),
+                        "へ",
+                        Some(1..1),
+                        window,
+                        cx,
+                    );
+                });
+                cx.notify();
+            });
+        });
+        draw(cx);
+        assert!(
+            app.read_with(cx, |app, cx| app.composer_input.read(cx).buffer.marked.is_some()),
+            "composition is active"
+        );
+        // Source's composer shortcuts and send must defer to the platform IME
+        // session; Escape cancels the composition, not a menu.
+        for keystroke in ["shift-tab", "ctrl-tab", "shift-p", "escape", "enter"] {
+            cx.simulate_keystrokes(keystroke);
+            draw(cx);
+        }
+        assert_eq!(
+            app.read_with(cx, |app, _| app.selected_agent.clone()),
+            Some("plan".into()),
+            "Shift+Tab must not cycle the agent during composition"
+        );
+        assert!(
+            app.read_with(cx, |app, cx| app.composer_input.read(cx).buffer.marked.is_some()),
+            "composition survives shortcut-like keys"
+        );
+        assert!(
+            !app.read_with(cx, |app, cx| app.composer_input.read(cx).buffer.text().to_string()).is_empty(),
+            "Enter during composition does not send or clear the prompt"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[test]
+    fn mobile_status_copy_matches_source_states() {
+        use vela_engine::{MobileReason, MobileState, MobileStatus};
+        let status = |state, reason, path: &str, port| MobileStatus {
+            state,
+            reason,
+            workspace_path: path.into(),
+            port,
+        };
+        assert_eq!(mobile_status_label(None, true), "Checking mobile server…");
+        assert_eq!(
+            mobile_status_description(None, true),
+            "Checking that the mobile companion server is running on this Mac."
+        );
+        assert_eq!(
+            mobile_status_label(None, false),
+            "Mobile server status unavailable"
+        );
+        let setup = status(
+            MobileState::SetupRequired,
+            Some(MobileReason::CompanionCheckoutMissing),
+            "/tmp/openchamber",
+            3011,
+        );
+        assert_eq!(mobile_status_label(Some(&setup), false), "Mobile server setup required");
+        assert!(
+            mobile_status_description(Some(&setup), false).contains("VELA_MOBILE_HOME"),
+            "setup guidance names the override"
+        );
+        let offline = status(
+            MobileState::Offline,
+            Some(MobileReason::ServerNotRunning),
+            "/tmp/openchamber",
+            3011,
+        );
+        assert_eq!(
+            mobile_status_label(Some(&offline), false),
+            "Mobile server is not responding"
+        );
+        assert!(mobile_status_description(Some(&offline), false).contains("3011"));
+        let ready = status(MobileState::Ready, None, "/tmp/openchamber", 3011);
+        assert_eq!(mobile_status_label(Some(&ready), false), "Ready to pair");
+    }
+
+    #[test]
+    fn pairing_expiry_parses_and_counts_down() {
+        assert_eq!(utc_epoch("1970-01-01T00:00:00.000Z"), Some(0));
+        assert_eq!(utc_epoch("2026-11-21T04:18:44.396Z"), Some(1_795_234_724));
+        assert_eq!(utc_epoch("2026-02-30T00:00:00Z"), None);
+        assert_eq!(utc_epoch("2024-02-29T00:00:00Z"), Some(1_709_164_800));
+        assert_eq!(utc_epoch("not-a-date"), None);
+        assert_eq!(pairing_remaining("2026-11-21T04:20:00.000Z", 1_795_234_724), "Expires in 1:16");
+        assert_eq!(pairing_remaining("2026-11-21T04:20:00.000Z", 1_795_274_000), "Expires in 0:00");
+    }
+
+    #[gpui::test]
+    fn mobile_settings_render_pairing_qr_and_expiry(cx: &mut gpui::TestAppContext) {
+        use vela_engine::{MobilePairing, MobileState, MobileStatus};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            app.settings_open = true;
+            app.settings_section = SettingsSection::Mobile;
+            app.mobile_status = Some(MobileStatus {
+                state: MobileState::Ready,
+                reason: None,
+                workspace_path: "/tmp/openchamber".into(),
+                port: 3011,
+            });
+            app.mobile_pairing = Some(MobilePairing {
+                connection_url: "vela://connect?v=2&p=fixture".into(),
+                expires_at: "2099-01-01T00:00:00.000Z".into(),
+                server_label: "Tys-MacBook-Pro.local".into(),
+            });
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("mobile-pairing-qr").is_some(),
+            "an unexpired pairing renders its QR"
+        );
+        assert!(cx.debug_bounds("mobile-copy-link").is_some());
+        assert!(cx.debug_bounds("mobile-pairing-expired").is_none());
+
+        app.update(cx, |app, _| {
+            app.mobile_pairing = Some(MobilePairing {
+                connection_url: "vela://connect?v=2&p=expired".into(),
+                expires_at: "2000-01-01T00:00:00.000Z".into(),
+                server_label: "Tys-MacBook-Pro.local".into(),
+            });
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("mobile-pairing-expired").is_some(),
+            "an expired code is replaced by the expiry notice"
+        );
+        assert!(cx.debug_bounds("mobile-pairing-qr").is_none());
+        assert!(cx.debug_bounds("mobile-copy-link").is_none());
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn mobile_settings_render_the_companion_status(cx: &mut gpui::TestAppContext) {
+        use vela_engine::{MobileReason, MobileState, MobileStatus};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        let status = |state, reason| MobileStatus {
+            state,
+            reason,
+            workspace_path: "/tmp/openchamber".into(),
+            port: 3011,
+        };
+        app.update(cx, |app, _| {
+            app.settings_open = true;
+            app.settings_section = SettingsSection::Mobile;
+            app.mobile_status = Some(status(
+                MobileState::SetupRequired,
+                Some(MobileReason::CompanionCheckoutMissing),
+            ));
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("mobile-status").is_some());
+        assert!(cx.debug_bounds("mobile-status-copy").is_some());
+        assert!(
+            cx.debug_bounds("mobile-check-again").is_some(),
+            "a non-ready status offers a re-check"
+        );
+        assert!(
+            cx.debug_bounds("mobile-generate").is_some(),
+            "the pairing control stays visible"
+        );
+
+        app.update(cx, |app, _| {
+            app.mobile_status = Some(status(MobileState::Ready, None));
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("mobile-check-again").is_none(),
+            "a ready server hides the re-check action"
+        );
+
+        app.update(cx, |app, _| {
+            app.mobile_status = Some(status(
+                MobileState::Offline,
+                Some(MobileReason::ServerNotRunning),
+            ));
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("mobile-check-again").is_some());
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn about_settings_surface_the_release_check_and_its_status(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use vela_engine::{AppUpdateState, AppUpdateStatus};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            app.settings_open = true;
+            app.settings_section = SettingsSection::About;
+            app.app_update = None;
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("app-update-check").is_some());
+        assert!(
+            cx.debug_bounds("app-update-feedback").is_none(),
+            "no feedback before the first check"
+        );
+
+        app.update(cx, |app, _| {
+            app.app_update = Some(AppUpdateStatus {
+                state: AppUpdateState::Available,
+                current_version: "0.1.0".into(),
+                latest_version: Some("0.2.0".into()),
+                release_url: Some(
+                    "https://github.com/Tsohnle95/vela/releases/tag/v0.2.0".into(),
+                ),
+                message: None,
+            });
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("app-update-feedback").is_some());
+        assert!(
+            cx.debug_bounds("app-update-release").is_some(),
+            "an available release exposes the release page"
+        );
+
+        app.update(cx, |app, _| {
+            app.app_update = Some(AppUpdateStatus {
+                state: AppUpdateState::Blocked,
+                current_version: "0.1.0".into(),
+                latest_version: None,
+                release_url: None,
+                message: Some("Could not check GitHub Releases for Vela updates: offline".into()),
+            });
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("app-update-feedback").is_some());
+        assert!(
+            cx.debug_bounds("app-update-release").is_none(),
+            "a blocked check has no release link"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
     #[gpui::test]
     fn servers_settings_surface_only_source_preview_servers(cx: &mut gpui::TestAppContext) {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -20338,6 +22517,41 @@ mod tests {
             .expect("engine receives the settings handoff");
         });
         assert_eq!(engine.settings().shell, "classic");
+    }
+
+    #[gpui::test]
+    fn experimental_art_toggle_stays_inside_narrow_appearance_settings(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        app.update(cx, |app, _| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.settings_open = true;
+            app.settings_section = SettingsSection::Appearance;
+        });
+        for width in [520., 640., 900.] {
+            cx.simulate_resize(size(px(width), px(760.)));
+            cx.draw(point(px(0.), px(0.)), size(px(width), px(760.)), |_, _| {
+                app.clone().into_any_element()
+            });
+            let toggle = cx
+                .debug_bounds("experimental-art")
+                .unwrap_or_else(|| panic!("experimental art toggle missing at {width}px"));
+            assert!(
+                f32::from(toggle.right()) <= width + 0.5,
+                "experimental art toggle overflowed at {width}px: {toggle:?}"
+            );
+            assert!(
+                f32::from(toggle.left()) >= 0.,
+                "experimental art toggle started off-screen at {width}px: {toggle:?}"
+            );
+        }
     }
 
     #[gpui::test]
@@ -20418,6 +22632,44 @@ mod tests {
         assert_eq!(resized_split_fraction(0.5, 10000., 1000.), 0.8);
         assert_eq!(resized_split_fraction(0.5, -10000., 1000.), 0.2);
         assert_eq!(resized_split_fraction(0.5, 100., 0.), 0.5);
+    }
+
+    #[gpui::test]
+    fn browser_zoom_is_per_tab_and_clamped(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        app.update(cx, |app, cx| {
+            app.browser_tabs = vec![
+                BrowserTab {
+                    url: "https://one.example".into(),
+                    ..Default::default()
+                },
+                BrowserTab {
+                    url: "https://two.example".into(),
+                    ..Default::default()
+                },
+            ];
+            app.browser_active = 0;
+            app.set_browser_zoom(0, 1.5, cx);
+            assert_eq!(app.browser_tabs[0].zoom, 1.5);
+            assert_eq!(app.browser_tabs[1].zoom, 1.0);
+            app.set_browser_zoom(1, 0.1, cx);
+            assert_eq!(app.browser_tabs[1].zoom, 0.5);
+            app.set_browser_zoom(1, 9.0, cx);
+            assert_eq!(app.browser_tabs[1].zoom, 3.0);
+            app.set_browser_zoom(1, 1.0, cx);
+            assert_eq!(app.browser_tabs[1].zoom, 1.0);
+        });
+        runtime.block_on(engine.shutdown_and_wait());
     }
 
     #[gpui::test]
@@ -21098,13 +23350,14 @@ mod tests {
         cx.run_until_parked();
         assert!(app.read_with(cx, |app, _| app.panels.contains("ses_open")));
         assert_eq!(app.read_with(cx, |app, _| app.filtered_sessions.len()), 2);
-        assert!(
-            cx.debug_bounds("close-session:ses_closed").is_none(),
-            "closed conversations have no close action"
-        );
+        let more = cx
+            .debug_bounds("session-menu:ses_open")
+            .expect("open conversation exposes its options control");
+        cx.simulate_click(more.center(), gpui::Modifiers::default());
+        draw(cx);
         let close = cx
-            .debug_bounds("close-session:ses_open")
-            .expect("open conversation exposes Source's close action");
+            .debug_bounds("session-menu-close")
+            .expect("open conversation exposes the close action in its menu");
         cx.simulate_click(close.center(), gpui::Modifiers::default());
         draw(cx);
         assert!(!app.read_with(cx, |app, _| app.panels.contains("ses_open")));
@@ -21116,7 +23369,7 @@ mod tests {
                 .any(|session| session.id == "ses_open")),
             "closing a panel must not delete the conversation"
         );
-        assert!(cx.debug_bounds("close-session:ses_open").is_none());
+        assert!(cx.debug_bounds("session-menu-close").is_none());
         runtime.block_on(engine.shutdown_and_wait());
     }
 
@@ -22059,6 +24312,10 @@ mod tests {
         });
         draw(cx);
         assert!(cx.debug_bounds("model-picker-menu").is_some());
+        assert!(
+            cx.debug_bounds("model-search").is_some(),
+            "the model picker keeps its search field"
+        );
         let favorite = cx.debug_bounds("favorite-p::m").expect("favorite star");
         cx.simulate_click(favorite.center(), gpui::Modifiers::default());
         draw(cx);
@@ -22093,6 +24350,95 @@ mod tests {
         draw(cx);
         assert!(cx.debug_bounds("model-row-q::n").is_none());
         runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn model_choice_works_without_a_workspace_and_in_a_draft(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        let model = ModelInfo {
+            id: "sol".into(),
+            name: "GPT-6.2 Sol".into(),
+            provider_id: "openai".into(),
+            context_limit: None,
+            variant: Some("medium".into()),
+            variants: vec!["medium".into()],
+        };
+        app.update(cx, |app, cx| {
+            app.models = vec![model.clone()];
+            app.active_id = None;
+            app.draft_workspace = None;
+            app.picker = Some(PickerKind::Model);
+            app.choose_model(model.clone(), cx);
+            assert_eq!(
+                app.selected_model.as_ref().map(|model| model.id.as_str()),
+                Some("sol")
+            );
+            assert_eq!(
+                app.pending_model_choice
+                    .as_ref()
+                    .map(|model| model.id.as_str()),
+                Some("sol")
+            );
+            assert_eq!(app.picker, None);
+
+            app.active_id = Some("draft_test".into());
+            app.draft_workspace = Some("draft_test".into());
+            app.selected_model = None;
+            app.pending_model_choice = None;
+            app.picker = Some(PickerKind::Model);
+            app.choose_model(model.clone(), cx);
+            assert_eq!(
+                app.selected_model.as_ref().map(|model| model.id.as_str()),
+                Some("sol")
+            );
+            assert_eq!(
+                app.pending_model_choice
+                    .as_ref()
+                    .map(|model| model.id.as_str()),
+                Some("sol")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn global_catalog_loads_models_without_an_active_session(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        let model = ModelInfo {
+            id: "sol".into(),
+            name: "GPT-6.2 Sol".into(),
+            provider_id: "openai".into(),
+            context_limit: None,
+            variant: None,
+            variants: Vec::new(),
+        };
+        app.update(cx, |app, cx| {
+            app.active_id = None;
+            app.on_update(
+                EngineUpdate::Catalog {
+                    session_id: String::new(),
+                    models: vec![model.clone()],
+                    agents: Vec::new(),
+                    default_model: Some(model.clone()),
+                    error: None,
+                },
+                cx,
+            );
+            assert_eq!(app.models.len(), 1);
+            assert_eq!(
+                app.selected_model.as_ref().map(|model| model.id.as_str()),
+                Some("sol")
+            );
+        });
     }
 
     #[gpui::test]
@@ -22493,22 +24839,22 @@ mod tests {
         draw(cx);
         assert!(cx.debug_bounds("agent-turn-timer").is_none());
         app.update(cx, |app, _| {
-            app.ui_shell = UiShell::Codex;
+            app.ui_shell = UiShell::Default;
             app.phase = SessionPhase::Busy;
         });
         draw(cx);
         assert!(
             cx.debug_bounds("agent-turn-timer").is_none(),
-            "the Codex shell keeps the elapsed timer in flow, not in an overlay"
+            "the Default shell keeps the elapsed timer in flow, not in an overlay"
         );
         assert!(
             cx.debug_bounds("agent-panel-options-ses_timer").is_none(),
-            "the Codex shell has no top-right panel-options overlay"
+            "the Default shell has no top-right panel-options overlay"
         );
         assert!(
-            cx.debug_bounds("codex-conversation-root")
+            cx.debug_bounds("default-conversation-root")
                 .is_some_and(|bounds| f32::from(bounds.size.width) > 600.),
-            "Codex gives an open conversation the workspace width"
+            "Default gives an open conversation the workspace width"
         );
         runtime.block_on(engine.shutdown_and_wait());
     }
@@ -24035,6 +26381,454 @@ mod tests {
         assert_eq!(active.as_deref(), Some("ses_b"));
     }
 
+    #[test]
+    fn a_session_switch_restores_the_panel_draft_without_erasing_a_cached_draft() {
+        assert_eq!(
+            VelaApp::restored_composer(Some("warm draft"), Some("")),
+            "warm draft",
+            "a freshly created replacement panel has no draft yet; it must not erase the view draft"
+        );
+        assert_eq!(
+            VelaApp::restored_composer(Some("warm draft"), Some("panel draft")),
+            "panel draft"
+        );
+        assert_eq!(VelaApp::restored_composer(None, Some("panel draft")), "panel draft");
+        assert_eq!(VelaApp::restored_composer(None, None), "");
+    }
+
+    #[gpui::test]
+    fn a_warm_switch_installs_the_snapshot_revision_without_reprojecting(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::transcript_fixture as fixture;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ids = vec!["ses_rev_a".to_string(), "ses_rev_b".to_string()];
+        let fixture = runtime.block_on(fixture::Fixture::stress(ids.clone(), 40));
+        let engine = fixture.engine.clone();
+        let directory = engine.data_dir().expect("fixture profile");
+        let app_ids = ids.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            let settings = engine.settings();
+            let mut app = VelaApp::new(engine, settings, None, Default::default(), cx);
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.open_session(app_ids[0].clone(), cx);
+            app
+        });
+        cx.simulate_resize(size(px(1680.), px(1050.)));
+        // Warm both directions through the real switch path first.
+        app.update(cx, |app, cx| app.open_session(ids[1].clone(), cx));
+        app.update(cx, |app, cx| app.open_session(ids[0].clone(), cx));
+        app.update(cx, |app, cx| {
+            // A -> B is a warm switch: `show_session` installs B's snapshot, so
+            // the revision it records must be that snapshot's own. A sentinel
+            // makes the next refresh re-project the identical block list.
+            app.open_session(ids[1].clone(), cx);
+            assert_eq!(app.active_id.as_deref(), Some(ids[1].as_str()));
+            let expected = fixture
+                .engine
+                .view(&ids[1])
+                .expect("destination view")
+                .presentation()
+                .revision;
+            assert!(expected != u64::MAX);
+            assert_eq!(
+                app.revision, expected,
+                "a warm switch recorded a sentinel instead of the installed revision"
+            );
+            assert!(
+                app.blocks.len() > 40,
+                "the switch installed the destination transcript"
+            );
+            let rows = app.transcript_rows.clone();
+            app.refresh_active();
+            assert!(
+                std::sync::Arc::ptr_eq(&rows, &app.transcript_rows),
+                "refresh_active re-projected an unchanged destination snapshot"
+            );
+        });
+        // The dangerous failure mode of a stored revision is freezing: a newer
+        // publish must still refresh exactly once. A streamed delta republishes
+        // the destination transcript with a higher revision.
+        fixture.send(
+            "session.step.started",
+            serde_json::json!({"sessionID": ids[1], "assistantMessageID": "warm-probe"}),
+        );
+        fixture.send(
+            "session.text.delta",
+            serde_json::json!({
+                "sessionID": ids[1],
+                "assistantMessageID": "warm-probe",
+                "partID": "warm-probe-line",
+                "ordinal": 0,
+                "delta": "republished",
+            }),
+        );
+        let republished = runtime.block_on(async {
+            let mut revision = None;
+            fixture::wait_for(|| {
+                let view = fixture.engine.view(&ids[1]).expect("destination view");
+                let presentation = view.presentation();
+                if presentation
+                    .blocks
+                    .iter()
+                    .any(|block| block.part_id.as_ref() == "warm-probe-line")
+                {
+                    revision = Some(presentation.revision);
+                    true
+                } else {
+                    false
+                }
+            })
+            .await;
+            revision.expect("republished revision")
+        });
+        app.update(cx, |app, _| {
+            app.refresh_active();
+            assert_eq!(
+                app.revision, republished,
+                "a republished transcript did not refresh"
+            );
+            assert!(
+                app.blocks
+                    .iter()
+                    .any(|block| block.part_id.as_ref() == "warm-probe-line"),
+                "the refreshed snapshot carries the republished block"
+            );
+            let rows = app.transcript_rows.clone();
+            app.refresh_active();
+            assert!(
+                std::sync::Arc::ptr_eq(&rows, &app.transcript_rows),
+                "the republish refreshed more than once"
+            );
+        });
+        // The switch's recency record is coalesced, then flushed on shutdown
+        // without the UI ever writing the settings file itself.
+        runtime.block_on(fixture.engine.shutdown_and_wait());
+        let saved = Settings::load(Some(&directory));
+        assert_eq!(saved.last_session.as_deref(), Some(ids[1].as_str()));
+    }
+
+    #[gpui::test]
+    fn switching_sessions_parks_and_restores_composer_attachments(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        app.update(cx, |app, cx| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.active_id = Some("ses_a".into());
+            app.panels
+                .open(crate::panels::PanelState::new("ses_a", "A"))
+                .unwrap();
+            app.panels.activate("ses_a");
+            app.composer = "A draft".into();
+            app.todos_collapsed = true;
+            app.attachments.push(attachments::StagedAttachment {
+                path: PathBuf::from("/tmp/staged-a.txt"),
+                name: "staged-a.txt".into(),
+                mention: None,
+            });
+
+            app.reopen_session("ses_b".into(), cx);
+            assert!(
+                app.attachments.is_empty(),
+                "the new session starts without the previous session's attachments"
+            );
+            assert_eq!(
+                app.panel_composers["ses_a"].attachments.len(),
+                1,
+                "the outgoing session keeps its staged attachment"
+            );
+
+            assert!(!app.todos_collapsed, "the new session has its own todo dock state");
+
+            app.reopen_session("ses_a".into(), cx);
+            assert_eq!(app.attachments.len(), 1);
+            assert_eq!(app.attachments[0].name, "staged-a.txt");
+            assert!(app.todos_collapsed, "the todo dock collapse state follows its session");
+        });
+    }
+
+    #[gpui::test]
+    fn switching_to_a_session_keeps_its_cached_pending_form(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        let form = vela_opencode::FormRequest {
+            id: "form-1".into(),
+            session_id: "ses_b".into(),
+            title: "Pending question".into(),
+            fields: vec![vela_opencode::FormField {
+                key: "answer".into(),
+                title: Some("Answer".into()),
+                description: None,
+                required: true,
+                kind: vela_opencode::FormKind::Text,
+                placeholder: None,
+                url: None,
+                options: Vec::new(),
+                default: None,
+            }],
+        };
+        app.update(cx, |app, cx| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.agent_panel_open = true;
+            app.sessions = Arc::new(vec![
+                SessionSummary {
+                    id: "ses_a".into(),
+                    title: "A".into(),
+                    directory: "/workspace".into(),
+                    updated_at: 2,
+                    parent_id: None,
+                    agent: None,
+                },
+                SessionSummary {
+                    id: "ses_b".into(),
+                    title: "B".into(),
+                    directory: "/workspace".into(),
+                    updated_at: 1,
+                    parent_id: None,
+                    agent: None,
+                },
+            ]);
+            app.panels
+                .open(crate::panels::PanelState::new("ses_a", "A"))
+                .unwrap();
+            app.panels
+                .open(crate::panels::PanelState::new("ses_b", "B"))
+                .unwrap();
+            app.panels.activate("ses_a");
+            app.active_id = Some("ses_a".into());
+            app.panels.update("ses_b", |panel| panel.forms = vec![form]);
+            app.open_session("ses_b".into(), cx);
+            assert_eq!(app.panels.active().unwrap().session, "ses_b");
+            assert_eq!(app.panels.active().unwrap().forms.len(), 1);
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("form-submit-form-1").is_some(),
+            "the target session's cached pending form vanished during the swap"
+        );
+    }
+
+    #[gpui::test]
+    fn same_workspace_session_swaps_keep_the_explorer_and_changes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        app.update(cx, |app, cx| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.test_workspace_directory = Some("/workspace".into());
+            app.sessions = Arc::new(vec![
+                SessionSummary {
+                    id: "ses_a".into(),
+                    title: "A".into(),
+                    directory: "/workspace".into(),
+                    updated_at: 2,
+                    parent_id: None,
+                    agent: None,
+                },
+                SessionSummary {
+                    id: "ses_b".into(),
+                    title: "B".into(),
+                    directory: "/workspace".into(),
+                    updated_at: 1,
+                    parent_id: None,
+                    agent: None,
+                },
+                SessionSummary {
+                    id: "ses_c".into(),
+                    title: "C".into(),
+                    directory: "/other".into(),
+                    updated_at: 0,
+                    parent_id: None,
+                    agent: None,
+                },
+            ]);
+            app.panels
+                .open(crate::panels::PanelState::new("ses_a", "A"))
+                .unwrap();
+            app.panels.activate("ses_a");
+            app.active_id = Some("ses_a".into());
+            app.files = vec![vela_engine::files::FileEntry {
+                name: "src".into(),
+                rel: "src".into(),
+                is_dir: true,
+                size: 0,
+            }];
+            app.changes = vec![vela_engine::git::GitEntry {
+                path: "src/main.rs".into(),
+                code: " M".into(),
+                label: "Modified".into(),
+                staged: false,
+            }];
+
+            app.reopen_session("ses_b".into(), cx);
+            assert_eq!(app.files.len(), 1, "same-workspace swap blanked the explorer");
+            assert_eq!(app.changes.len(), 1, "same-workspace swap blanked Changes");
+
+            app.reopen_session("ses_c".into(), cx);
+            assert!(app.files.is_empty(), "a different workspace must reload the explorer");
+            assert!(app.changes.is_empty(), "a different workspace must reload Changes");
+        });
+    }
+
+    #[gpui::test]
+    fn switching_sessions_restores_the_cached_queue_strip(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        let item = InboxItem {
+            id: "queued-1".into(),
+            session_id: "ses_a".into(),
+            text: "queued prompt".into(),
+            delivery: "queue".into(),
+            kind: "text".into(),
+            attachment_count: 0,
+        };
+        app.update(cx, |app, cx| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.active_id = Some("ses_a".into());
+            app.panels
+                .open(crate::panels::PanelState::new("ses_a", "A"))
+                .unwrap();
+            app.panels.activate("ses_a");
+            app.inbox = vec![item.clone()];
+            app.inbox_cache.insert("ses_a".into(), vec![item]);
+            app.reopen_session("ses_b".into(), cx);
+            assert!(app.inbox.is_empty(), "the new session starts with its own queue");
+            app.reopen_session("ses_a".into(), cx);
+            assert_eq!(app.inbox.len(), 1);
+            assert_eq!(app.inbox[0].text, "queued prompt");
+        });
+    }
+
+    #[gpui::test]
+    fn switching_sessions_does_not_blank_the_composer_model_and_agent(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        app.update(cx, |app, cx| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.active_id = Some("ses_a".into());
+            app.panels
+                .open(crate::panels::PanelState::new("ses_a", "A"))
+                .unwrap();
+            app.panels.activate("ses_a");
+            app.models = vec![ModelInfo {
+                id: "kept-model".into(),
+                provider_id: "provider".into(),
+                name: "Kept Model".into(),
+                context_limit: None,
+                variant: None,
+                variants: Vec::new(),
+            }];
+            app.agents = vec![AgentInfo {
+                id: "plan".into(),
+                name: "Plan".into(),
+            }];
+            app.selected_model = app.models.first().cloned();
+            app.selected_agent = Some("plan".into());
+
+            app.reopen_session("ses_b".into(), cx);
+            assert_eq!(
+                app.models.first().map(|model| model.name.as_str()),
+                Some("Kept Model"),
+                "the previous catalog stays visible until the target catalog arrives"
+            );
+            assert_eq!(
+                app.selected_model.as_ref().map(|model| model.name.as_str()),
+                Some("Kept Model"),
+                "the composer footer must not flash back to a Model placeholder"
+            );
+            assert_eq!(app.selected_agent.as_deref(), Some("plan"));
+        });
+    }
+
+    #[gpui::test]
+    fn unsaved_session_directories_do_not_render_as_projects(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, cx| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.sidebar_open = true;
+            app.sidebar_tab = SidebarTab::Sessions;
+            app.session_projects_open = true;
+            app.settings.workspaces.clear();
+            app.sessions = Arc::new(vec![SessionSummary {
+                id: "ses_scratch".into(),
+                title: "Scratch".into(),
+                directory: "/work/scratch".into(),
+                updated_at: 1,
+                parent_id: None,
+                agent: None,
+            }]);
+            app.refresh_session_filter();
+            app.open_session("ses_scratch".into(), cx);
+            assert!(app.settings.workspaces.is_empty());
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("workspace-0").is_none(),
+            "a session opened in an unsaved directory appeared as a Project"
+        );
+        assert!(
+            cx.debug_bounds("session-title:ses_scratch").is_some(),
+            "the unsaved session should remain available under Recents"
+        );
+    }
+
     #[gpui::test]
     fn opening_a_project_swaps_the_panel_instead_of_adding_one(cx: &mut gpui::TestAppContext) {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -24082,14 +26876,638 @@ mod tests {
         });
         draw(cx);
         assert_eq!(app.read_with(cx, |app, _| app.panels.len()), 1);
-        let open = cx.debug_bounds("project-open-0").expect("project row");
-        cx.simulate_click(open.center(), gpui::Modifiers::default());
+        app.update(cx, |app, cx| {
+            app.open_saved_workspace("/other".into(), cx);
+        });
         cx.run_until_parked();
         draw(cx);
         let (len, active) =
             app.read_with(cx, |app, _| (app.panels.len(), app.panels.active().map(|p| p.session.clone())));
         assert_eq!(len, 1, "opening a project added a panel: {len} panels");
         assert_eq!(active.as_deref(), Some("ses_other"));
+    }
+
+    #[gpui::test]
+    fn recents_keep_thirty_newest_unpinned_and_pinned_stay_separate(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        app.update(cx, |app, _| {
+            app.sessions = Arc::new(
+                (0..40)
+                    .map(|index| SessionSummary {
+                        id: format!("ses_{index}"),
+                        title: format!("Session {index}"),
+                        directory: "/workspace".into(),
+                        updated_at: index,
+                        parent_id: None,
+                        agent: None,
+                    })
+                    .collect(),
+            );
+            app.settings.pinned_sessions.insert("ses_0".into());
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.refresh_session_filter();
+            assert_eq!(app.filtered_sessions.len(), 30);
+            assert_eq!(app.filtered_pinned_sessions.len(), 1);
+            let recent_ids = app
+                .filtered_sessions
+                .iter()
+                .map(|index| app.sessions[*index].id.as_str())
+                .collect::<Vec<_>>();
+            assert!(!recent_ids.contains(&"ses_0"));
+            assert_eq!(recent_ids.first().copied(), Some("ses_39"));
+            assert_eq!(recent_ids.last().copied(), Some("ses_10"));
+        });
+    }
+
+    #[gpui::test]
+    fn clicking_anywhere_on_a_project_row_toggles_its_history(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            app.sessions = Arc::new(vec![SessionSummary {
+                id: "ses_project_row".into(),
+                title: "Project session".into(),
+                directory: "/project".into(),
+                updated_at: 1,
+                parent_id: None,
+                agent: None,
+            }]);
+            app.settings.workspaces = vec![vela_engine::migration::WorkspaceBookmark {
+                directory: "/project".into(),
+                name: "Project".into(),
+            }];
+            app.session_projects_open = true;
+            app.sidebar_open = true;
+            app.sidebar_tab = SidebarTab::Sessions;
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.refresh_session_filter();
+        });
+        draw(cx);
+        let project_label = cx
+            .debug_bounds("project-open-0")
+            .expect("project name area");
+        cx.simulate_click(project_label.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(
+            app.read_with(cx, |app, _| app
+                .expanded_session_projects
+                .contains("/project")),
+            "clicking the project name should expand its history"
+        );
+        let project_label = cx
+            .debug_bounds("project-open-0")
+            .expect("project name area after expansion");
+        cx.simulate_click(project_label.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(
+            !app.read_with(cx, |app, _| app
+                .expanded_session_projects
+                .contains("/project")),
+            "clicking the project name again should collapse its history"
+        );
+    }
+
+    #[gpui::test]
+    fn a_saved_project_row_plus_creates_a_new_session(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            app.sessions = Arc::new(vec![SessionSummary {
+                id: "ses_existing".into(),
+                title: "Existing".into(),
+                directory: "/project".into(),
+                updated_at: 1,
+                parent_id: None,
+                agent: None,
+            }]);
+            app.settings.workspaces = vec![vela_engine::migration::WorkspaceBookmark {
+                directory: "/project".into(),
+                name: "Project".into(),
+            }];
+            app.session_projects_open = true;
+            app.sidebar_open = true;
+            app.sidebar_tab = SidebarTab::Sessions;
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.refresh_session_filter();
+        });
+        draw(cx);
+        let plus = cx
+            .debug_bounds("project-new-session-button-0")
+            .expect("every saved project row should have a new-session plus");
+        cx.simulate_click(plus.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(app.read_with(cx, |app, _| app.loading));
+        assert!(app.read_with(cx, |app, _| app
+            .expanded_session_projects
+            .contains("/project")));
+    }
+
+    #[gpui::test]
+    fn an_empty_saved_project_uses_only_its_hover_plus(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            app.settings.workspaces = vec![vela_engine::migration::WorkspaceBookmark {
+                directory: "/empty-project".into(),
+                name: "Empty Project".into(),
+            }];
+            app.session_projects_open = true;
+            app.expanded_session_projects.insert("/empty-project".into());
+            app.sidebar_open = true;
+            app.sidebar_tab = SidebarTab::Sessions;
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.refresh_session_filter();
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("project-new-session-button-0").is_some(),
+            "the project row should keep its hover + control"
+        );
+        assert!(
+            cx.debug_bounds("project-new-session-0").is_none(),
+            "an empty project must not render a duplicate New session row"
+        );
+    }
+
+    #[gpui::test]
+    fn expanding_a_project_grows_only_its_history(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            app.sessions = Arc::new(vec![
+                SessionSummary {
+                    id: "ses_one".into(),
+                    title: "One".into(),
+                    directory: "/project".into(),
+                    updated_at: 2,
+                    parent_id: None,
+                    agent: None,
+                },
+                SessionSummary {
+                    id: "ses_two".into(),
+                    title: "Two".into(),
+                    directory: "/project".into(),
+                    updated_at: 1,
+                    parent_id: None,
+                    agent: None,
+                },
+            ]);
+            app.settings.workspaces = vec![vela_engine::migration::WorkspaceBookmark {
+                directory: "/project".into(),
+                name: "Project".into(),
+            }];
+            app.session_projects_open = true;
+            app.sidebar_open = true;
+            app.sidebar_tab = SidebarTab::Sessions;
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.refresh_session_filter();
+        });
+        draw(cx);
+        let project_before = cx
+            .debug_bounds("workspace-0")
+            .expect("project row before expansion");
+        let recents_before = cx
+            .debug_bounds("session-recents-toggle")
+            .expect("Recents header before expansion");
+        let toggle = cx
+            .debug_bounds("project-history-toggle-0")
+            .expect("project expand control");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+        draw(cx);
+        let project_after = cx
+            .debug_bounds("workspace-0")
+            .expect("project row after expansion");
+        let recents_after = cx
+            .debug_bounds("session-recents-toggle")
+            .expect("Recents header after expansion");
+        assert!(
+            (f32::from(project_before.top()) - f32::from(project_after.top())).abs() <= 0.5,
+            "project row moved when expanding: {project_before:?} -> {project_after:?}"
+        );
+        assert!(
+            f32::from(recents_after.top()) > f32::from(recents_before.top()),
+            "expanded history should push Recents down without leaving a reserved gap: {recents_before:?} -> {recents_after:?}"
+        );
+        assert!(
+            cx.debug_bounds("session-title:ses_one").is_some(),
+            "the expanded history should be visible"
+        );
+
+        let toggle = cx
+            .debug_bounds("project-history-toggle-0")
+            .expect("project collapse control");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+        draw(cx);
+        let project_collapsed = cx
+            .debug_bounds("workspace-0")
+            .expect("project row after collapse");
+        let recents_collapsed = cx
+            .debug_bounds("session-recents-toggle")
+            .expect("Recents header after collapse");
+        assert!(
+            (f32::from(project_before.top()) - f32::from(project_collapsed.top())).abs() <= 0.5,
+            "project row moved when collapsing: {project_before:?} -> {project_collapsed:?}"
+        );
+        assert!(
+            (f32::from(recents_before.top()) - f32::from(recents_collapsed.top())).abs() <= 0.5,
+            "Recents header moved when collapsing: {recents_before:?} -> {recents_collapsed:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn archiving_a_session_hides_it_from_the_sidebar(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        app.update(cx, |app, cx| {
+            app.sessions = Arc::new(vec![
+                SessionSummary {
+                    id: "ses_archive".into(),
+                    title: "Archive me".into(),
+                    directory: "/workspace".into(),
+                    updated_at: 2,
+                    parent_id: None,
+                    agent: None,
+                },
+                SessionSummary {
+                    id: "ses_keep".into(),
+                    title: "Keep me".into(),
+                    directory: "/workspace".into(),
+                    updated_at: 1,
+                    parent_id: None,
+                    agent: None,
+                },
+            ]);
+            app.refresh_session_filter();
+            assert_eq!(app.filtered_sessions.len(), 2);
+            app.archive_session("ses_archive", cx);
+            assert!(app.settings.archived_sessions.contains("ses_archive"));
+            assert_eq!(app.filtered_sessions.len(), 1);
+            assert_eq!(
+                app.sessions[app.filtered_sessions[0]].id.as_str(),
+                "ses_keep"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn project_bulk_menu_selects_sessions_inside_that_project(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            app.sessions = Arc::new(vec![SessionSummary {
+                id: "ses_project".into(),
+                title: "Project session".into(),
+                directory: "/project".into(),
+                updated_at: 1,
+                parent_id: None,
+                agent: None,
+            }]);
+            app.settings.workspaces = vec![vela_engine::migration::WorkspaceBookmark {
+                directory: "/project".into(),
+                name: "Project".into(),
+            }];
+            app.session_projects_open = true;
+            app.expanded_session_projects.insert("/project".into());
+            app.sidebar_open = true;
+            app.sidebar_tab = SidebarTab::Sessions;
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.refresh_session_filter();
+        });
+        draw(cx);
+        let menu_button = cx
+            .debug_bounds("bulk-menu-project-0")
+            .expect("project selection menu");
+        let expand = cx
+            .debug_bounds("project-history-toggle-0")
+            .expect("project expand arrow");
+        let plus = cx
+            .debug_bounds("project-new-session-button-0")
+            .expect("project new-session plus");
+        assert!(
+            plus.left() >= expand.right(),
+            "project plus must follow the expand arrow: plus={plus:?} expand={expand:?}"
+        );
+        assert!(
+            menu_button.left() >= plus.right(),
+            "project menu must remain the right-most control: menu={menu_button:?} plus={plus:?}"
+        );
+        cx.simulate_click(menu_button.center(), gpui::Modifiers::default());
+        draw(cx);
+        let select = cx
+            .debug_bounds("session-bulk-select")
+            .expect("selection menu item");
+        cx.simulate_click(select.center(), gpui::Modifiers::default());
+        draw(cx);
+        let row = cx
+            .debug_bounds("session-row-selection")
+            .expect("project session selection indicator");
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        draw(cx);
+        app.read_with(cx, |app, _| {
+            let selection = app
+                .session_bulk_selection
+                .as_ref()
+                .expect("project selection mode");
+            assert_eq!(
+                selection.scope,
+                session_sidebar::SessionBulkScope::Project("/project".into())
+            );
+            assert!(selection.selected.contains("ses_project"));
+        });
+    }
+
+    #[gpui::test]
+    fn every_session_section_exposes_a_bulk_menu(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            app.sessions = Arc::new(vec![
+                SessionSummary {
+                    id: "ses_pinned".into(),
+                    title: "Pinned".into(),
+                    directory: "/workspace".into(),
+                    updated_at: 3,
+                    parent_id: None,
+                    agent: None,
+                },
+                SessionSummary {
+                    id: "ses_project".into(),
+                    title: "Project".into(),
+                    directory: "/project".into(),
+                    updated_at: 2,
+                    parent_id: None,
+                    agent: None,
+                },
+                SessionSummary {
+                    id: "ses_recent".into(),
+                    title: "Recent".into(),
+                    directory: "/workspace".into(),
+                    updated_at: 1,
+                    parent_id: None,
+                    agent: None,
+                },
+            ]);
+            app.settings.pinned_sessions.insert("ses_pinned".into());
+            app.settings.workspaces = vec![vela_engine::migration::WorkspaceBookmark {
+                directory: "/project".into(),
+                name: "Project".into(),
+            }];
+            app.session_projects_open = true;
+            app.expanded_session_projects.insert("/project".into());
+            app.sidebar_open = true;
+            app.sidebar_tab = SidebarTab::Sessions;
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.refresh_session_filter();
+        });
+        draw(cx);
+        for selector in [
+            "bulk-menu-recents",
+            "bulk-menu-pinned",
+            "bulk-menu-projects",
+            "bulk-menu-project-0",
+        ] {
+            assert!(
+                cx.debug_bounds(selector).is_some(),
+                "{selector} was not rendered"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn bulk_delete_reports_one_aggregated_result(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        app.update(cx, |app, cx| {
+            app.session_bulk_delete_progress =
+                Some(session_sidebar::SessionBulkDeleteProgress {
+                    remaining: 2,
+                    deleted: 0,
+                    errors: Vec::new(),
+                });
+            app.session_deletions
+                .insert("ses_one".into(), (1, "One".into()));
+            app.session_deletions
+                .insert("ses_two".into(), (2, "Two".into()));
+            app.finish_session_deletion(1, "ses_one", None, cx);
+            app.finish_session_deletion(2, "ses_two", Some("boom".into()), cx);
+        });
+        let texts = app.read_with(cx, |app, cx| app.toasts.read(cx).texts());
+        assert_eq!(
+            texts,
+            ["Deleted 1 of 2 sessions; 1 failed: boom"],
+            "bulk deletion should not emit one toast per session"
+        );
+    }
+
+    #[gpui::test]
+    fn recents_bulk_menu_and_select_mode_are_rendered(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            app.sessions = Arc::new(vec![SessionSummary {
+                id: "ses_menu".into(),
+                title: "Menu".into(),
+                directory: "/workspace".into(),
+                updated_at: 2,
+                parent_id: None,
+                agent: None,
+            }]);
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.sidebar_open = true;
+            app.sidebar_tab = SidebarTab::Sessions;
+            app.refresh_session_filter();
+        });
+        draw(cx);
+        let menu_button = cx
+            .debug_bounds("bulk-menu-recents")
+            .expect("Recents exposes the selection menu on hover");
+        cx.simulate_click(menu_button.center(), gpui::Modifiers::default());
+        draw(cx);
+        let select = cx
+            .debug_bounds("session-bulk-select")
+            .expect("selection menu item");
+        cx.simulate_click(select.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("session-bulk-bar").is_some());
+        let row = cx
+            .debug_bounds("session-title:ses_menu")
+            .expect("session row");
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(
+            app.read_with(cx, |app, _| app
+                .session_bulk_selection
+                .as_ref()
+                .is_some_and(|selection| selection.selected.contains("ses_menu")))
+        );
+        let pin = cx.debug_bounds("session-bulk-pin").expect("bulk pin action");
+        cx.simulate_click(pin.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(app.read_with(cx, |app, _| app
+            .settings
+            .pinned_sessions
+            .contains("ses_menu")));
+    }
+
+    #[gpui::test]
+    fn recents_bulk_selection_pins_selected_sessions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        app.update(cx, |app, cx| {
+            app.sessions = Arc::new(vec![
+                SessionSummary {
+                    id: "ses_a".into(),
+                    title: "A".into(),
+                    directory: "/workspace".into(),
+                    updated_at: 2,
+                    parent_id: None,
+                    agent: None,
+                },
+                SessionSummary {
+                    id: "ses_b".into(),
+                    title: "B".into(),
+                    directory: "/workspace".into(),
+                    updated_at: 1,
+                    parent_id: None,
+                    agent: None,
+                },
+            ]);
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.refresh_session_filter();
+            app.start_session_bulk_selection(
+                session_sidebar::SessionBulkScope::Recents,
+                cx,
+            );
+            app.toggle_session_bulk_selection("ses_a".into(), cx);
+            app.toggle_session_bulk_selection("ses_b".into(), cx);
+            app.apply_session_bulk_pin(true, cx);
+            assert!(app.settings.pinned_sessions.contains("ses_a"));
+            assert!(app.settings.pinned_sessions.contains("ses_b"));
+            assert!(app.session_bulk_selection.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn removing_a_project_records_a_tombstone_and_readding_clears_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        app.update(cx, |app, cx| {
+            app.settings.workspaces = vec![vela_engine::migration::WorkspaceBookmark {
+                directory: "/work/demo".into(),
+                name: "demo".into(),
+            }];
+            app.remove_saved_workspace("/work/demo".into(), cx);
+            assert!(app.settings.workspaces.is_empty());
+            assert!(app.settings.removed_workspaces.contains("/work/demo"));
+
+            app.finish_workspace_choice(true, Some("/work/demo".into()), cx);
+            assert_eq!(app.settings.workspaces.len(), 1);
+            assert!(!app.settings.removed_workspaces.contains("/work/demo"));
+        });
     }
 
     #[gpui::test]
@@ -24155,8 +27573,9 @@ mod tests {
             app.workspace_open_adds = true;
         });
         draw(cx);
-        let open = cx.debug_bounds("project-open-0").expect("project row");
-        cx.simulate_click(open.center(), gpui::Modifiers::default());
+        app.update(cx, |app, cx| {
+            app.open_saved_workspace("/fresh".into(), cx);
+        });
         cx.run_until_parked();
         assert!(
             !app.read_with(cx, |app, _| app.workspace_open_adds),
@@ -24229,6 +27648,16 @@ mod tests {
         assert!(cx.debug_bounds("breadcrumb-segment:src").is_some());
         assert!(cx.debug_bounds("breadcrumb-segment:main.rs").is_some());
         assert!(cx.debug_bounds("breadcrumb-segment:README.md").is_none());
+        let breadcrumb = cx
+            .debug_bounds("editor-breadcrumb")
+            .expect("breadcrumb container");
+        let chevron = cx
+            .debug_bounds("breadcrumb-chevron-1")
+            .expect("breadcrumb chevron");
+        assert!(
+            (f32::from(chevron.center().y) - f32::from(breadcrumb.center().y)).abs() <= 1.0,
+            "breadcrumb chevron is not vertically centered: {chevron:?} in {breadcrumb:?}"
+        );
         runtime.block_on(engine.shutdown_and_wait());
     }
     #[gpui::test]
@@ -24298,6 +27727,109 @@ mod tests {
             app.panels.close("retained-b");
             assert!(app.ui_for_mut("retained-b").is_none());
         });
+    }
+
+    #[gpui::test]
+    fn prompt_navigation_scrolls_to_the_requested_prompt(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        app.update(cx, |app, cx| {
+            app.active_id = Some("prompt-scroll".into());
+            app.transcript_list =
+                ListState::new(20, gpui::ListAlignment::Top, px(20.));
+            app.jump_to_prompt(12, cx);
+            assert_eq!(
+                app.transcript_list.logical_scroll_top().item_ix,
+                12,
+                "clicking a prompt tick must target that prompt, not snap to the top"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn clicking_a_bottom_prompt_tick_scrolls_to_it(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        let user = |id: &str, text: &str, at: i64| Block {
+            id: format!("{id}#0").into(),
+            message_id: id.into(),
+            part_id: id.into(),
+            kind: BlockKind::User,
+            text: text.into(),
+            detail: "".into(),
+            output: "".into(),
+            status: ToolStatus::None,
+            streaming: false,
+            agent: None,
+            model: None,
+            created_at: at,
+            completed_at: Some(at),
+            child_session_id: None,
+            files: Vec::new(),
+            sub_calls: Vec::new(),
+            attachments: Vec::new(),
+            progress: "".into(),
+            interrupted: false,
+        };
+        let blocks = (0..30)
+            .map(|index| {
+                user(
+                    &format!("prompt-{index}"),
+                    &format!("prompt {index} with enough text to occupy a transcript row"),
+                    index,
+                )
+            })
+            .collect::<Vec<_>>();
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..3 {
+                cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
+                    app.clone().into_any_element()
+                });
+                cx.run_until_parked();
+            }
+        };
+        app.update(cx, |app, cx| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.active_id = Some("prompt-tick-session".into());
+            app.blocks = Arc::new(blocks);
+            app.phase = SessionPhase::Idle;
+            app.rebuild_conversation_rows("prompt-tick-session", cx);
+        });
+        draw(cx);
+        app.update(cx, |app, _| {
+            app.transcript_list.scroll_to(ListOffset::default());
+        });
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.transcript_list.logical_scroll_top().item_ix),
+            0
+        );
+        let bottom = cx
+            .debug_bounds("prompt-tick-29")
+            .expect("bottom prompt tick");
+        cx.simulate_click(bottom.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(
+            app.read_with(cx, |app, _| app
+                .transcript_list
+                .logical_scroll_top()
+                .item_ix)
+                > 0,
+            "clicking the bottom tick must not snap back to the top prompt"
+        );
+        assert_eq!(
+            app.read_with(cx, |app, _| app.prompt_nav_selected),
+            Some(29),
+            "the clicked tick stays selected even when the list cannot place it at the top"
+        );
     }
 
     #[gpui::test]

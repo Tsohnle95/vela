@@ -1,7 +1,7 @@
 //! Runtime inbox plus durable local recovery, matching Vela's combined queue.
 use super::*;
 
-fn first_line(text: &str) -> String {
+pub(super) fn first_line(text: &str) -> String {
     let first = text.split('\n').next().unwrap_or_default();
     // JavaScript's substring limit is measured in UTF-16 code units. A split
     // surrogate displays as a replacement glyph in the reference as well.

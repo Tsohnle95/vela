@@ -6,10 +6,16 @@ license.workspace = true
 
 [features]
 transcript-bench = []
+# Native session-switch and transcript-scroll benchmark (scripts/bench-perf.sh).
+perf-bench = []
 
 [[example]]
 name = "transcript-bench"
 required-features = ["transcript-bench"]
+
+[[example]]
+name = "perf-bench"
+required-features = ["perf-bench"]
 
 [dependencies]
 uuid = { workspace = true }
@@ -21,12 +27,14 @@ vela-browser = { workspace = true }
 gpui = { workspace = true }
 url = "2"
 base64 = "0.22"
+qrcode = { workspace = true }
 percent-encoding = "2"
 gpui_platform = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+libc = { workspace = true }
 unicode-linebreak = "=0.1.5"
 unicode-segmentation = "1"
 image = { version = "=0.25.10", default-features = false, features = ["png"] }

@@ -40,10 +40,18 @@ impl VelaApp {
         self.model_picker_scroll
             .native_handle()
             .set_offset(point(px(0.), px(0.)));
-        if self.models.is_empty()
-            && let Some(session) = self.active_id.clone()
-        {
-            self.engine.load_catalog(session);
+        if self.models.is_empty() {
+            if let Some(session) = self.active_id.clone() {
+                self.engine.load_catalog(session);
+            } else {
+                let directory = std::env::current_dir()
+                    .ok()
+                    .map(|directory| directory.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if !directory.is_empty() {
+                    self.engine.load_catalog_for_directory(directory);
+                }
+            }
         }
         cx.notify();
     }
@@ -146,16 +154,22 @@ impl VelaApp {
             .aria_selected(selected && !settings)
             .focusable()
             .tab_stop(true)
-            .h(px(25.))
+            .h(px(30.))
             .flex_shrink_0()
+            .mb(px(1.))
             .px(px(8.))
-            .rounded(px(6.))
+            .rounded(px(8.))
             .flex()
             .items_center()
             .gap(px(8.))
-            .text_size(px(12.5))
-            .line_height(px(15.))
-            .text_color(if selected { theme.text } else { theme.dim })
+            .text_size(px(13.))
+            .line_height(px(16.))
+            .bg(if selected && !settings {
+                theme.selected
+            } else {
+                theme::rgba(0, 0, 0, 0.)
+            })
+            .text_color(theme.text)
             .when(settings && !shown, |row| row.opacity(0.5))
             .cursor_pointer()
             .hover(|style| style.bg(theme.selected).text_color(theme.text))
@@ -168,25 +182,17 @@ impl VelaApp {
                     app.choose_model(selection.clone(), cx);
                 }
             }))
-            .child(
-                div()
-                    .w(px(16.))
-                    .flex_shrink_0()
-                    .font_family("codicon")
-                    .text_size(px(16.))
-                    .text_color(if settings {
-                        if shown { theme.green } else { theme.faint }
-                    } else {
-                        theme.accent
-                    })
-                    .child(if settings {
-                        icon(if shown { "ea70" } else { "eae7" })
-                    } else if selected {
-                        icon("eab2")
-                    } else {
-                        SharedString::default()
-                    }),
-            )
+            .when(settings, |row| {
+                row.child(
+                    div()
+                        .w(px(16.))
+                        .flex_shrink_0()
+                        .font_family("codicon")
+                        .text_size(px(16.))
+                        .text_color(if shown { theme.green } else { theme.faint })
+                        .child(icon(if shown { "ea70" } else { "eae7" })),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -194,6 +200,15 @@ impl VelaApp {
                     .truncate()
                     .child(SharedString::from(name.clone())),
             )
+            .when(selected && !settings, |row| {
+                row.child(
+                    div()
+                        .font_family("codicon")
+                        .text_size(px(15.))
+                        .text_color(theme.text)
+                        .child(icon("eab2")),
+                )
+            })
             .when(!settings, |row| {
                 row.child(crate::scroll::focus_control(
                     SharedString::from(format!("favorite-focus-{favorite_row}-{key}")),
@@ -388,7 +403,7 @@ impl VelaApp {
         let menu = div()
             .id("model-picker-menu")
             .debug_selector(|| "model-picker-menu".into())
-            .track_focus(&self.picker_anchors.scope)
+            .track_focus(&self.picker_anchors.handle(PickerKind::Model))
             .role(gpui::Role::Menu)
             .aria_label(if settings {
                 "Model settings"
@@ -442,24 +457,19 @@ impl VelaApp {
                     .gap(px(8.))
                     .px(px(4.))
                     .pt(px(2.))
-                    .pb(px(6.))
-                    .mb(px(4.))
-                    .border_b_1()
-                    .border_color(theme.border)
+                    .pb(px(7.))
+                    .mb(px(2.))
                     .child(
                         div()
                             .px(px(4.))
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme.faint)
-                            .child(crate::typography::TrackedText::new(
-                                if settings {
-                                    "MODEL SETTINGS"
-                                } else {
-                                    "MODEL SELECTION"
-                                },
-                                px(0.6),
-                            )),
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.dim)
+                            .child(if settings {
+                                "Model settings"
+                            } else {
+                                "Select model"
+                            }),
                     )
                     .child(
                         div()
@@ -497,6 +507,8 @@ impl VelaApp {
             )
             .child(
                 div()
+                    .id("model-search")
+                    .debug_selector(|| "model-search".into())
                     .h(px(28.))
                     .flex_shrink_0()
                     .mb(px(4.))
@@ -535,9 +547,10 @@ impl VelaApp {
                             .text_color(theme.dim)
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.selected).text_color(theme.text))
-                            .on_click(cx.listener(|app, _, _, cx| {
+                            .on_click(cx.listener(|app, _, window, cx| {
                                 app.picker = Some(PickerKind::Strength);
                                 app.picker_anchors.pending = Some(PickerKind::Strength);
+                                window.focus(&app.picker_anchors.scope, cx);
                                 cx.notify();
                             }))
                             .child(div().w(px(16.)).flex_shrink_0())
@@ -561,6 +574,54 @@ impl VelaApp {
         let no_results = favorites.is_empty() && groups.is_empty();
         let mut content = menu;
         let mut first = true;
+        if !settings
+            && let Some(default) = self.default_model.clone()
+        {
+            let choice = default.clone();
+            content = content.child(
+                div()
+                    .id("model-default-row")
+                    .debug_selector(|| "model-default-row".into())
+                    .role(gpui::Role::Button)
+                    .aria_label("Default")
+                    .focusable()
+                    .tab_stop(true)
+                    .min_h(px(44.))
+                    .mb(px(2.))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.selected))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.choose_model(choice.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(theme.text)
+                                    .child("Default"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme.dim)
+                                    .child("Recommended set of models"),
+                            ),
+                    ),
+            );
+            first = false;
+        }
         if !favorites.is_empty() {
             let mut group = div()
                 .flex()
@@ -577,7 +638,14 @@ impl VelaApp {
             content = content.child(group);
             first = false;
         }
+        let flat_single_provider = !settings && groups.len() == 1;
         for (provider, models) in groups {
+            if flat_single_provider {
+                for model in models {
+                    content = content.child(self.model_option(model, false, cx));
+                }
+                continue;
+            }
             let mut group = div()
                 .flex()
                 .flex_col()

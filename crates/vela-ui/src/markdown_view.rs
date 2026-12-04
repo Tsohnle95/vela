@@ -4,54 +4,82 @@ use vela_core::markdown::{self, CodeBlockKind, Event, Tag, Node};
 #[cfg(test)]
 use vela_core::markdown::{heal_streaming_markdown, tree};
 
-/// A transcript-order position: user message ordinal, prose segment, byte.
+/// A transcript-order position: selectable prose unit ordinal, prose segment,
+/// byte offset. A unit is one user message or one rendered assistant prose
+/// block, so a drag can span both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct UserSelectionPoint {
-    pub message: usize,
+pub(super) struct ProseSelectionPoint {
+    pub unit: usize,
     pub segment: usize,
     pub offset: usize,
 }
 
-/// A document-order selection over a user message's rendered prose segments.
+/// A document-order selection over a selectable prose unit's rendered segments.
 #[derive(Clone)]
-pub(super) enum UserSelectionChange {
+pub(super) enum ProseSelectionChange {
     Start {
-        point: UserSelectionPoint,
+        point: ProseSelectionPoint,
         text: SharedString,
         click_count: usize,
         shift: bool,
     },
     Extend {
-        point: UserSelectionPoint,
+        point: ProseSelectionPoint,
     },
     End,
 }
 
-pub(super) type UserSelectionHandler =
-    std::rc::Rc<dyn Fn(UserSelectionChange, &mut Window, &mut App)>;
+pub(super) type ProseSelectionHandler =
+    std::rc::Rc<dyn Fn(ProseSelectionChange, &mut Window, &mut App)>;
 
-/// Registration for browser-style selection while a user document renders.
-pub(super) struct UserSelectionSpec {
-    pub message: usize,
-    pub anchor: Option<UserSelectionPoint>,
-    pub head: Option<UserSelectionPoint>,
-    pub segments: std::rc::Rc<std::cell::RefCell<Vec<SharedString>>>,
+/// Which renderer a prose projection must mirror. User bubbles paint fenced
+/// code exactly as authored; agent prose paints ANSI fences as their cleaned
+/// display text, so the selectable segments must follow the same transform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProseSurface {
+    User,
+    Answer,
+}
+
+/// Registration for browser-style selection while a selectable prose document
+/// renders. `segments` is the document-order text projection for the unit; the
+/// document consumes one segment per painted run, so highlights and copied
+/// characters always describe the same bytes even for unpainted rows.
+pub(super) struct ProseSelectionSpec {
+    pub unit: usize,
+    pub anchor: Option<ProseSelectionPoint>,
+    pub head: Option<ProseSelectionPoint>,
+    pub segments: Arc<[SharedString]>,
     pub drag: std::rc::Rc<std::cell::Cell<bool>>,
     pub fill: gpui::Rgba,
-    pub on_change: UserSelectionHandler,
+    pub on_change: ProseSelectionHandler,
 }
 
 struct SelectionDocument {
-    message: usize,
-    anchor: Option<UserSelectionPoint>,
-    head: Option<UserSelectionPoint>,
-    segments: std::rc::Rc<std::cell::RefCell<Vec<SharedString>>>,
+    unit: usize,
+    anchor: Option<ProseSelectionPoint>,
+    head: Option<ProseSelectionPoint>,
+    segments: Arc<[SharedString]>,
+    painted: std::cell::Cell<usize>,
     drag: std::rc::Rc<std::cell::Cell<bool>>,
     fill: gpui::Rgba,
-    on_change: UserSelectionHandler,
+    on_change: ProseSelectionHandler,
 }
 
 impl SelectionDocument {
+    fn new(spec: ProseSelectionSpec) -> Self {
+        Self {
+            unit: spec.unit,
+            anchor: spec.anchor,
+            head: spec.head,
+            segments: spec.segments,
+            painted: std::cell::Cell::new(0),
+            drag: spec.drag,
+            fill: spec.fill,
+            on_change: spec.on_change,
+        }
+    }
+
     fn local_range(&self, segment: usize, len: usize) -> Option<std::ops::Range<usize>> {
         let (anchor, head) = (self.anchor?, self.head?);
         let (start, end) = if anchor <= head {
@@ -59,10 +87,10 @@ impl SelectionDocument {
         } else {
             (head, anchor)
         };
-        if self.message < start.message || self.message > end.message {
+        if self.unit < start.unit || self.unit > end.unit {
             return None;
         }
-        let from = if self.message == start.message {
+        let from = if self.unit == start.unit {
             if segment < start.segment {
                 return None;
             }
@@ -74,7 +102,7 @@ impl SelectionDocument {
         } else {
             0
         };
-        let to = if self.message == end.message {
+        let to = if self.unit == end.unit {
             if segment > end.segment {
                 return None;
             }
@@ -89,23 +117,45 @@ impl SelectionDocument {
         (from < to).then_some(from..to)
     }
 
-    /// Register a segment that contributes text to a selection without being
-    /// painted by an inline flow (used for image alt text).
-    fn register(&mut self, text: &str) -> usize {
-        let segment = self.segments.borrow().len();
-        self.segments.borrow_mut().push(SharedString::from(text));
+    /// Consume the next projected segment for this unit. Image alt text and
+    /// inline runs both participate, matching the projection's document order.
+    fn consume(&self, text: &str) -> usize {
+        let segment = self.painted.get();
+        self.painted.set(segment + 1);
+        match self.segments.get(segment) {
+            Some(projected) => {
+                debug_assert_eq!(
+                    projected.as_ref(),
+                    text,
+                    "selectable prose projection diverged from the rendered document"
+                );
+            }
+            None => {
+                debug_assert!(
+                    false,
+                    "selectable prose projection ended before the rendered document did"
+                );
+            }
+        }
         segment
     }
 
-    fn binding(&mut self, text: &str) -> inline_flow::SelectionBinding {
+    /// Register a segment that contributes text to a selection without being
+    /// painted by an inline flow (image alt text), reporting whether it is
+    /// inside the selection.
+    fn register(&self, alt: &str) -> bool {
+        let segment = self.consume(alt);
+        self.local_range(segment, alt.len()).is_some()
+    }
+
+    fn binding(&self, text: &str) -> inline_flow::SelectionBinding {
         self.binding_shared(SharedString::from(text))
     }
 
-    fn binding_shared(&mut self, text: SharedString) -> inline_flow::SelectionBinding {
-        let segment = self.segments.borrow().len();
-        self.segments.borrow_mut().push(text.clone());
+    fn binding_shared(&self, text: SharedString) -> inline_flow::SelectionBinding {
+        let segment = self.consume(&text);
         let range = self.local_range(segment, text.len());
-        let message = self.message;
+        let unit = self.unit;
         let handler = self.on_change.clone();
         let on_change: inline_flow::SelectionHandler =
             std::rc::Rc::new(move |change, window, cx| {
@@ -115,9 +165,9 @@ impl SelectionDocument {
                         text,
                         click_count,
                         shift,
-                    } => UserSelectionChange::Start {
-                        point: UserSelectionPoint {
-                            message,
+                    } => ProseSelectionChange::Start {
+                        point: ProseSelectionPoint {
+                            unit,
                             segment,
                             offset: index,
                         },
@@ -126,15 +176,15 @@ impl SelectionDocument {
                         shift,
                     },
                     inline_flow::SelectionChange::Extend { index } => {
-                        UserSelectionChange::Extend {
-                            point: UserSelectionPoint {
-                                message,
+                        ProseSelectionChange::Extend {
+                            point: ProseSelectionPoint {
+                                unit,
                                 segment,
                                 offset: index,
                             },
                         }
                     }
-                    inline_flow::SelectionChange::End => UserSelectionChange::End,
+                    inline_flow::SelectionChange::End => ProseSelectionChange::End,
                 };
                 handler(change, window, cx);
             });
@@ -144,6 +194,15 @@ impl SelectionDocument {
             drag: self.drag.clone(),
             on_change,
         }
+    }
+
+    #[cfg(debug_assertions)]
+    fn debug_assert_consumed(&self) {
+        debug_assert_eq!(
+            self.painted.get(),
+            self.segments.len(),
+            "selectable prose projection has segments the rendered document never painted"
+        );
     }
 }
 
@@ -684,12 +743,8 @@ fn render_image(
     let selected = context
         .ui
         .selection
-        .as_mut()
-        .map(|document| {
-            let segment = document.register(alt);
-            document.local_range(segment, alt.len()).is_some()
-        })
-        .unwrap_or(false);
+        .as_ref()
+        .is_some_and(|document| document.register(alt));
     let background = if context.user {
         theme.user_bubble
     } else {
@@ -796,15 +851,17 @@ fn inline_element(
     }
     // Plain, very long prose does not need per-word interaction geometry.
     // Shape it as one wrapped native run instead of allocating a shaped
-    // element for every word. Keep the exact source and accessibility label.
+    // element for every word. Keep the exact source and accessibility label,
+    // and carry the selection binding so a large answer paragraph stays both
+    // cheap to lay out and selectable.
     if result.text.len() >= 16 * 1024
         && result.text.is_ascii()
         && result.runs.len() == 1
         && result.code.is_empty()
         && result.links.is_empty()
-        && selection.is_none()
     {
         return crate::preformatted::PreformattedText::with_runs(result.text, true, result.runs)
+            .with_selection(selection)
             .into_any_element();
     }
     // Accumulate CSS fractional line heights before the containing block is
@@ -827,7 +884,7 @@ fn plain_inline(
     key: &str,
     ink: gpui::Rgba,
     theme: &Theme,
-    selection: Option<&mut SelectionDocument>,
+    selection: Option<&SelectionDocument>,
     streaming: Option<bool>,
 ) -> AnyElement {
     let text = SharedString::from(source.clone());
@@ -887,7 +944,7 @@ fn inline(
     let label = result.text.clone();
     let math_source = (!result.math_sources.is_empty())
         .then(|| format!("TeX: {}", result.math_sources.join(" | ")));
-    let binding = context.ui.selection.as_mut().map(|document| document.binding(&result.text));
+    let binding = context.ui.selection.as_ref().map(|document| document.binding(&result.text));
     div()
         .id(SharedString::from(format!("label:{key}")))
         .debug_selector(|| format!("label:{key}"))
@@ -924,7 +981,7 @@ fn user_inline(
     key: &str,
     ink: gpui::Rgba,
     theme: &Theme,
-    selection: Option<&mut SelectionDocument>,
+    selection: Option<&SelectionDocument>,
 ) -> AnyElement {
     let result = user_inline_nodes(nodes, ink, theme);
     let binding = selection.map(|document| document.binding(&result.text));
@@ -972,7 +1029,7 @@ pub(super) fn user_block(
     ui: &mut MarkdownUi,
     window: &mut Window,
     cx: &mut Context<VelaApp>,
-    selection: Option<UserSelectionSpec>,
+    selection: Option<ProseSelectionSpec>,
 ) -> AnyElement {
     user_shared(block.text.clone(), key, theme, ui, window, cx, selection)
 }
@@ -984,18 +1041,10 @@ fn user_shared(
     ui: &mut MarkdownUi,
     window: &mut Window,
     cx: &mut Context<VelaApp>,
-    selection: Option<UserSelectionSpec>,
+    selection: Option<ProseSelectionSpec>,
 ) -> AnyElement {
     if let Some(spec) = selection {
-        ui.selection = Some(SelectionDocument {
-            message: spec.message,
-            anchor: spec.anchor,
-            head: spec.head,
-            segments: spec.segments,
-            drag: spec.drag,
-            fill: spec.fill,
-            on_change: spec.on_change,
-        });
+        ui.selection = Some(SelectionDocument::new(spec));
     }
     let mut context = RenderContext {
         ui,
@@ -1010,6 +1059,7 @@ fn user_shared(
     };
     let prepared = context.ui.document_shared(key, source.clone(), false);
     let (content, label) = user_document_nodes(&source, prepared.nodes(), key, theme, &mut context);
+    let content = finish_selectable_document(content, &context);
     context.ui.selection = None;
     bubble(content, key, theme, label)
 }
@@ -1033,7 +1083,7 @@ fn user_document_nodes(
 ) -> (AnyElement, Option<SharedString>) {
     if let [Node::PlainText(source)] = nodes {
         return (
-            plain_inline(source, &format!("user:{key}"), theme.text, theme, context.ui.selection.as_mut(), None),
+            plain_inline(source, &format!("user:{key}"), theme.text, theme, context.ui.selection.as_ref(), None),
             Some(SharedString::from(source.clone())),
         );
     }
@@ -1044,7 +1094,7 @@ fn user_document_nodes(
                 key,
                 theme.text,
                 theme,
-                context.ui.selection.as_mut(),
+                context.ui.selection.as_ref(),
             ),
             Some(SharedString::from(text.to_owned())),
         );
@@ -1067,7 +1117,7 @@ fn single_text_paragraph(nodes: &[Node]) -> bool {
     matches!(nodes,[Node::Container(Tag::Paragraph,children)] if !image_parts(children,None).iter().any(|part|matches!(part,InlinePart::Image {..})))
 }
 
-pub(super) struct UserSegmentProjection {
+pub(super) struct ProseProjection {
     pub texts: Vec<SharedString>,
     pub images: Vec<(usize, Arc<gpui::Image>)>,
 }
@@ -1090,45 +1140,88 @@ impl SegmentCollector {
             self.images.push((index, image));
         }
     }
+
+    fn into_projection(self) -> ProseProjection {
+        ProseProjection { texts: self.texts, images: self.images }
+    }
 }
 
-/// Project a user document's selectable text and image bytes without
-/// rendering. This mirrors the segment registration in
-/// `user_document`/`render` so Cmd+A can include user messages whose
-/// virtualized rows have never been painted.
+/// Project a prose unit's selectable text and image bytes without rendering.
+/// This mirrors the segment consumption in `user_shared` and `render`, so
+/// Cmd+A and Cmd+C can include prose whose virtualized rows have never painted.
 #[cfg(test)]
-pub(super) fn user_segment_texts(
+pub(super) fn prose_segment_texts(
     text: &str,
     ink: gpui::Rgba,
     theme: &Theme,
-) -> UserSegmentProjection {
+    surface: ProseSurface,
+) -> ProseProjection {
     let nodes = tree(&mut markdown::events(text).into_iter());
-    user_segments_nodes(&nodes, ink, theme)
+    prose_segments_nodes(&nodes, ink, theme, surface)
 }
 
-pub(super) fn user_segment_texts_block_cached(
+pub(super) fn prose_segment_texts_block_cached(
     block: &Block,
     ink: gpui::Rgba,
     theme: &Theme,
     ui: &MarkdownUi,
-) -> UserSegmentProjection {
-    let document = ui.document_shared(&block.id, block.text.clone(), false);
-    user_segments_nodes(document.nodes(), ink, theme)
+    surface: ProseSurface,
+) -> ProseProjection {
+    // The document cache key and streaming flag must match `user_shared` and
+    // `block` exactly, or the projection would describe different syntax than
+    // the document the row paints.
+    let streaming = surface == ProseSurface::Answer && block.streaming;
+    let document = ui.document_shared(&block.id, block.text.clone(), streaming);
+    match surface {
+        ProseSurface::User => prose_segments_nodes(document.nodes(), ink, theme, surface),
+        ProseSurface::Answer => {
+            let mut segments = SegmentCollector::default();
+            for section in document.sections.iter() {
+                collect_segments(&section.nodes, ink, theme, surface, &mut segments);
+            }
+            segments.into_projection()
+        }
+    }
 }
 
-fn user_segments_nodes(nodes: &[Node], ink: gpui::Rgba, theme: &Theme) -> UserSegmentProjection {
+fn prose_segments_nodes(
+    nodes: &[Node],
+    ink: gpui::Rgba,
+    theme: &Theme,
+    surface: ProseSurface,
+) -> ProseProjection {
     if let [Node::PlainText(source)] = nodes {
-        return UserSegmentProjection { texts: vec![SharedString::from(source.clone())], images: Vec::new() };
+        return ProseProjection {
+            texts: vec![SharedString::from(source.clone())],
+            images: Vec::new(),
+        };
     }
     if single_text_paragraph(nodes) {
-        return UserSegmentProjection {
+        return ProseProjection {
             texts: vec![SharedString::from(user_inline_nodes(nodes, ink, theme).text)],
             images: Vec::new(),
         };
     }
     let mut segments = SegmentCollector::default();
-    collect_segments(nodes, ink, theme, &mut segments);
-    UserSegmentProjection { texts: segments.texts, images: segments.images }
+    collect_segments(nodes, ink, theme, surface, &mut segments);
+    segments.into_projection()
+}
+
+/// Fenced code paints its cleaned display text for agent prose (ANSI fences
+/// strip their escape sequences) and its authored text inside user bubbles.
+fn prose_code_text(kind: &CodeBlockKind, raw: &str, surface: ProseSurface) -> String {
+    if surface == ProseSurface::User {
+        return raw.to_owned();
+    }
+    let language = match kind {
+        CodeBlockKind::Fenced(info) if !info.is_empty() => info.as_ref(),
+        _ => "text",
+    };
+    if crate::syntax::live_language(language) == Some("ansi") {
+        crate::syntax::ansi(raw).0
+    } else {
+        raw.to_owned()
+    }
 }
 
 fn collect_inline(
@@ -1146,10 +1239,11 @@ fn collect_segments(
     nodes: &[Node],
     ink: gpui::Rgba,
     theme: &Theme,
+    surface: ProseSurface,
     out: &mut SegmentCollector,
 ) {
     for node in nodes {
-        collect_node(node, ink, theme, out);
+        collect_node(node, ink, theme, surface, out);
     }
 }
 
@@ -1157,6 +1251,7 @@ fn collect_node(
     node: &Node,
     ink: gpui::Rgba,
     theme: &Theme,
+    surface: ProseSurface,
     out: &mut SegmentCollector,
 ) {
     let Node::Container(tag, children) = node else {
@@ -1188,7 +1283,7 @@ fn collect_node(
         Tag::Paragraph | Tag::Heading { .. } => {
             collect_inline(children, ink, theme, out);
         }
-        Tag::BlockQuote(_) => collect_segments(children, ink, theme, out),
+        Tag::BlockQuote(_) => collect_segments(children, ink, theme, surface, out),
         Tag::List(_) => {
             for child in children {
                 let body = if let Node::Container(Tag::Item, body) = child {
@@ -1201,18 +1296,17 @@ fn collect_node(
                     .filter(|node| !matches!(node, Node::Leaf(Event::TaskListMarker(_))))
                     .cloned()
                     .collect::<Vec<_>>();
-                collect_segments(&body, ink, theme, out);
+                collect_segments(&body, ink, theme, surface, out);
             }
         }
-        Tag::CodeBlock(_) => {
+        Tag::CodeBlock(kind) => {
             let mut inline = Inline::default();
             flatten(children, &InlineStyle::default(), &mut inline, ink, theme);
             let raw = inline
                 .text
                 .strip_suffix('\n')
-                .unwrap_or(&inline.text)
-                .to_owned();
-            out.text(raw);
+                .unwrap_or(&inline.text);
+            out.text(prose_code_text(kind, raw, surface));
         }
         Tag::Table(_) => {
             for row in children {
@@ -1920,28 +2014,7 @@ fn table_cell(
 }
 
 fn math_block(tex: &str, key: &str, theme: &Theme) -> AnyElement {
-    let text = crate::math::render(tex);
-    let id = format!("math-block:{key}");
-    let debug = id.clone();
-    div()
-        .id(SharedString::from(id))
-        .debug_selector(move || debug.clone())
-        .role(gpui::Role::Label)
-        .aria_label(format!("Math: {text}"))
-        .aria_description(format!("TeX: {tex}"))
-        .w_full()
-        .flex()
-        .justify_center()
-        .py(px(8.))
-        .text_size(px(15.))
-        .line_height(px(24.))
-        .text_color(theme.text)
-        .font(Font {
-            family: crate::math::MATH_FONT.into(),
-            ..theme::agent_font()
-        })
-        .child(SharedString::from(text))
-        .into_any_element()
+    super::math_layout::block(tex, key, theme)
 }
 
 fn render(
@@ -1952,7 +2025,7 @@ fn render(
     context: &mut RenderContext,
 ) -> AnyElement {
     if let Node::PlainText(source) = node {
-        return plain_inline(source, key, ink, theme, context.ui.selection.as_mut(), (!context.user && context.answer.is_some()).then_some(context.streaming));
+        return plain_inline(source, key, ink, theme, context.ui.selection.as_ref(), (!context.user && context.answer.is_some()).then_some(context.streaming));
     }
     let Node::Container(tag, children) = node else {
         return if matches!(node, Node::Leaf(Event::Rule)) {
@@ -2218,7 +2291,7 @@ fn render(
                 let binding = context
                     .ui
                     .selection
-                    .as_mut()
+                    .as_ref()
                     .map(|document| document.binding(&raw));
                 return div()
                     .id(SharedString::from(format!("user-code:{key}")))
@@ -2269,6 +2342,11 @@ fn render(
                     syntax_runs(language, &raw, context.streaming, theme, ink),
                 )
             };
+            let selection = context
+                .ui
+                .selection
+                .as_ref()
+                .map(|document| document.binding(&display));
             let copy = code_button(
                 key,
                 if copied { "Copied" } else { "Copy" },
@@ -2337,11 +2415,13 @@ fn render(
                                     wrap,
                                     runs,
                                 )
+                                .with_selection(selection)
                                 .into_any_element(),
                                 None => crate::preformatted::PreformattedText::new(
                                     display.clone(),
                                     wrap,
                                 )
+                                .with_selection(selection)
                                 .into_any_element(),
                             }),
                     )
@@ -2545,6 +2625,9 @@ pub(super) struct BlockContext<'a> {
     pub ui: &'a mut MarkdownUi,
     pub list: ListState,
     pub answer: Option<Arc<str>>,
+    /// Selectable prose registration for this row, absent on non-prose
+    /// surfaces such as system notices.
+    pub selection: Option<ProseSelectionSpec>,
 }
 pub(super) fn block(
     block: &Block,
@@ -2554,23 +2637,29 @@ pub(super) fn block(
     window: &mut Window,
     cx: &mut Context<VelaApp>,
 ) -> AnyElement {
-    document_shared(
-        block.text.clone(),
-        &block.id,
-        ink,
-        theme,
-        &mut RenderContext {
-            ui: context.ui,
-            window,
-            owner: Some(cx.weak_entity()),
-            cx,
-            user: false,
-            streaming: block.streaming,
-            list_depth: 0,
-            list: Some(context.list),
-            answer: context.answer,
-        },
-    )
+    let BlockContext {
+        ui,
+        list,
+        answer,
+        selection,
+    } = context;
+    let mut context = RenderContext {
+        ui,
+        window,
+        owner: Some(cx.weak_entity()),
+        cx,
+        user: false,
+        streaming: block.streaming,
+        list_depth: 0,
+        list: Some(list),
+        answer,
+    };
+    if let Some(spec) = selection {
+        context.ui.selection = Some(SelectionDocument::new(spec));
+    }
+    let element = document_shared(block.text.clone(), &block.id, ink, theme, &mut context);
+    context.ui.selection = None;
+    element
 }
 
 #[cfg(test)]
@@ -2582,7 +2671,8 @@ fn document(
     context: &mut RenderContext,
 ) -> AnyElement {
     let prepared = context.ui.document(key, text, context.streaming);
-    prepared_document(&prepared, key, ink, theme, context)
+    let element = prepared_document(&prepared, key, ink, theme, context);
+    finish_selectable_document(element, context)
 }
 
 fn document_shared(
@@ -2593,7 +2683,18 @@ fn document_shared(
     context: &mut RenderContext,
 ) -> AnyElement {
     let prepared = context.ui.document_shared(key, source, context.streaming);
-    prepared_document(&prepared, key, ink, theme, context)
+    let element = prepared_document(&prepared, key, ink, theme, context);
+    finish_selectable_document(element, context)
+}
+
+/// Debug oracle for projection/renderer drift: every projected segment must
+/// have been consumed by something the document actually painted.
+fn finish_selectable_document(element: AnyElement, _context: &RenderContext) -> AnyElement {
+    #[cfg(debug_assertions)]
+    if let Some(document) = _context.ui.selection.as_ref() {
+        document.debug_assert_consumed();
+    }
+    element
 }
 
 fn prepared_document(
@@ -2644,12 +2745,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn user_segment_projection_matches_structured_document_order() {
+    fn user_prose_projection_matches_structured_document_order() {
         let theme = Theme::default();
-        let projection = user_segment_texts(
+        let projection = prose_segment_texts(
             "# Title\n\nFirst.\n\n- a\n- b\n\n```\ncode\n```\n\n![alt](file:///x.png)",
             theme.text,
             &theme,
+            ProseSurface::User,
         );
         assert_eq!(
             projection.texts,
@@ -2662,12 +2764,13 @@ mod tests {
     }
 
     #[test]
-    fn user_segment_projection_carries_image_bytes_with_their_segment() {
+    fn user_prose_projection_carries_image_bytes_with_their_segment() {
         let theme = Theme::default();
-        let projection = user_segment_texts(
+        let projection = prose_segment_texts(
             "before ![pic](data:image/png;base64,iVBORw0KGgo=) after",
             theme.text,
             &theme,
+            ProseSurface::User,
         );
         assert_eq!(projection.texts.len(), 3);
         assert_eq!(projection.images.len(), 1);
@@ -2676,9 +2779,27 @@ mod tests {
     }
 
     #[test]
+    fn answer_prose_projection_uses_cleaned_ansi_code_text() {
+        let theme = Theme::default();
+        let projection = prose_segment_texts(
+            "Before\n\n```ansi\n\u{1b}[31mred\u{1b}[0m plain\n```",
+            theme.text,
+            &theme,
+            ProseSurface::Answer,
+        );
+        assert_eq!(
+            projection.texts,
+            vec!["Before", "red plain"]
+                .into_iter()
+                .map(SharedString::from)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn rust_type_tokens_use_the_github_type_palette() {
-        let light = Theme::from_profile(vela_core::appearance::profile("codex"));
-        let dark = Theme::from_profile(vela_core::appearance::profile("codex-dark"));
+        let light = Theme::from_profile(vela_core::appearance::profile("daybreak"));
+        let dark = Theme::from_profile(vela_core::appearance::profile("midnight"));
         assert_eq!(
             syntax_color(crate::syntax::SyntaxToken::Type, &light),
             gpui::rgb(0x953800)
@@ -2897,6 +3018,179 @@ mod tests {
         code: Option<String>,
         language: &'static str,
     }
+    struct SelectableProseFixture {
+        ui: MarkdownUi,
+        source: &'static str,
+        segments: Arc<[SharedString]>,
+        head: ProseSelectionPoint,
+    }
+    impl Render for SelectableProseFixture {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let theme = Theme::default();
+            let mut context = RenderContext {
+                ui: &mut self.ui,
+                window,
+                cx,
+                owner: None,
+                user: false,
+                streaming: false,
+                list_depth: 0,
+                list: None,
+                answer: Some(Arc::from("answer")),
+            };
+            context.ui.selection = Some(SelectionDocument::new(ProseSelectionSpec {
+                unit: 0,
+                anchor: Some(ProseSelectionPoint {
+                    unit: 0,
+                    segment: 0,
+                    offset: 0,
+                }),
+                head: Some(self.head),
+                segments: self.segments.clone(),
+                drag: std::rc::Rc::new(std::cell::Cell::new(false)),
+                fill: theme.accent,
+                on_change: std::rc::Rc::new(|_, _, _| {}),
+            }));
+            div()
+                .w(px(460.))
+                .child(document(self.source, "answer-projection", theme.text, &theme, &mut context))
+        }
+    }
+
+    /// The projection is the only authority for both painting and copying, so
+    /// every painted run must consume exactly the segment projected for it.
+    /// `SelectionDocument` asserts that as the document renders.
+    struct StreamingProseFixture {
+        ui: MarkdownUi,
+        source: &'static str,
+        block: vela_core::transcript::Block,
+    }
+    impl Render for StreamingProseFixture {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let theme = Theme::default();
+            let projection = prose_segment_texts_block_cached(
+                &self.block,
+                theme.text,
+                &theme,
+                &self.ui,
+                ProseSurface::Answer,
+            );
+            let mut context = RenderContext {
+                ui: &mut self.ui,
+                window,
+                cx,
+                owner: None,
+                user: false,
+                streaming: true,
+                list_depth: 0,
+                list: None,
+                answer: Some(Arc::from("answer")),
+            };
+            context.ui.selection = Some(SelectionDocument::new(ProseSelectionSpec {
+                unit: 0,
+                anchor: Some(ProseSelectionPoint {
+                    unit: 0,
+                    segment: 0,
+                    offset: 0,
+                }),
+                head: Some(ProseSelectionPoint {
+                    unit: 0,
+                    segment: projection.texts.len().saturating_sub(1),
+                    offset: projection.texts.last().map(|text| text.len()).unwrap_or(0),
+                }),
+                segments: projection.texts.into(),
+                drag: std::rc::Rc::new(std::cell::Cell::new(false)),
+                fill: theme.accent,
+                on_change: std::rc::Rc::new(|_, _, _| {}),
+            }));
+            div()
+                .w(px(460.))
+                .child(document(self.source, &self.block.id, theme.text, &theme, &mut context))
+        }
+    }
+
+    fn answer_block(id: &str, text: &str, streaming: bool) -> vela_core::transcript::Block {
+        vela_core::transcript::Block {
+            id: id.into(),
+            message_id: "message".into(),
+            part_id: id.into(),
+            kind: vela_core::transcript::BlockKind::Assistant,
+            text: text.into(),
+            detail: String::new().into(),
+            output: String::new().into(),
+            status: vela_core::transcript::ToolStatus::None,
+            streaming,
+            agent: None,
+            model: None,
+            created_at: 0,
+            completed_at: None,
+            child_session_id: None,
+            files: Vec::new(),
+            sub_calls: Vec::new(),
+            attachments: Vec::new(),
+            progress: Arc::from(""),
+            interrupted: false,
+        }
+    }
+
+    #[gpui::test]
+    fn answer_prose_projection_matches_paint_order(cx: &mut gpui::TestAppContext) {
+        let theme = Theme::default();
+        let source = "# Heading\n\nParagraph with **bold** and `code` and [link](https://example.com).\n\n- one\n  - nested\n- [x] done\n- [ ] open\n\n> quote\n>\n> - quoted item\n\n| A | B |\n| --- | --- |\n| 1 | ![cell](file:///missing.png) |\n\n```ansi\n\u{1b}[31mred\u{1b}[0m\n```\n\n```rust\nfn main() {}\n```\n\nLine with hard break  \nnext line with $x^2$ math.\n\n![alt](file:///missing.png)";
+        let projection = prose_segment_texts(source, theme.text, &theme, ProseSurface::Answer);
+        assert!(
+            projection.texts.iter().any(|text| text.as_ref() == "red"),
+            "ANSI fences project their cleaned display text: {:?}",
+            projection.texts
+        );
+        assert!(
+            projection.texts.iter().any(|text| text.as_ref() == "cell"),
+            "table image cells contribute their alt text: {:?}",
+            projection.texts
+        );
+        let head = ProseSelectionPoint {
+            unit: 0,
+            segment: projection.texts.len().saturating_sub(1),
+            offset: projection.texts.last().map(|text| text.len()).unwrap_or(0),
+        };
+        let (view, cx) = cx.add_window_view(|_, _| SelectableProseFixture {
+            ui: MarkdownUi::default(),
+            source,
+            segments: projection.texts.into(),
+            head,
+        });
+        cx.simulate_resize(size(px(520.), px(1400.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(520.), px(1400.)), |_, _| {
+                view.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        draw(cx);
+    }
+
+    /// A streaming answer paints one document per split section. The projection
+    /// must walk those sections in the same order, including the healed tail.
+    #[gpui::test]
+    fn streaming_answer_prose_projection_matches_sectioned_paint_order(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let source = "# Streaming\n\nFirst paragraph.\n\n- a\n- b\n\nLast par";
+        let (view, cx) = cx.add_window_view(|_, _| StreamingProseFixture {
+            ui: MarkdownUi::default(),
+            source,
+            block: answer_block("answer-streaming", source, true),
+        });
+        cx.simulate_resize(size(px(520.), px(900.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(520.), px(900.)), |_, _| {
+                view.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        draw(cx);
+    }
+
     struct AnswerFocusFixture {
         ui: transcript_view::TranscriptUi,
         footer: [gpui::FocusHandle; 2],

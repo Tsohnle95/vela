@@ -22,6 +22,7 @@ struct ServerState {
     prompts: Arc<Mutex<Vec<Value>>>,
     appended_messages: Arc<Mutex<HashMap<String, Vec<Value>>>>,
     forms: Arc<Mutex<Vec<Value>>>,
+    inbox_requests: Arc<Mutex<usize>>,
     ids: Vec<String>,
     history: usize,
 }
@@ -90,6 +91,11 @@ async fn permissions() -> Json<Value> {
     Json(json!([]))
 }
 
+async fn inbox(State(state): State<ServerState>) -> Json<Value> {
+    *state.inbox_requests.lock().unwrap() += 1;
+    Json(json!([]))
+}
+
 async fn forms(Path(id): Path<String>, State(state): State<ServerState>) -> Json<Value> {
     if id == "ses_stream" {
         Json(json!(state.forms.lock().unwrap().as_slice()))
@@ -128,6 +134,8 @@ pub struct Fixture {
     appended_messages: Arc<Mutex<HashMap<String, Vec<Value>>>>,
     #[allow(dead_code)]
     pub forms: Arc<Mutex<Vec<Value>>>,
+    #[allow(dead_code)]
+    inbox_requests: Arc<Mutex<usize>>,
 }
 
 impl Fixture {
@@ -157,12 +165,14 @@ impl Fixture {
         let prompts = Arc::new(Mutex::new(Vec::new()));
         let appended_messages = Arc::new(Mutex::new(HashMap::new()));
         let pending_forms = Arc::new(Mutex::new(Vec::new()));
+        let inbox_requests = Arc::new(Mutex::new(0usize));
         let state = ServerState {
             events: events.clone(),
             directory: if with_workspace { workspace.to_string_lossy().into_owned() } else { String::new() },
             prompts: prompts.clone(),
             appended_messages: appended_messages.clone(),
             forms: pending_forms.clone(),
+            inbox_requests: inbox_requests.clone(),
             ids: ids.clone(),
             history,
         };
@@ -172,7 +182,7 @@ impl Fixture {
             .route("/api/session/{id}", get(session))
             .route("/api/session/{id}/message", get(messages))
             .route("/api/session/{id}/prompt", post(prompt))
-            .route("/api/session/{id}/inbox", get(permissions))
+            .route("/api/session/{id}/inbox", get(inbox))
             .route("/api/session/{id}/form", get(forms))
             .route("/api/form", get(permissions))
             .route("/api/permission/request", get(permissions))
@@ -210,6 +220,7 @@ impl Fixture {
             &tokio::runtime::Handle::current(),
         );
         let mut startup_updates = engine.subscribe();
+        let inbox_counter = inbox_requests.clone();
         wait_for(|| {
             engine.connection() == ConnectionState::Ready
                 && engine.sessions().len() == ids.len()
@@ -248,7 +259,13 @@ impl Fixture {
             prompts,
             appended_messages,
             forms: pending_forms,
+            inbox_requests: inbox_counter,
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn inbox_requests(&self) -> usize {
+        *self.inbox_requests.lock().unwrap()
     }
 
     pub fn send(&self, kind: &str, data: Value) {

@@ -418,7 +418,7 @@ impl VelaApp {
                     .mx(px(4.))
                     .pl(px(8.))
                     .pr(px(8.))
-                    .rounded(px(if self.is_codex() { 10. } else { 999. }))
+                    .rounded(px(if self.is_default_shell() { 10. } else { 999. }))
                     .flex()
                     .items_center()
                     .gap(px(7.))
@@ -472,7 +472,8 @@ impl VelaApp {
         let directory = self.workspace_directory();
         if directory.is_empty() {
             return div()
-                .p(px(14.))
+                .pl(px(6.))
+                .pr(px(6.))
                 .flex()
                 .flex_col()
                 .gap(px(8.))
@@ -514,6 +515,7 @@ impl VelaApp {
                 )
                 .child(
                     div()
+                        .pl(px(8.))
                         .text_size(px(11.5))
                         .line_height(px(16.))
                         .text_color(theme.faint)
@@ -561,7 +563,7 @@ impl VelaApp {
             .collect::<HashSet<_>>();
         let active = self.active_document_key().map(|key| key.rel);
         let expanded = self.expanded.clone();
-        let codex = self.is_codex();
+        let default_shell = self.is_default_shell();
         let weak = cx.weak_entity();
         let row_directory = directory.clone();
         let root_directory = directory.clone();
@@ -697,7 +699,7 @@ impl VelaApp {
                     .h(px(28.))
                     .pl(px(4.))
                     .pr(px(8.))
-                    .rounded(px(if codex { 10. } else { 999. }))
+                    .rounded(px(if default_shell { 10. } else { 999. }))
                     .flex()
                     .items_center()
                     .gap(px(7.))

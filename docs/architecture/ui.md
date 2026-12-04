@@ -38,11 +38,11 @@ is genuinely shell-wide.
 | Window/lifecycle | `window_state.rs`, `close.rs`, `workspace_close.rs`, `platform_quit.rs` | window-size measurement/restore request, dirty-close/quit coordination |
 | Platform | `platform_menu.rs`, `platform_prompt.rs`, `platform_quit.rs` | AppKit menus, file/folder panels, native termination |
 | Feedback | `toasts.rs`, `shimmer.rs`, `focus.rs`, `scroll.rs` | transient feedback, running shimmer, focus outlines, auto-scroll |
-| Input | `input.rs`, `multiple_selection.rs` | native text input/IME ranges, clipboard, undo, multi-select |
+| Input | `input.rs`, `multiple_selection.rs` | native text input/IME ranges, clipboard, undo, multi-select, bounded multiline scrolling |
 
-Codex is the default shell; Classic remains selectable in
+Vela ships the Default shell; Classic remains selectable in
 **Settings → Appearance**. Both shells render the same state and commands. New
-surfaces must be checked in Codex first and remain usable in Classic.
+surfaces must be checked in Default first and remain usable in Classic.
 
 Panels retain independent session, transcript, composer, focus, scroll, forms,
 permissions, and revert state. Same-root panels intentionally have separate
@@ -58,7 +58,7 @@ the space above its panel's composer and interaction docks.
 |---|---|---|
 | Transcript | `transcript_view.rs`, `transcript_viewport.rs`, `turn_anchor.rs` | shared virtualized rows, chronological activity, actions, copy/undo/edit, revert docks, reading and follow state |
 | Tools | `tool_view.rs` | summaries, expandable input/output, shell/patch bodies, files, nested calls, copy, status |
-| Markdown | `markdown_view.rs`, `inline_flow.rs`, `markdown_images.rs`, `math.rs` | native block/inline layout, tables, code, links, images, accessible text |
+| Markdown | `markdown_view.rs`, `inline_flow.rs`, `markdown_images.rs`, `math.rs`, `math_layout.rs` | native block/inline layout, tables, code, links, images, structured display math, accessible text |
 | Composer | `composer.rs`, `attachments.rs`, `model_picker.rs`, `slash_args.rs` | prompt input, model/agent/strength pickers, attachments, `@` refs, slash commands |
 | Queue | `inbox.rs` | runtime inbox + durable local queue, steer/cancel/edit/retry/reorder |
 | Forms | `forms.rs` | pending form dock; answers survive periodic refresh |
@@ -113,6 +113,7 @@ Rendering invariants:
   answer settles. Opacity changes paint only, leaving wrapping, selection,
   and scroll geometry intact. Reduced motion, replayed prose, and code paint
   immediately.
+- Display math is a structured native layout, not a styled string. `math_layout.rs` parses the TeX subset into an AST and lays out stacked fractions with spanning rules, radicals, script sizing and offsets, operator limits, stretched delimiters, matrix/aligned grids, accents and braces, with the display block exposed as an accessible `Role::Math` node (readable label plus TeX description). Inline math stays a math-font run inside the inline flow.
 - Inline layout reuses unchanged shaped runs in the same window and element.
   Appends reuse the already-shaped prefix only when the bytes, style, and
   recomputed line-break boundaries still match. The derived cache is bounded
@@ -123,7 +124,8 @@ Rendering invariants:
   text. Repeated plain table cells share intrinsic measurements within a table.
   When a large plain assistant table's intrinsic columns fit, it keeps its
   full height and materializes only the visible rows. Wrapped, rich and
-  selectable user tables retain their general renderer.
+  selectable tables retain their general renderer, because selectable prose
+  binds every painted run to its projected segment index.
 - Adjacent session invalidations are batched in a bounded foreground update.
   Each visible panel reads the latest engine snapshot; other events and lag
   recovery retain their delivery order.

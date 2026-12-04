@@ -51,7 +51,7 @@ impl VelaApp {
         let mut menu = div()
             .id("agent-picker-menu")
             .debug_selector(|| "agent-picker-menu".into())
-            .track_focus(&self.picker_anchors.scope)
+            .track_focus(&self.picker_anchors.handle(PickerKind::Agent))
             .role(gpui::Role::Menu)
             .aria_label("Agent selection")
             .absolute()
@@ -231,7 +231,7 @@ impl VelaApp {
         let menu = div()
             .id("response-strength-menu")
             .debug_selector(|| "response-strength-menu".into())
-            .track_focus(&self.picker_anchors.scope)
+            .track_focus(&self.picker_anchors.handle(PickerKind::Strength))
             .role(gpui::Role::Menu)
             .aria_label("Response strength")
             .absolute()
@@ -326,12 +326,19 @@ impl VelaApp {
         .into_any_element()
     }
     fn choose_strength(&mut self, selection: ModelInfo, cx: &mut Context<Self>) {
-        if let Some(id) = self.active_id.clone() {
+        self.picker = None;
+        self.picker_anchors.pending = Some(PickerKind::Strength);
+        let active = self.active_id.clone();
+        if let Some(id) = active
+            && self.draft_workspace.as_deref() != Some(id.as_str())
+        {
+            self.pending_model_choice = None;
             self.engine.switch_model(id, selection);
-            self.picker = None;
-            self.picker_anchors.pending = Some(PickerKind::Strength);
-            cx.notify();
+        } else {
+            self.selected_model = Some(selection.clone());
+            self.pending_model_choice = Some(selection);
         }
+        cx.notify();
     }
 
     fn render_reference_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -525,7 +532,11 @@ impl VelaApp {
         let can_send = self.can_send();
         let busy = self.phase.is_active();
         let can_stop = busy;
-        let placeholder = COMPOSER_PLACEHOLDER;
+        let placeholder = if self.is_default_shell() {
+            "Do anything"
+        } else {
+            COMPOSER_PLACEHOLDER
+        };
         self.composer_input
             .update(cx, |input, _| input.set_placeholder(placeholder));
         let input = div()
@@ -538,8 +549,8 @@ impl VelaApp {
             .max_h(px(120.))
             .px(px(3.))
             .pt(px(2.))
-            .text_size(px(if self.composer.is_empty() { 11. } else { 12.5 }))
-            .line_height(px(18.))
+            .text_size(px(16.))
+            .line_height(px(20.))
             .text_color(theme.text)
             .child(self.composer_input.clone());
         let strength = self
@@ -602,17 +613,17 @@ impl VelaApp {
                         div()
                             .relative()
                             .w_full()
-                            .min_h(px(91.))
-                            .rounded(px(10.0))
+                            .min_h(px(106.))
+                            .rounded(px(16.0))
                             .border_1()
                             .border_color(theme.border_strong)
-                            .bg(theme.inset)
-                            .shadow(theme.medium_shadow())
-                            .px(px(8.0))
-                            .py(px(7.0))
+                            .bg(theme.compose)
+                            .px(px(14.0))
+                            .py(px(12.0))
                             .flex()
                             .flex_col()
-                            .gap(px(5.0))
+                            .justify_between()
+                            .gap(px(6.0))
                             .child(input)
                             .child(
                                 div()
@@ -642,16 +653,14 @@ impl VelaApp {
                                                 .on_click(cx.listener(|app, _, window, cx| {
                                                     app.attach_files(window, cx)
                                                 }))
-                                                .size(px(28.0))
+                                                .size(px(24.0))
                                                 .flex_shrink_0()
-                                                .border_1()
-                                                .border_color(theme.border)
-                                                .rounded(px(8.0))
+                                                .rounded(px(6.0))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
                                                 .cursor_pointer()
-                                                .text_size(px(16.0))
+                                                .text_size(px(17.0))
                                                 .text_color(theme.dim)
                                                 .hover(|style| style.bg(theme.inset))
                                                 .font_family("codicon")
@@ -686,7 +695,7 @@ impl VelaApp {
                                                     )
                                                 })
                                                 .h(px(28.0))
-                                                .w(px(26.))
+                                                .w(px(24.))
                                                 .flex_shrink_0()
                                                 .justify_center()
                                                 .rounded(px(8.0))
@@ -738,111 +747,29 @@ impl VelaApp {
                                                 )
                                             })
                                             .h(px(28.0))
-                                            .min_w(px(52.))
-                                            .max_w(px(90.))
                                             .px(px(5.0))
                                             .rounded(px(8.0))
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
                                             .cursor_pointer()
-                                            .text_size(px(11.))
+                                            .text_size(px(13.5))
                                             .text_color(theme.text)
-                                            .hover(|style| style.bg(theme.inset))
+                                            .hover(|style| style.bg(theme.selected))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.toggle_model_picker(cx);
                                                 this.picker_anchors.pending =
                                                     Some(PickerKind::Model);
                                             }))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .child(SharedString::from(model_label)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .font_family("codicon")
-                                                    .text_size(px(16.))
-                                                    .line_height(px(16.))
-                                                    .flex_shrink_0()
-                                                    .child(icon("eab4")),
-                                            ),
+                                            .child(SharedString::from(model_label))
+                                            .when_some(strength_label.as_ref(), |row, label| {
+                                                row.child(
+                                                    div()
+                                                        .ml(px(4.))
+                                                        .text_color(theme.dim)
+                                                        .child(SharedString::from(label.clone())),
+                                                )
+                                            }),
                                     )
-                                    .when_some(strength_label, |row, label| {
-                                        row.child(
-                                            div()
-                                                .id("strength-picker")
-                                                .role(gpui::Role::Button)
-                                                .track_focus(
-                                                    &self
-                                                        .picker_anchors
-                                                        .handle(PickerKind::Strength),
-                                                )
-                                                .map(|button| {
-                                                    crate::focus::outline(
-                                                        button,
-                                                        &self
-                                                            .picker_anchors
-                                                            .handle(PickerKind::Strength),
-                                                        8.,
-                                                        1.,
-                                                        0.,
-                                                        theme.accent.into(),
-                                                        &self.picker_anchors.keyboard,
-                                                    )
-                                                })
-                                                .aria_label(SharedString::from(format!(
-                                                    "Change response strength: {label}"
-                                                )))
-                                                .h(px(28.0))
-                                                .min_w(px(42.))
-                                                .max_w(px(58.))
-                                                .px(px(5.0))
-                                                .rounded(px(8.0))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .text_size(px(11.))
-                                                .text_color(
-                                                    if self.picker == Some(PickerKind::Strength) {
-                                                        theme.accent
-                                                    } else {
-                                                        theme.dim
-                                                    },
-                                                )
-                                                .cursor_pointer()
-                                                .hover(|style| style.bg(theme.inset))
-                                                .on_click(cx.listener(|app, _, _, cx| {
-                                                    app.picker = if app.picker
-                                                        == Some(PickerKind::Strength)
-                                                    {
-                                                        None
-                                                    } else {
-                                                        Some(PickerKind::Strength)
-                                                    };
-                                                    app.picker_anchors.pending =
-                                                        Some(PickerKind::Strength);
-                                                    cx.notify();
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .child(label),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .font_family("codicon")
-                                                        .text_size(px(16.))
-                                                        .line_height(px(16.))
-                                                        .flex_shrink_0()
-                                                        .child(icon("eab4")),
-                                                ),
-                                        )
-                                    })
                                     .child(
                                         div()
                                             .id("send")

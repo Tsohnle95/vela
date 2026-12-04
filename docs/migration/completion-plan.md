@@ -63,7 +63,7 @@ implementation when needed to establish that a feature works.
   `docs/parity/2026-10-25/explorer-detach-final-workspace-tests.txt`).
 - Explicit save-conflict resolution and the shared rounded shell are implemented.
   A rendered Settings regression protects viewport sizing at 900 and 1280 points.
-  The user's 2026-10-26 correction makes the inner Codex Settings join flat and
+  The user's 2026-10-26 correction makes the inner Default Settings join flat and
   flush while the shared outer shell retains its curved corner.
 - Model selection restores the session choice/variant and waits for runtime
   success. Timed global feedback and persisted event-time Ask/Approve behavior

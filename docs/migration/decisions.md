@@ -151,23 +151,25 @@ allowed only inside the embedded browser feature.
 **Why:** startup, idle CPU, memory, and input latency targets; the assignment
 explicitly forbids a browser-based shell.
 
-## ADR-013 — Codex shell is the default; Classic remains selectable
+## ADR-013 — Default shell ships as the default; Classic remains selectable
 
-**Decision:** ship the flat Codex shell as the default and retain the original
+**Decision:** ship the flat Default shell as the default and retain the original
 floating-card shell as an explicit Appearance option, persisted in
-`settings.json` as `"shell": "codex" | "classic"`.
+`settings.json` as `"shell": "default" | "classic"`.
 
-**Why:** the Codex shell is the current Vela interface and the visual reference.
+**Why:** the Default shell is the current Vela interface and the visual reference.
 Deleting the Classic implementation would strand users who prefer the original
 chrome and would lose validated layout code. The shells share state and engine
 commands; only layout/chrome differ.
 
-**Consequences:** the Codex shell uses a 50px activity rail, one flush content
+**Consequences:** the Default shell uses a 50px activity rail, one flush content
 card, hairline-free left/top panel seams, a 44px titlebar, and a docked agent
 panel. Classic uses the floating rounded panels with 10px gutters. The
 Appearance selector writes the choice atomically; both directions are verified
-in the running app. New surface work must be checked in Codex first and remain
-usable in Classic.
+in the running app. Existing profiles that only inherited the old Classic
+default migrate to Default once; an explicit Classic choice afterwards
+round-trips normally. New surface work must be checked in Default first and
+remain usable in Classic.
 
 ## ADR-014 — Retained browser tabs and a session-only partition
 
@@ -224,7 +226,7 @@ checks remain necessary for platform focus, text composition and rendering.
 
 ## ADR-017 — Shared native surface and Settings geometry
 
-**Decision:** use GPUI rounded paint scopes around composed surfaces. Codex
+**Decision:** use GPUI rounded paint scopes around composed surfaces. Default
 normal, sidebar-hidden and Settings states share one content-card builder;
 Classic keeps its separate 16-point panels. Keep Settings shell/page sizing and
 row primitives in `settings.rs`, with a rendered viewport regression.
@@ -269,7 +271,7 @@ the still-required full resize/display-mode interaction acceptance.
 
 ## ADR-020 — User-specified flat inner Settings join
 
-**Decision:** per the user's 2026-10-26 screenshot correction, Codex Settings
+**Decision:** per the user's 2026-10-26 screenshot correction, Default Settings
 navigation and content meet flush inside their one shared outer rounded card.
 Remove the page's redundant inner rounded border, clip and shadow. Classic
 keeps its separate floating cards. This explicitly overrides the original
@@ -321,3 +323,24 @@ Canonical owners describe storage limits/lifecycle and native validation.
 React/shadcn/Playwright requirements map to native list/disclosure/render and
 deterministic GPUI tests; the archived Electron implementation remains read-only.
 This decision does not grant final visual acceptance to any page.
+
+## ADR-023 — Mobile companion server and one-time QR pairing
+
+Per the user's A8 request, native owns the desktop half of the mobile companion
+without reimplementing the OpenChamber web server. The engine detects the
+companion tree (`VELA_MOBILE_HOME`, sibling/home checkouts, a packaged
+`Resources/mobile-server`, or the installed reference app's resources as a
+development bridge), spawns its Node entry with a persisted UI password and
+logs under `~/Library/Application Support/VelaMobile`, and points it at the
+desktop OpenCode endpoint and basic credentials so phone and desktop share one
+session store. Status is the server's own `/health`; pairing authenticates at
+`/auth/session` and creates `/api/client-auth/pairing/sessions`, then builds the
+reference `vela://connect?v=2&p=…` URI.
+
+The pairing QR is encoded in-process by the pinned `qrcode = 0.15.0` crate with
+its default features disabled (no image/webview dependency) and painted on a
+GPUI canvas with a quiet zone. Non-loopback IPv4 discovery uses `getifaddrs`
+because `std` has no interface-enumeration API; that is the documented platform
+requirement for the single `unsafe` block. The native bundle should stage its
+own `mobile-server` in release packaging; until then the reference app's tree is
+reused read-only. Live phone scanning and shared-session acceptance remain.

@@ -12909,3 +12909,124 @@ removed by accident; deterministic probe tests cover the per-line bucketing and
 both wheel paths.
 
 Canonical gate: `editor-frame-budget-gate.txt` (840/0/3).
+
+## Display math layout
+
+The transcript's display math no longer paints one flattened Unicode string.
+`math_layout.rs` parses the bounded TeX subset into an AST and lays it out with
+native boxes: stacked fractions whose rule spans the wider of numerator and
+denominator, radicals with optional indices, script sizing and raise/drop
+offsets, big-operator limits above and below the operator, stretched
+`\left…\right` delimiters, matrix/cases/aligned/array grids with per-column
+alignment, accents and over/underbraces drawn as canvas paths, boxes, cancels
+and the TeX thin/medium/thick atom spacing table (with unary `+`/`-`
+correction). The display block is an accessible `Role::Math` node whose label is
+the readable rendering and whose description carries the TeX source; inline
+math keeps the math-font run because the native inline flow shapes one text run
+per paragraph.
+
+Parser coverage: fractions and scripts, root indices, matrix cells and
+alignment, aligned-environment columns, atom spacing, explicit `\,` spacing,
+delimited bodies, limit versus integral scripts, brace scripts, accents/boxes/
+cancels, `\text` spaces, unknown commands and unbalanced input. Rendered
+coverage asserts the fraction rule sits between the numerator and denominator
+and spans the column, the root index rises above the radicand, script and limit
+stacks exceed one line, and a two-row matrix is taller than a single row.
+
+Canonical gate: `math-layout-gate.txt` (1242/0/4). Inline stacked math and live
+visual acceptance remain.
+
+## Slash-command argument grammar
+
+Source forwards the raw argument string; there are no per-command structured
+arguments in `Composer.tsx`. Native now matches its send-time grammar after
+trimming (`/^\/.../` semantics: one non-slash/non-space character then non-space
+characters, with a later slash allowed, and everything after the first
+whitespace run as the argument string). The only rewrite remains undoing the
+composer's own path escapes. A pure table covers empty/plain names, leading and
+trailing whitespace, tabs, repeated spaces, later slashes, unicode names and
+`//`/`/ ` rejection. Canonical gate: `slash-argument-grammar-gate.txt`
+(1242/0/4).
+
+## App updates
+
+Settings > About now performs a real GitHub Releases check instead of showing a
+static disabled row. The engine owns the request: `releases/latest`, 15 s
+timeout, 1 MiB cap, `Vela/<version>` user agent, a `VELA_RELEASE_API` override,
+drafts/prereleases ignored, dotted numeric comparison (leading `v`,
+prerelease/build suffixes, missing segments) and Available/Current/Blocked
+statuses returned through `EngineUpdate::AppUpdate`. The page renders a
+keyboard-focusable Check for updates control, a status line and an
+HTTPS-guarded Open GitHub release link. Parser/version/fixture-endpoint tests
+and rendered About tests pass. Signed download/install/restart remain packaging
+work.
+
+## Single-instance launches
+
+One Vela per data profile binds `<data dir>/instance.sock` (0600). Source's
+`collectLaunchPaths` filtering is reproduced (absolute, existing, non-option,
+executable excluded, `--workspace` and its value excluded); a bare directory
+selects the workspace and bare files queue as launch files. A later process
+sends NUL-framed paths or a focus-only ping with a two-second acknowledgement
+and exits; stale sockets are replaced, bind races retry forwarding, and the
+owner's ready loop drains the queue, activates the window and opens the batch.
+Binary tests cover filtering/framing/stale/forwarding; the UI test covers queue
+drain and one-shot focus. GPUI has no minimize-restore, so live acceptance
+remains.
+
+## Keyboard, IME and accessibility matrix
+
+The composer's Source shortcuts (Ctrl+Tab strength, Shift+Tab agent, Shift+P
+favorite, Enter/Shift+Enter, completion arrows/Escape) are pinned by an IME
+regression test: a marked composition defers all of them and keeps its session.
+The macOS menu gained Hide Vela (Cmd+H), Hide Others (Alt+Cmd+H) and a View menu
+with Toggle Full Screen (Ctrl+Cmd+F), wired to app-level actions. Accessibility
+now labels the Settings navigation landmark, the appearance region and the
+browser address field (`Address`), workspace disclosures (`Expand/Collapse
+{name} sessions`), editor pane regions (Primary/Secondary/Editor group N) and
+editor split dividers (Source's separator labels, orientation and numeric value,
+with Arrow-key 5% resizing through the drag clamp).
+
+Canonical gate for updates, single-instance, keyboard/IME and accessibility:
+`platform-matrix-gate.txt` (1258/0/4). Live VoiceOver, OS IME sessions,
+second-instance/Finder delivery and signed update installation remain.
+
+## Mobile companion status
+
+Settings > Mobile Setup previously painted a hard-coded green `Ready to pair`
+dot. The engine now resolves the companion checkout the way Source's
+`mobile-server.ts` does (`VELA_MOBILE_HOME`, `../openchamber`,
+`$HOME/code-repositories/openchamber`, `$HOME/coding-projects/openchamber`, with
+a source or packaged `@openchamber/web` server entry), reports Source's
+`setup-required` / `companion-checkout-missing` state with the expected path,
+and otherwise probes `127.0.0.1:$VELA_PORT/health` (default 3011, 1.5 s timeout,
+`status == "ok"`) for `ready` / `offline` / `server-not-running`. The page uses
+Source's status label and description strings, a status dot, the companion path,
+a Check again action and the QR placeholder; requests run on a Tokio worker and
+return through `EngineUpdate::MobileStatus`. Engine detection/probe fixture
+tests and rendered state tests pass.
+
+Canonical gate: `mobile-status-gate.txt` (1264/0/4).
+
+Spawning the companion server, generating the one-time `vela://connect` QR and
+sharing sessions with the phone still require the external OpenChamber checkout,
+which is not part of this repository or the archived Source tree. Those remain
+blocked on that checkout; `Shared sessions` stays Planned for the same reason.
+
+### Mobile pairing follow-up
+
+The earlier `setup-required`-only slice is superseded: the engine now starts and
+stops the companion process, shares the desktop OpenCode endpoint/credentials,
+probes `/health`, authenticates at `/auth/session`, creates the one-time pairing
+session and builds the reference `vela://connect?v=2&p=…` URI. Settings renders
+the live status, a native QR canvas (pinned `qrcode` 0.15.0 with a quiet zone),
+Copy pairing link, a one-second expiry countdown/expired state and
+Generate/regenerate. Detection covers `VELA_MOBILE_HOME`, sibling/home
+checkouts, a packaged `Resources/mobile-server`, and the installed reference
+app's resources as a development bridge. Interface enumeration uses the
+documented single `getifaddrs` unsafe block.
+
+Evidence: engine fixture tests for detection/health/auth/pairing URI decoding, an
+ignored smoke test that actually spawns the installed companion and mints a
+pairing code, QR matrix tests and rendered pairing/expiry tests. Live phone
+scanning, paired-device reconnect and shared-session observation remain.

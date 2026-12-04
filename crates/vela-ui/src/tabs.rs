@@ -238,7 +238,7 @@ impl VelaApp {
     }
     pub(super) fn render_titlebar_tabs(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::default();
-        let codex = self.is_codex();
+        let default_shell = self.is_default_shell();
         let items = self.titlebar_items();
         let files = items
             .iter()
@@ -259,7 +259,7 @@ impl VelaApp {
                 window.start_window_move();
                 cx.stop_propagation();
             })
-            .when(codex, |strip| strip.px(px(8.)).gap(px(4.)));
+            .when(default_shell, |strip| strip.px(px(8.)).gap(px(4.)));
         let mut tab_list = div()
             .id("titlebar-tabs")
             .role(gpui::Role::TabList)
@@ -322,39 +322,39 @@ impl VelaApp {
                 .aria_label(SharedString::from(name.clone()))
                 .aria_selected(active)
                 .min_w_0()
-                .max_w(px(if codex { 240. } else { 220. }))
-                .h(px(if codex { 30. } else { 34. }))
+                .max_w(px(if default_shell { 240. } else { 220. }))
+                .h(px(if default_shell { 30. } else { 34. }))
                 .pl(px(10.))
-                .pr(px(if codex { 6. } else { 10. }))
+                .pr(px(if default_shell { 6. } else { 10. }))
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .text_size(px(if codex { 12.5 } else { 11. }))
-                .font_weight(if active && codex {
+                .text_size(px(if default_shell { 12.5 } else { 11. }))
+                .font_weight(if active && default_shell {
                     FontWeight::MEDIUM
                 } else {
                     FontWeight::NORMAL
                 })
                 .text_color(if active { theme.text } else { theme.dim })
                 .cursor_pointer()
-                .when(codex, |chip| {
+                .when(default_shell, |chip| {
                     chip.flex_1()
                         .min_w(px(if browser { 120. } else { 90. }))
                         .rounded(px(8.))
                 })
-                .when(!codex, |chip| {
+                .when(!default_shell, |chip| {
                     chip.border_b_2().border_color(if active {
                         theme.accent
                     } else {
                         theme::rgba(0, 0, 0, 0.)
                     })
                 })
-                .bg(if active && codex {
+                .bg(if active && default_shell {
                     theme.editor
                 } else {
                     theme.top
                 })
-                .when(active && codex, |chip| {
+                .when(active && default_shell, |chip| {
                     chip.shadow(vec![
                         gpui::BoxShadow::new(px(0.), px(1.), theme::rgba(0, 0, 0, 0.08).into())
                             .blur_radius(px(3.)),
@@ -383,7 +383,7 @@ impl VelaApp {
             } else {
                 crate::tree_icons::tab_glyph(&name)
                     .text_color(if active {
-                        if codex { theme.text } else { theme.accent }
+                        if default_shell { theme.text } else { theme.accent }
                     } else {
                         theme.faint
                     })
@@ -397,7 +397,7 @@ impl VelaApp {
                     .items_center()
                     .gap(px(6.))
                     .when(tab.dirty, |label| {
-                        label.child(div().size(px(7.)).rounded_full().bg(if codex {
+                        label.child(div().size(px(7.)).rounded_full().bg(if default_shell {
                             theme.dim
                         } else {
                             theme.accent
@@ -429,7 +429,7 @@ impl VelaApp {
                         .text_size(px(16.))
                         .line_height(gpui::relative(1.))
                         .text_color(theme.faint)
-                        .opacity(if active || !codex { 1. } else { 0. })
+                        .opacity(if active || !default_shell { 1. } else { 0. })
                         .group_hover("titlebar-tab", |style| style.opacity(1.))
                         .focus_visible(|style| style.opacity(1.))
                         .hover(|style| style.bg(theme.selected).text_color(theme.text))

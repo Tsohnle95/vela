@@ -218,6 +218,27 @@ engine only relays bytes and lifecycle.
 - Permissions are per session. Answering a prompt activates the owning panel;
   Approve mode may answer all open panels but not closed warm sessions.
 
+## App updates
+
+- The GitHub Releases check is engine-owned: a Tokio task requests
+  `releases/latest` with a 15 s timeout, a 1 MiB body cap and a
+  `Vela/<version>` user agent. Drafts and prereleases are never offered, and
+  dotted numeric tags are compared against the build version. `VELA_RELEASE_API`
+  is the fixture/alternate endpoint override. Statuses return through
+  `EngineUpdate::AppUpdate`; downloading, installing and restarting a signed
+  release belong to packaging, never the render thread.
+
+## Mobile companion
+
+- The engine owns the desktop half of the mobile companion. It resolves the
+  OpenChamber server tree, spawns it with Node under the `VelaMobile` support
+  folder, and passes the desktop OpenCode endpoint/credentials so the phone
+  shares the same daemon. `/health` reports ready/starting/offline, and pairing
+  authenticates then requests a one-time pairing session, which the engine turns
+  into the reference `vela://connect` URI. `EngineUpdate::MobileStatus` and
+  `EngineUpdate::MobilePairing` feed Settings; process lifetime stops with the
+  engine.
+
 ## Failure, cancellation, and shutdown
 
 | Failure | Expected behavior |

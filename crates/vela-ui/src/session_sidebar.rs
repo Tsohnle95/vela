@@ -1,5 +1,29 @@
 //! Session sidebar filtering and pinning share one retained, virtualized row renderer.
 use super::*;
+use std::collections::HashSet;
+
+/// The section whose sessions are being selected. A project header selects only
+/// that project; the Projects header selects sessions across all saved projects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SessionBulkScope {
+    Recents,
+    Pinned,
+    Project(String),
+    AllProjects,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SessionBulkSelection {
+    pub(crate) scope: SessionBulkScope,
+    pub(crate) selected: HashSet<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct SessionBulkDeleteProgress {
+    pub(crate) remaining: usize,
+    pub(crate) deleted: usize,
+    pub(crate) errors: Vec<String>,
+}
 
 impl VelaApp {
     pub(super) fn finish_session_deletion(
@@ -21,6 +45,44 @@ impl VelaApp {
             && self.settings.compaction_baselines.remove(id).is_some()
         {
             self.persist_preferences(cx);
+        }
+        if let Some(progress) = &mut self.session_bulk_delete_progress {
+            progress.remaining = progress.remaining.saturating_sub(1);
+            match &error {
+                Some(error) => progress.errors.push(error.clone()),
+                None => progress.deleted += 1,
+            }
+            if progress.remaining == 0 {
+                let progress = self.session_bulk_delete_progress.take().unwrap();
+                let (message, is_error) = if progress.errors.is_empty() {
+                    (
+                        format!(
+                            "Deleted {} session{}",
+                            progress.deleted,
+                            if progress.deleted == 1 { "" } else { "s" }
+                        ),
+                        false,
+                    )
+                } else {
+                    (
+                        format!(
+                            "Deleted {} of {} sessions; {} failed: {}",
+                            progress.deleted,
+                            progress.deleted + progress.errors.len(),
+                            progress.errors.len(),
+                            progress.errors[0]
+                        ),
+                        true,
+                    )
+                };
+                self.toasts.update(cx, |toasts, cx| {
+                    toasts.push(message, is_error, cx);
+                });
+                cx.notify();
+                return;
+            }
+            cx.notify();
+            return;
         }
         self.toasts.update(cx, |toasts, cx| match error {
             Some(error) => toasts.push(error, true, cx),
@@ -85,9 +147,9 @@ impl VelaApp {
         cx.notify();
     }
 
-    pub(super) fn begin_session_deletion(&mut self, id: String, cx: &mut Context<Self>) {
+    pub(super) fn begin_session_deletion(&mut self, id: String, cx: &mut Context<Self>) -> bool {
         if self.session_deletions.contains_key(&id) {
-            return;
+            return false;
         }
         let title = self.session_title_for_delete(&id);
         if self.panels.contains(&id) {
@@ -98,6 +160,7 @@ impl VelaApp {
         self.session_deletions.insert(id.clone(), (request_id, title));
         self.engine.delete_session(request_id, id);
         cx.notify();
+        true
     }
 
     pub(super) fn navigate_session_context(
@@ -106,6 +169,20 @@ impl VelaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if event.keystroke.key == "escape" {
+            if self.session_bulk_menu.take().is_some() {
+                window.focus(&self.session_filter_focus, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return true;
+            }
+            if self.session_bulk_selection.is_some() {
+                self.cancel_session_bulk_selection(cx);
+                window.focus(&self.session_filter_focus, cx);
+                cx.stop_propagation();
+                return true;
+            }
+        }
         if self.session_context_menu.is_none() {
             return false;
         }
@@ -141,7 +218,10 @@ impl VelaApp {
         let size = window.viewport_size();
         let pinned = self.settings.pinned_sessions.contains(id);
         let pin_id = id.clone();
+        let archive_id = id.clone();
+        let close_id = id.clone();
         let delete_id = id.clone();
+        let is_open = self.panels.contains(id);
         let pin_label = if pinned {
             "Unpin from Pinned"
         } else {
@@ -180,6 +260,7 @@ impl VelaApp {
             .child(
                 div()
                     .id("session-menu-pin")
+                    .debug_selector(|| "session-menu-pin".into())
                     .role(Role::MenuItem)
                     .aria_label(pin_label)
                     .track_focus(&self.session_context_focus[0])
@@ -199,10 +280,55 @@ impl VelaApp {
             )
             .child(
                 div()
+                    .id("session-menu-archive")
+                    .debug_selector(|| "session-menu-archive".into())
+                    .role(Role::MenuItem)
+                    .aria_label("Archive session")
+                    .track_focus(&self.session_context_focus[1])
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(4.))
+                    .text_size(px(11.5))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.selected))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        cx.stop_propagation();
+                        app.session_context_menu = None;
+                        app.archive_session(&archive_id, cx);
+                        window.focus(&app.session_filter_focus, cx);
+                    }))
+                    .child("Archive session"),
+            )
+            .when(is_open, |menu| {
+                menu.child(
+                    div()
+                        .id("session-menu-close")
+                        .debug_selector(|| "session-menu-close".into())
+                        .role(Role::MenuItem)
+                        .aria_label("Close panel")
+                        .track_focus(&self.session_context_focus[2])
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(4.))
+                        .text_size(px(11.5))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.selected))
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            cx.stop_propagation();
+                            app.session_context_menu = None;
+                            app.close_panel(close_id.clone(), cx);
+                            window.focus(&app.session_filter_focus, cx);
+                        }))
+                        .child("Close panel"),
+                )
+            })
+            .child(
+                div()
                     .id("session-menu-delete")
+                    .debug_selector(|| "session-menu-delete".into())
                     .role(Role::MenuItem)
                     .aria_label("Delete session")
-                    .track_focus(&self.session_context_focus[1])
+                    .track_focus(&self.session_context_focus[3])
                     .px(px(8.))
                     .py(px(6.))
                     .rounded(px(4.))
@@ -407,6 +533,440 @@ impl VelaApp {
     /// Applies a completed workspace chooser. A cancelled or dismissed chooser
     /// must clear the add-panel intent, otherwise the next workspace open
     /// silently attaches another agent panel.
+    pub(super) fn start_session_bulk_selection(
+        &mut self,
+        scope: SessionBulkScope,
+        cx: &mut Context<Self>,
+    ) {
+        match &scope {
+            SessionBulkScope::Project(directory) => {
+                self.session_projects_open = true;
+                self.expanded_session_projects
+                    .insert(directory.clone());
+            }
+            SessionBulkScope::AllProjects => {
+                self.session_projects_open = true;
+                let directories = self
+                    .settings
+                    .workspaces
+                    .iter()
+                    .map(|workspace| workspace.directory.clone())
+                    .collect::<Vec<_>>();
+                self.expanded_session_projects
+                    .extend(directories);
+            }
+            SessionBulkScope::Recents | SessionBulkScope::Pinned => {}
+        }
+        self.session_bulk_selection = Some(SessionBulkSelection {
+            scope,
+            selected: HashSet::new(),
+        });
+        self.session_bulk_menu = None;
+        self.session_context_menu = None;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_session_bulk_selection(
+        &mut self,
+        id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(selection) = &mut self.session_bulk_selection else {
+            return;
+        };
+        if !selection.selected.remove(&id) {
+            selection.selected.insert(id);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn cancel_session_bulk_selection(&mut self, cx: &mut Context<Self>) {
+        self.session_bulk_selection = None;
+        self.session_bulk_menu = None;
+        cx.notify();
+    }
+
+    pub(super) fn apply_session_bulk_pin(&mut self, pin: bool, cx: &mut Context<Self>) {
+        let Some(selection) = self.session_bulk_selection.take() else {
+            return;
+        };
+        for id in selection.selected {
+            if pin {
+                self.settings.pinned_sessions.insert(id);
+            } else {
+                self.settings.pinned_sessions.remove(&id);
+            }
+        }
+        self.persist_preferences(cx);
+        self.refresh_session_filter();
+        cx.notify();
+    }
+
+    pub(super) fn request_session_bulk_delete(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_bulk_delete_prompt {
+            return;
+        }
+        let Some(selection) = &self.session_bulk_selection else {
+            return;
+        };
+        let count = selection.selected.len();
+        if count == 0 {
+            return;
+        }
+        self.session_bulk_delete_prompt = true;
+        let ids = selection.selected.iter().cloned().collect::<Vec<_>>();
+        let confirmation = crate::platform_prompt::document(
+            window,
+            &format!("Delete {count} session{}?", if count == 1 { "" } else { "s" }),
+            Some("This permanently removes the selected sessions from opencode and cannot be undone."),
+            &[
+                gpui::PromptButton::ok("OK"),
+                gpui::PromptButton::cancel("Cancel"),
+            ],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let accepted = confirmation.await == 0;
+            let _ = this.update(cx, |app, cx| {
+                app.session_bulk_delete_prompt = false;
+                if !accepted {
+                    return;
+                }
+                app.session_bulk_selection = None;
+                let mut progress = SessionBulkDeleteProgress::default();
+                for id in ids {
+                    if app.begin_session_deletion(id, cx) {
+                        progress.remaining += 1;
+                    }
+                }
+                if progress.remaining > 0 {
+                    app.session_bulk_delete_progress = Some(progress);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render_session_bulk_button(
+        &self,
+        scope: SessionBulkScope,
+        group: String,
+        debug_id: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::default();
+        let selector = format!("bulk-menu-{debug_id}");
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .role(Role::Button)
+            .aria_label("Session selection actions")
+            .size(px(20.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .text_size(px(15.))
+            .line_height(px(18.))
+            .text_color(theme.faint)
+            .opacity(0.)
+            .group_hover(group, |style| style.opacity(1.))
+            .focus_visible(|style| style.opacity(1.))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.selected).text_color(theme.text))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |app, event: &gpui::ClickEvent, window, cx| {
+                cx.stop_propagation();
+                app.session_context_menu = None;
+                app.saved_workspace_menu = None;
+                let position = event.position();
+                app.session_bulk_menu = Some((scope.clone(), position));
+                window.focus(&app.session_filter_focus, cx);
+                cx.notify();
+            }))
+            .child("⋮")
+            .into_any_element()
+    }
+
+    pub(super) fn render_session_bulk_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some((scope, position)) = &self.session_bulk_menu else {
+            return div().into_any_element();
+        };
+        let theme = Theme::default();
+        let size = window.viewport_size();
+        let scope_for_select = scope.clone();
+        let menu = div()
+            .id("session-bulk-menu")
+            .debug_selector(|| "session-bulk-menu".into())
+            .role(Role::Menu)
+            .absolute()
+            .left(
+                position
+                    .x
+                    .max(px(4.))
+                    .min((size.width - px(194.)).max(px(4.))),
+            )
+            .top(
+                position
+                    .y
+                    .max(px(4.))
+                    .min((size.height - px(42.)).max(px(4.))),
+            )
+            .w(px(190.))
+            .p(px(4.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border_strong)
+            .bg(theme.elevated)
+            .shadow(theme.large_shadow())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|app, _, window, cx| {
+                app.session_bulk_menu = None;
+                window.focus(&app.session_filter_focus, cx);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("session-bulk-select")
+                    .debug_selector(|| "session-bulk-select".into())
+                    .role(Role::MenuItem)
+                    .aria_label("Select sessions")
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(4.))
+                    .text_size(px(11.5))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.selected))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        cx.stop_propagation();
+                        app.start_session_bulk_selection(scope_for_select.clone(), cx);
+                        window.focus(&app.session_filter_focus, cx);
+                    }))
+                    .child("Select sessions"),
+            );
+        div()
+            .id("session-bulk-menu-layer")
+            .absolute()
+            .size_full()
+            .occlude()
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.session_bulk_menu = None;
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|app, _, _, cx| {
+                    app.session_bulk_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
+            .into_any_element()
+    }
+
+    pub(super) fn render_session_bulk_bar(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(selection) = &self.session_bulk_selection else {
+            return div().into_any_element();
+        };
+        let theme = Theme::default();
+        let count = selection.selected.len();
+        let pin_label = if selection.scope == SessionBulkScope::Pinned {
+            "Unpin"
+        } else {
+            "Pin"
+        };
+        let pin = selection.scope != SessionBulkScope::Pinned;
+        div()
+            .id("session-bulk-bar")
+            .debug_selector(|| "session-bulk-bar".into())
+            .mx(px(6.))
+            .mt(px(4.))
+            .mb(px(4.))
+            .px(px(8.))
+            .py(px(6.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.accent.opacity(0.45))
+            .bg(theme.inset)
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(11.5))
+                    .text_color(theme.text)
+                    .child(format!(
+                        "{count} selected",
+                    )),
+            )
+            .child(
+                div()
+                    .id("session-bulk-pin")
+                    .debug_selector(|| "session-bulk-pin".into())
+                    .role(Role::Button)
+                    .aria_label(pin_label)
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(theme.accent)
+                    .hover(|style| style.bg(theme.selected))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.apply_session_bulk_pin(pin, cx);
+                    }))
+                    .child(pin_label),
+            )
+            .child(
+                div()
+                    .id("session-bulk-delete")
+                    .debug_selector(|| "session-bulk-delete".into())
+                    .role(Role::Button)
+                    .aria_label("Delete selected sessions")
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(theme.red)
+                    .hover(|style| style.bg(theme.selected))
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.request_session_bulk_delete(window, cx);
+                    }))
+                    .child("Delete"),
+            )
+            .child(
+                div()
+                    .id("session-bulk-cancel")
+                    .debug_selector(|| "session-bulk-cancel".into())
+                    .role(Role::Button)
+                    .aria_label("Cancel selection")
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(theme.dim)
+                    .hover(|style| style.bg(theme.selected))
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.cancel_session_bulk_selection(cx);
+                    }))
+                    .child("Cancel"),
+            )
+            .into_any_element()
+    }
+
+    fn resolve_saved_workspace(
+        &mut self,
+        directory: String,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let requested = std::path::Path::new(&directory);
+        let (directory, changed) = match vela_engine::migration::resolve_and_relocate(
+            &mut self.settings,
+            requested,
+        ) {
+            vela_engine::migration::RelocateOutcome::Resolved {
+                directory,
+                changed,
+            } => (directory.to_string_lossy().into_owned(), changed),
+            vela_engine::migration::RelocateOutcome::Ambiguous {
+                previous_root,
+                candidates,
+            } => {
+                let message = vela_engine::migration::ambiguous_relocation_message(
+                    &previous_root,
+                    &candidates,
+                );
+                self.toasts
+                    .update(cx, |toasts, cx| toasts.push(message, true, cx));
+                cx.notify();
+                return None;
+            }
+            vela_engine::migration::RelocateOutcome::Missing => (directory, false),
+        };
+        if changed {
+            self.persist_preferences(cx);
+        }
+        Some(directory)
+    }
+
+    pub(super) fn open_saved_workspace(
+        &mut self,
+        directory: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(directory) = self.resolve_saved_workspace(directory, cx) else {
+            return;
+        };
+        let existing = self
+            .sessions
+            .iter()
+            .find(|session| session.directory == directory)
+            .map(|session| session.id.clone());
+        match existing {
+            // Opening a project swaps the focused panel, matching the
+            // folder-picker path; only the titlebar add control grows the grid.
+            Some(id) => self.reopen_session(id, cx),
+            None => {
+                self.loading = true;
+                self.workspace_open_adds = false;
+                self.engine.open_draft_workspace(directory);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Always create a fresh OpenCode session for a saved project, even when
+    /// that project already has sessions.
+    pub(super) fn new_session_in_saved_workspace(
+        &mut self,
+        directory: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(directory) = self.resolve_saved_workspace(directory, cx) else {
+            return;
+        };
+        self.session_projects_open = true;
+        self.expanded_session_projects.insert(directory.clone());
+        self.loading = true;
+        self.workspace_open_adds = false;
+        self.engine.open_draft_workspace(directory);
+        cx.notify();
+    }
+
+    pub(super) fn remove_saved_workspace(
+        &mut self,
+        directory: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings
+            .workspaces
+            .retain(|bookmark| bookmark.directory != directory);
+        self.settings
+            .removed_workspaces
+            .insert(directory.clone());
+        self.expanded_session_projects.remove(&directory);
+        self.saved_workspace_menu = None;
+        self.persist_preferences(cx);
+        cx.notify();
+    }
+
     pub(super) fn finish_workspace_choice(
         &mut self,
         save: bool,
@@ -428,6 +988,9 @@ impl VelaApp {
                 .iter()
                 .any(|bookmark| bookmark.directory == directory)
             {
+                self.settings.removed_workspaces.remove(&directory);
+                self.expanded_session_projects
+                    .insert(directory.clone());
                 self.settings
                     .workspaces
                     .push(vela_engine::migration::WorkspaceBookmark { directory, name });
@@ -439,7 +1002,7 @@ impl VelaApp {
         } else {
             self.workspace_hint = Some(directory.clone());
             self.loading = true;
-            self.engine.open_directory(directory);
+            self.engine.open_draft_workspace(directory);
         }
         cx.notify();
     }
@@ -448,8 +1011,19 @@ impl VelaApp {
         let needle = self.session_filter.trim().to_lowercase();
         let mut recent = Vec::new();
         let mut pinned = Vec::new();
+        let open = self
+            .panels
+            .entries()
+            .iter()
+            .map(|panel| panel.session.clone())
+            .collect::<HashSet<_>>();
         for (index, session) in self.sessions.iter().enumerate() {
             if !needle.is_empty() && !session.title.to_lowercase().contains(&needle) {
+                continue;
+            }
+            if self.settings.archived_sessions.contains(&session.id)
+                && !open.contains(&session.id)
+            {
                 continue;
             }
             if self.settings.pinned_sessions.contains(&session.id) {
@@ -458,19 +1032,25 @@ impl VelaApp {
                 recent.push(index);
             }
         }
-        let open = self
-            .panels
-            .entries()
-            .iter()
-            .map(|panel| panel.session.clone())
-            .collect::<HashSet<_>>();
         sort_session_indices(&self.sessions, &open, &mut recent);
+        recent.truncate(30);
         sort_session_indices(&self.sessions, &open, &mut pinned);
         self.filtered_sessions = Arc::new(recent);
         self.filtered_pinned_sessions = Arc::new(pinned);
         self.session_list.reset(self.filtered_sessions.len());
         self.pinned_session_list
             .reset(self.filtered_pinned_sessions.len());
+    }
+
+    pub(super) fn archive_session(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.settings.archived_sessions.insert(id.to_owned());
+        self.settings.pinned_sessions.remove(id);
+        self.persist_preferences(cx);
+        if self.panels.contains(id) {
+            self.close_panel(id.to_owned(), cx);
+        }
+        self.refresh_session_filter();
+        cx.notify();
     }
 
     fn toggle_session_pin(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -486,6 +1066,7 @@ impl VelaApp {
         &self,
         filtered: Arc<Vec<usize>>,
         state: ListState,
+        scope: SessionBulkScope,
         cx: &mut Context<Self>,
     ) -> gpui::List {
         let sessions = self.sessions.clone();
@@ -499,7 +1080,8 @@ impl VelaApp {
             .map(|panel| panel.session.clone())
             .collect::<HashSet<_>>();
         let pin_focus = self.session_pin_focus.clone();
-        let codex = self.is_codex();
+        let default_shell = self.is_default_shell();
+        let bulk_state = self.session_bulk_selection.clone();
         list(state, move |ix, _window, cx| {
             let Some(session) = filtered.get(ix).and_then(|index| sessions.get(*index)) else {
                 return div().into_any_element();
@@ -509,6 +1091,10 @@ impl VelaApp {
                 .entry(session.id.clone())
                 .or_insert_with(|| cx.focus_handle().tab_stop(true))
                 .clone();
+            let bulk_selected = bulk_state
+                .as_ref()
+                .filter(|selection| selection.scope == scope)
+                .map(|selection| selection.selected.contains(&session.id));
             session_row(
                 session,
                 active.as_deref() == Some(session.id.as_str()),
@@ -516,7 +1102,8 @@ impl VelaApp {
                 open.contains(&session.id),
                 focus,
                 None,
-                codex,
+                default_shell,
+                bulk_selected,
                 weak.clone(),
             )
         })
@@ -532,6 +1119,8 @@ impl VelaApp {
             return div().into_any_element();
         };
         let directory = directory.clone();
+        let open_directory = directory.clone();
+        let remove_directory = directory.clone();
         let theme = Theme::default();
         let size = window.viewport_size();
         let menu = div()
@@ -566,6 +1155,26 @@ impl VelaApp {
             }))
             .child(
                 div()
+                    .id("open-saved-workspace")
+                    .debug_selector(|| "open-saved-workspace".into())
+                    .role(Role::MenuItem)
+                    .aria_label("Open workspace")
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(4.))
+                    .text_size(px(11.5))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.selected))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        cx.stop_propagation();
+                        app.open_saved_workspace(open_directory.clone(), cx);
+                        app.saved_workspace_menu = None;
+                        window.focus(&app.session_filter_focus, cx);
+                    }))
+                    .child("Open workspace"),
+            )
+            .child(
+                div()
                     .id("remove-saved-workspace")
                     .role(Role::MenuItem)
                     .aria_label("Remove from Vela")
@@ -578,14 +1187,8 @@ impl VelaApp {
                     .hover(|style| style.bg(theme.selected))
                     .on_click(cx.listener(move |app, _, window, cx| {
                         cx.stop_propagation();
-                        app.settings
-                            .workspaces
-                            .retain(|bookmark| bookmark.directory != directory);
-                        app.expanded_session_projects.remove(&directory);
-                        app.saved_workspace_menu = None;
-                        app.persist_preferences(cx);
+                        app.remove_saved_workspace(remove_directory.clone(), cx);
                         window.focus(&app.session_filter_focus, cx);
-                        cx.notify();
                     }))
                     .child("Remove from Vela"),
             );
@@ -611,7 +1214,6 @@ impl VelaApp {
 
     pub(super) fn render_workspaces(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::default();
-        let weak = cx.weak_entity();
         let sessions = self.sessions.clone();
         let open_sessions = self
             .panels
@@ -620,17 +1222,19 @@ impl VelaApp {
             .map(|panel| panel.session.clone())
             .collect::<HashSet<_>>();
         let mut column = div().px(px(6.0)).flex().flex_col().gap(px(1.0));
-        let mut project_height = self.settings.workspaces.len() as f32 * 27.;
+        let project_row_height = if self.is_default_shell() { 30.0 } else { 28.0 };
+        let mut project_height =
+            self.settings.workspaces.len() as f32 * (project_row_height + 1.0);
         for (ix, bookmark) in self.settings.workspaces.iter().enumerate() {
             let directory = bookmark.directory.clone();
             let name = bookmark.name.clone();
-            let mut history_indices = sessions
-                .iter()
-                .enumerate()
-                .filter(|(_, session)| session.directory == directory)
-                .map(|(index, _)| index)
-                .collect::<Vec<_>>();
-            sort_session_indices(&sessions, &open_sessions, &mut history_indices);
+            let history_indices = project_history_indices(
+                &sessions,
+                &self.settings.pinned_sessions,
+                &self.settings.archived_sessions,
+                &open_sessions,
+                &directory,
+            );
             let history = history_indices
                 .into_iter()
                 .map(|index| &sessions[index])
@@ -639,13 +1243,15 @@ impl VelaApp {
             let toggle_directory = directory.clone();
             let row_toggle_directory = directory.clone();
             let menu_directory = directory.clone();
+            let project_group = format!("project-section-{ix}");
+            let bulk_directory = directory.clone();
+            let new_session_directory = directory.clone();
             let focus = self
                 .session_project_focus
                 .borrow_mut()
                 .entry(directory.clone())
                 .or_insert_with(|| cx.focus_handle().tab_stop(true))
                 .clone();
-            let weak = weak.clone();
             column = column.child(crate::scroll::FocusReveal::element(
                 format!("workspace-reveal-{ix}"),
                 self.session_projects_scroll.clone(),
@@ -657,17 +1263,21 @@ impl VelaApp {
                         move || selector.clone()
                     })
                     .role(Role::Button)
-                    .aria_label(SharedString::from(format!("{name} sessions")))
+                    .group(project_group.clone())
+                    .aria_label(SharedString::from(format!(
+                        "{} {name} sessions",
+                        if expanded { "Collapse" } else { "Expand" }
+                    )))
                     .track_focus(&focus)
-                    .h(px(if self.is_codex() { 30.0 } else { 28.0 }))
+                    .h(px(if self.is_default_shell() { 30.0 } else { 28.0 }))
                     .px(px(8.0))
-                    .rounded(px(if self.is_codex() { 10.0 } else { 999.0 }))
+                    .rounded(px(if self.is_default_shell() { 10.0 } else { 999.0 }))
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .gap(px(7.0))
-                    .text_size(px(13.0))
-                    .text_color(theme.dim)
+                    .text_size(px(13.5))
+                    .text_color(theme.text)
                     .hover(|style| style.bg(theme.selected).text_color(theme.text))
                     .on_mouse_down(
                         MouseButton::Right,
@@ -679,12 +1289,16 @@ impl VelaApp {
                             cx.notify();
                         }),
                     )
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        if !app.expanded_session_projects.remove(&row_toggle_directory) {
-                            app.expanded_session_projects
-                                .insert(row_toggle_directory.clone());
+                    .on_click(cx.listener(move |app, event: &gpui::ClickEvent, _, cx| {
+                        let directory = row_toggle_directory.clone();
+                        if event.click_count() >= 2 {
+                            app.open_saved_workspace(directory, cx);
+                        } else if !app.expanded_session_projects.remove(&directory) {
+                            app.expanded_session_projects.insert(directory);
+                            cx.notify();
+                        } else {
+                            cx.notify();
                         }
-                        cx.notify();
                     }))
                     .child(
                         div()
@@ -693,74 +1307,26 @@ impl VelaApp {
                                 let selector = format!("project-open-{ix}");
                                 move || selector.clone()
                             })
-                            .role(Role::Button)
-                            .aria_label(SharedString::from(format!(
-                                "Open workspace {name}"
-                            )))
-                            .flex_1()
+                            .flex_shrink_1()
+                            .flex_grow_0()
                             .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(7.))
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        let directory = directory.clone();
-                        let _ = weak.update(cx, |app, cx| {
-                            let requested = std::path::Path::new(&directory);
-                            let (directory, changed) =
-                                match vela_engine::migration::resolve_and_relocate(
-                                    &mut app.settings,
-                                    requested,
-                                ) {
-                                    vela_engine::migration::RelocateOutcome::Resolved {
-                                        directory,
-                                        changed,
-                                    } => (directory.to_string_lossy().into_owned(), changed),
-                                    vela_engine::migration::RelocateOutcome::Ambiguous {
-                                        previous_root,
-                                        candidates,
-                                    } => {
-                                        let message =
-                                            vela_engine::migration::ambiguous_relocation_message(
-                                                &previous_root,
-                                                &candidates,
-                                            );
-                                        app.toasts.update(cx, |toasts, cx| {
-                                            toasts.push(message, true, cx)
-                                        });
-                                        cx.notify();
-                                        return;
-                                    }
-                                    vela_engine::migration::RelocateOutcome::Missing => {
-                                        (directory, false)
-                                    }
-                                };
-                            if changed {
-                                app.persist_preferences(cx);
-                            }
-                            let existing = app
-                                .sessions
-                                .iter()
-                                .find(|session| session.directory == directory)
-                                .map(|session| session.id.clone());
-                            match existing {
-                                // Opening a project swaps the focused panel, matching
-                                // the folder-picker path; only the titlebar add control
-                                // grows the grid.
-                                Some(id) => app.reopen_session(id, cx),
-                                None => {
-                                    app.loading = true;
-                                    // Opening a project replaces the focused panel.
-                                    app.workspace_open_adds = false;
-                                    app.engine.open_directory(directory);
-                                    cx.notify();
-                                }
-                            }
-                        });
-                    })
-
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("project-folder-{ix}")))
+                                    .debug_selector({
+                                        let selector = format!("project-folder-{ix}");
+                                        move || selector.clone()
+                                    })
+                                    .flex_shrink_0()
+                                    .font_family("codicon")
+                                    .text_size(px(15.))
+                                    .line_height(px(15.))
+                                    .text_color(theme.dim)
+                                    .child(icon("ea83")),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -770,41 +1336,90 @@ impl VelaApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(9.5))
-                                    .text_color(theme.faint)
-                                    .child(history.len().to_string()),
+                                    .id(format!("project-history-toggle-{ix}"))
+                                    .debug_selector({
+                                        let selector = format!("project-history-toggle-{ix}");
+                                        move || selector.clone()
+                                    })
+                                    .role(Role::Button)
+                                    .tab_index(0)
+                                    .aria_label(SharedString::from(format!(
+                                        "{} {} sessions",
+                                        if expanded { "Collapse" } else { "Expand" },
+                                        bookmark.name
+                                    )))
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .mr(px(4.))
+                                    .rounded(px(999.))
+                                    .opacity(0.)
+                                    .group_hover(project_group.clone(), |style| style.opacity(1.))
+                                    .focus_visible(|style| style.opacity(1.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|style| style.bg(theme.selected).text_color(theme.text))
+                                    .child(if expanded { "⌄" } else { "›" })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if !app.expanded_session_projects.remove(&toggle_directory) {
+                                            app.expanded_session_projects
+                                                .insert(toggle_directory.clone());
+                                        }
+                                        cx.notify();
+                                    })),
                             ),
                     )
+                    .child(div().flex_1())
                     .child(
                         div()
-                            .id(format!("project-history-toggle-{ix}"))
+                            .id(SharedString::from(format!(
+                                "project-new-session-button-{ix}"
+                            )))
+                            .debug_selector({
+                                let selector = format!(
+                                    "project-new-session-button-{ix}"
+                                );
+                                move || selector.clone()
+                            })
                             .role(Role::Button)
-                            .tab_index(0)
                             .aria_label(SharedString::from(format!(
-                                "{} {} sessions",
-                                if expanded { "Collapse" } else { "Expand" },
+                                "New session in {}",
                                 bookmark.name
                             )))
-                            .w(px(26.))
-                            .h(px(26.))
-                            .mr(px(4.))
-                            .rounded(px(999.))
-                            .cursor_pointer()
+                            .tab_index(0)
+                            .size(px(18.))
+                            .flex_shrink_0()
+                            .rounded(px(4.))
                             .flex()
                             .items_center()
                             .justify_center()
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .text_color(theme.faint)
+                            .opacity(0.)
+                            .group_hover(project_group.clone(), |style| style.opacity(1.))
+                            .focus_visible(|style| style.opacity(1.))
+                            .cursor_pointer()
                             .hover(|style| style.bg(theme.selected).text_color(theme.text))
-                            .child(if expanded { "⌄" } else { "›" })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |app, _, _, cx| {
                                 cx.stop_propagation();
-                                if !app.expanded_session_projects.remove(&toggle_directory) {
-                                    app.expanded_session_projects
-                                        .insert(toggle_directory.clone());
-                                }
-                                cx.notify();
-                            })),
+                                app.new_session_in_saved_workspace(
+                                    new_session_directory.clone(),
+                                    cx,
+                                );
+                            }))
+                            .child("+"),
                     )
+                    .child(self.render_session_bulk_button(
+                        SessionBulkScope::Project(bulk_directory.clone()),
+                        project_group.clone(),
+                        format!("project-{ix}"),
+                        cx,
+                    ))
                     .map(|row| {
                         crate::focus::outline(
                             row,
@@ -818,17 +1433,8 @@ impl VelaApp {
                     }),
             ));
             if expanded {
-                project_height += history.len().max(1) as f32 * 28.;
-                let mut children = div().pl(px(12.)).flex().flex_col();
-                if history.is_empty() {
-                    children = children.child(
-                        div()
-                            .h(px(28.))
-                            .text_size(px(12.))
-                            .text_color(theme.faint)
-                            .child("No sessions yet."),
-                    );
-                }
+                project_height += history.len() as f32 * (project_row_height + 1.0);
+                let mut children = div().pl(px(23.)).flex().flex_col();
                 for session in history {
                     let identity = format!("project:{ix}:{}", session.id);
                     let row_focus = self
@@ -843,6 +1449,14 @@ impl VelaApp {
                         .entry(identity.clone())
                         .or_insert_with(|| cx.focus_handle().tab_stop(true))
                         .clone();
+                    let bulk_selected = self
+                        .session_bulk_selection
+                        .as_ref()
+                        .filter(|selection| {
+                            selection.scope == SessionBulkScope::Project(bulk_directory.clone())
+                                || selection.scope == SessionBulkScope::AllProjects
+                        })
+                        .map(|selection| selection.selected.contains(&session.id));
                     let row = session_row(
                         session,
                         self.active_id.as_deref() == Some(session.id.as_str()),
@@ -850,7 +1464,8 @@ impl VelaApp {
                         self.panels.contains(&session.id),
                         pin_focus.clone(),
                         Some(row_focus.clone()),
-                        self.is_codex(),
+                        self.is_default_shell(),
+                        bulk_selected,
                         cx.weak_entity(),
                     );
                     let row = crate::scroll::FocusReveal::element(
@@ -890,6 +1505,39 @@ impl VelaApp {
     }
 }
 
+/// Keep a project's 30 newest non-pinned sessions; pinned sessions are exempt
+/// and remain available forever in the Pinned section and project history.
+fn project_history_indices(
+    sessions: &[SessionSummary],
+    pinned: &std::collections::BTreeSet<String>,
+    archived: &std::collections::BTreeSet<String>,
+    open: &HashSet<String>,
+    directory: &str,
+) -> Vec<usize> {
+    let mut indices = sessions
+        .iter()
+        .enumerate()
+        .filter(|(_, session)| {
+            session.directory == directory
+                && (!archived.contains(&session.id) || open.contains(&session.id))
+        })
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    sort_session_indices(sessions, open, &mut indices);
+    let mut unpinned = 0usize;
+    indices.retain(|index| {
+        if pinned.contains(&sessions[*index].id) {
+            true
+        } else if unpinned < 30 {
+            unpinned += 1;
+            true
+        } else {
+            false
+        }
+    });
+    indices
+}
+
 /// Source orders Recents/Pinned with open sessions first, then by updatedAt.
 fn sort_session_indices(
     sessions: &[SessionSummary],
@@ -910,23 +1558,27 @@ fn session_row(
     session: &SessionSummary,
     is_active: bool,
     is_pinned: bool,
-    is_open: bool,
+    _is_open: bool,
     focus: gpui::FocusHandle,
     row_focus: Option<gpui::FocusHandle>,
-    codex: bool,
+    default_shell: bool,
+    bulk_selected: Option<bool>,
     weak: gpui::WeakEntity<VelaApp>,
 ) -> AnyElement {
     let theme = Theme::default();
+    let bulk = bulk_selected.is_some();
+    let selected = bulk_selected == Some(true);
     let id = session.id.clone();
     let group = format!("session-row:{}", session.id);
     let weak = weak.clone();
     let pin_weak = weak.clone();
-    let close_weak = weak.clone();
+    let archive_weak = weak.clone();
     let menu_weak = weak.clone();
     let menu_id = id.clone();
+    let more_weak = weak.clone();
+    let more_id = id.clone();
     let pin_id = id.clone();
-    let close_id = id.clone();
-    let close_label = format!("Close the {} session", session.display_title());
+    let archive_id = id.clone();
     let clicked_focus = focus.clone();
     let title = if session.title.trim().is_empty() {
         "Untitled session".to_string()
@@ -944,29 +1596,66 @@ fn session_row(
         .flex()
         .items_center()
         .gap(px(7.))
-        .h(px(if codex { 30. } else { 28. }))
+        .h(px(if default_shell { 30. } else { 28. }))
         .px(px(8.0))
-        .rounded(px(if codex { 10. } else { 999. }))
+        .rounded(px(if default_shell { 10. } else { 999. }))
         .cursor_pointer()
-        .bg(if is_active {
+        .bg(if selected || is_active {
             theme.selected
         } else {
             theme.panel
         })
-        .text_size(px(12.5))
+        .when(selected, |row| {
+            row.border_1().border_color(theme.accent)
+        })
+        .text_size(px(13.0))
         .text_color(if is_active { theme.text } else { theme.dim })
         .hover(|style| style.bg(theme.selected).text_color(theme.text))
-        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-            cx.stop_propagation();
-            let _ = menu_weak.update(cx, |app, cx| {
-                app.saved_workspace_menu = None;
-                app.session_context_menu = Some((menu_id.clone(), event.position));
-                window.focus(&app.session_context_focus[0], cx);
-                cx.notify();
-            });
+        .when(!bulk, |row| {
+            row.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                cx.stop_propagation();
+                let _ = menu_weak.update(cx, |app, cx| {
+                    app.saved_workspace_menu = None;
+                    app.session_context_menu = Some((menu_id.clone(), event.position));
+                    window.focus(&app.session_context_focus[0], cx);
+                    cx.notify();
+                });
+            })
         })
         .on_click(move |_, _, cx| {
-            let _ = weak.update(cx, |app, cx| app.reopen_session(id.clone(), cx));
+            let _ = weak.update(cx, |app, cx| {
+                if bulk {
+                    app.toggle_session_bulk_selection(id.clone(), cx);
+                } else {
+                    app.reopen_session(id.clone(), cx);
+                }
+            });
+        })
+        .when_some(bulk_selected, |row, selected| {
+            row.child(
+                div()
+                    .debug_selector(|| "session-row-selection".into())
+                    .size(px(14.))
+                    .flex_shrink_0()
+                    .rounded(px(99.))
+                    .border_1()
+                    .border_color(if selected {
+                        theme.accent
+                    } else {
+                        theme.border_strong
+                    })
+                    .bg(if selected {
+                        theme.accent
+                    } else {
+                        theme.panel
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(9.))
+                    .text_color(theme.bg)
+                    .child(if selected { "✓" } else { "" }),
+            )
         })
         .child(
             div()
@@ -979,75 +1668,113 @@ fn session_row(
                 .truncate()
                 .child(SharedString::from(title)),
         )
-        .child(
-            div()
-                .id(SharedString::from(format!("pin-session-{}", pin_id)))
-                .role(Role::Button)
-                .track_focus(&focus)
-                .aria_label(if is_pinned {
-                    "Unpin session"
-                } else {
-                    "Pin session"
-                })
-                .size(px(20.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(4.))
-                .text_size(px(14.))
-                .opacity(if is_pinned { 1. } else { 0. })
-                .group_hover(group.clone(), |style| style.opacity(1.))
-                .focus_visible(|style| style.opacity(1.))
-                .hover(|style| {
-                    style
-                        .bg(theme.accent.opacity(0.12))
-                        .text_color(theme.accent)
-                })
-                .text_color(if is_pinned { theme.accent } else { theme.faint })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    let _ = pin_weak.update(cx, |app, cx| {
-                        app.toggle_session_pin(&pin_id, cx);
-                        window.focus(&clicked_focus, cx);
-                    });
-                })
-                .child("★"),
-        )
-        .when(is_open, |row| {
+        .when(!bulk, |row| {
+            let visible = is_active || is_pinned;
             row.child(
                 div()
-                    .id(SharedString::from(format!("close-session-{}", close_id)))
-                    .debug_selector({
-                        let close_id = close_id.clone();
-                        move || format!("close-session:{close_id}")
-                    })
-                    .role(Role::Button)
-                    .aria_label(SharedString::from(close_label))
-                    .focusable()
-                    .tab_stop(true)
-                    .size(px(20.))
-                    .flex_shrink_0()
-                    .rounded(px(4.))
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .opacity(0.)
+                    .gap(px(2.))
+                    .opacity(if visible { 1. } else { 0. })
                     .group_hover(group.clone(), |style| style.opacity(1.))
-                    .focus_visible(|style| style.opacity(1.))
-                    .cursor_pointer()
-                    .text_size(px(14.))
-                    .line_height(px(20.))
-                    .text_color(theme.faint)
-                    .hover(|style| style.bg(theme.selected).text_color(theme.text))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        let _ = close_weak.update(cx, |app, cx| {
-                            app.close_panel(close_id.clone(), cx);
-                        });
-                    })
-                    .child("×"),
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("session-menu-{}", more_id)))
+                            .debug_selector({
+                                let more_id = more_id.clone();
+                                move || format!("session-menu:{more_id}")
+                            })
+                            .role(Role::Button)
+                            .aria_label("Session options")
+                            .size(px(20.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .text_color(theme.faint)
+                            .hover(|style| style.bg(theme.selected).text_color(theme.text))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |event: &gpui::MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    let _ = more_weak.update(cx, |app, cx| {
+                                        app.saved_workspace_menu = None;
+                                        app.session_context_menu =
+                                            Some((more_id.clone(), event.position));
+                                        window.focus(&app.session_context_focus[0], cx);
+                                        cx.notify();
+                                    });
+                                },
+                            )
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(crate::icons::inherited_glyph("more-horizontal", 14.)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("archive-session-{}", archive_id)))
+                            .debug_selector({
+                                let archive_id = archive_id.clone();
+                                move || format!("archive-session:{archive_id}")
+                            })
+                            .role(Role::Button)
+                            .aria_label("Archive session")
+                            .size(px(20.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .text_color(theme.faint)
+                            .hover(|style| style.bg(theme.selected).text_color(theme.text))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let _ = archive_weak.update(cx, |app, cx| {
+                                    app.archive_session(&archive_id, cx);
+                                });
+                            })
+                            .child(crate::icons::inherited_glyph("archive", 14.)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("pin-session-{}", pin_id)))
+                            .debug_selector({
+                                let pin_id = pin_id.clone();
+                                move || format!("pin-session:{pin_id}")
+                            })
+                            .role(Role::Button)
+                            .track_focus(&focus)
+                            .aria_label(if is_pinned {
+                                "Unpin session"
+                            } else {
+                                "Pin session"
+                            })
+                            .size(px(20.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .text_color(if is_pinned { theme.accent } else { theme.faint })
+                            .hover(|style| {
+                                style
+                                    .bg(theme.accent.opacity(0.12))
+                                    .text_color(theme.accent)
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                let _ = pin_weak.update(cx, |app, cx| {
+                                    app.toggle_session_pin(&pin_id, cx);
+                                    window.focus(&clicked_focus, cx);
+                                });
+                            })
+                            .child(crate::icons::inherited_glyph("pin", 14.)),
+                    ),
             )
         })
         .into_any_element()
@@ -1067,6 +1794,54 @@ mod tests {
             parent_id: None,
             agent: None,
         }
+    }
+
+    #[test]
+    fn project_history_keeps_thirty_newest_unpinned_sessions_plus_pinned() {
+        let sessions = (0..40)
+            .map(|index| summary(&format!("s{index}"), index))
+            .collect::<Vec<_>>();
+        let mut pinned = std::collections::BTreeSet::new();
+        pinned.insert("s1".to_string());
+        pinned.insert("s2".to_string());
+        let indices = project_history_indices(
+            &sessions,
+            &pinned,
+            &std::collections::BTreeSet::new(),
+            &HashSet::new(),
+            "/workspace",
+        );
+        assert_eq!(indices.len(), 32, "30 unpinned plus both pinned sessions");
+        assert!(indices.contains(&1));
+        assert!(indices.contains(&2));
+        assert!(indices.contains(&39));
+        assert!(!indices.contains(&3), "older unpinned sessions are hidden");
+    }
+
+    #[test]
+    fn archived_sessions_leave_project_history_unless_open() {
+        let sessions = (0..3)
+            .map(|index| summary(&format!("s{index}"), index))
+            .collect::<Vec<_>>();
+        let mut archived = std::collections::BTreeSet::new();
+        archived.insert("s2".to_string());
+        let indices = project_history_indices(
+            &sessions,
+            &std::collections::BTreeSet::new(),
+            &archived,
+            &HashSet::new(),
+            "/workspace",
+        );
+        assert!(!indices.contains(&2));
+        let open = HashSet::from(["s2".to_string()]);
+        let indices = project_history_indices(
+            &sessions,
+            &std::collections::BTreeSet::new(),
+            &archived,
+            &open,
+            "/workspace",
+        );
+        assert!(indices.contains(&2), "an open archived session stays accessible");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Palette data copied from Vela's `appearances.ts`, keeping the original IDs.
+//! Palette data copied from Vela's `appearances.ts`.
 use serde::Deserialize;
 use std::{collections::HashMap, sync::OnceLock};
 
@@ -58,7 +58,10 @@ mod tests {
                 assert!(!profile.colors[key].is_empty(), "{}: {key}", profile.id);
             }
         }
-        assert_eq!(profile("codex-dark").name, "Midnight");
-        assert_eq!(profile("unknown-old-setting").id, "codex");
+        assert_eq!(profile("midnight").name, "Midnight");
+        let midnight = profile("midnight");
+        assert_eq!(midnight.colors["top"], midnight.colors["pane"]);
+        assert_eq!(midnight.colors["pane"], midnight.colors["rail"]);
+        assert_eq!(profile("unknown-old-setting").id, "daybreak");
     }
 }

@@ -48,24 +48,25 @@ fn cached_spacing(
     current.spacing
 }
 
-/// A transcript-order selection spanning one or more user messages. Points are
-/// `(message index, segment index, byte offset)` so virtualized rows never need
-/// to be painted to contribute text.
-pub(super) struct UserTextSelection {
-    pub(super) anchor: markdown_view::UserSelectionPoint,
-    pub(super) head: markdown_view::UserSelectionPoint,
+/// A transcript-order selection spanning one or more selectable prose units.
+/// A unit is one user message or one assistant prose block. Points are
+/// `(unit, segment, byte)` so virtualized rows never need to be painted to
+/// contribute text.
+pub(super) struct TranscriptTextSelection {
+    pub(super) anchor: markdown_view::ProseSelectionPoint,
+    pub(super) head: markdown_view::ProseSelectionPoint,
     order: Vec<Arc<str>>,
 }
 
-impl UserTextSelection {
+impl TranscriptTextSelection {
     fn ordered(
         &self,
     ) -> (
-        markdown_view::UserSelectionPoint,
-        markdown_view::UserSelectionPoint,
+        markdown_view::ProseSelectionPoint,
+        markdown_view::ProseSelectionPoint,
     ) {
-        let a = (self.anchor.message, self.anchor.segment, self.anchor.offset);
-        let b = (self.head.message, self.head.segment, self.head.offset);
+        let a = (self.anchor.unit, self.anchor.segment, self.anchor.offset);
+        let b = (self.head.unit, self.head.segment, self.head.offset);
         if a <= b {
             (self.anchor, self.head)
         } else {
@@ -73,33 +74,36 @@ impl UserTextSelection {
         }
     }
 
-    fn includes(&self, message: usize, segment: usize) -> bool {
+    fn includes(&self, unit: usize, segment: usize) -> bool {
         let (start, end) = self.ordered();
-        let key = (message, segment);
-        key >= (start.message, start.segment) && key <= (end.message, end.segment)
+        let key = (unit, segment);
+        key >= (start.unit, start.segment) && key <= (end.unit, end.segment)
     }
 
-    pub(super) fn selected_text(&self, segments: &HashMap<Arc<str>, Vec<SharedString>>) -> String {
+    pub(super) fn selected_text(
+        &self,
+        segments: &HashMap<Arc<str>, Arc<[SharedString]>>,
+    ) -> String {
         let (start, end) = self.ordered();
         let mut parts: Vec<String> = Vec::new();
-        for message in start.message..=end.message {
-            let Some(id) = self.order.get(message) else {
+        for unit in start.unit..=end.unit {
+            let Some(id) = self.order.get(unit) else {
                 continue;
             };
-            let Some(message_segments) = segments.get(id) else {
+            let Some(unit_segments) = segments.get(id) else {
                 continue;
             };
-            for (index, segment) in message_segments.iter().enumerate() {
-                if !self.includes(message, index) {
+            for (index, segment) in unit_segments.iter().enumerate() {
+                if !self.includes(unit, index) {
                     continue;
                 }
                 let text: &str = segment;
-                let from = if (message, index) == (start.message, start.segment) {
+                let from = if (unit, index) == (start.unit, start.segment) {
                     clamp_boundary(text, start.offset)
                 } else {
                     0
                 };
-                let to = if (message, index) == (end.message, end.segment) {
+                let to = if (unit, index) == (end.unit, end.segment) {
                     clamp_boundary(text, end.offset)
                 } else {
                     text.len()
@@ -114,13 +118,13 @@ impl UserTextSelection {
 
     pub(super) fn selected_images(
         &self,
-        segments: &HashMap<Arc<str>, Vec<SharedString>>,
+        segments: &HashMap<Arc<str>, Arc<[SharedString]>>,
         images: &HashMap<Arc<str>, Vec<(usize, Arc<gpui::Image>)>>,
     ) -> Vec<Arc<gpui::Image>> {
         let (start, end) = self.ordered();
         let mut selected = Vec::new();
-        for message in start.message..=end.message {
-            let Some(id) = self.order.get(message) else {
+        for unit in start.unit..=end.unit {
+            let Some(id) = self.order.get(unit) else {
                 continue;
             };
             if segments.get(id).is_none() {
@@ -128,7 +132,7 @@ impl UserTextSelection {
             }
             if let Some(entries) = images.get(id) {
                 for (segment, image) in entries {
-                    if self.includes(message, *segment) {
+                    if self.includes(unit, *segment) {
                         selected.push(image.clone());
                     }
                 }
@@ -136,6 +140,29 @@ impl UserTextSelection {
         }
         selected
     }
+}
+
+/// Re-anchor a selection after rows changed identity or position, such as a
+/// work group expanding or a new turn appending. A selection whose endpoints
+/// disappeared is dropped rather than silently moving to unrelated text.
+fn remap_text_selection(
+    selection: &TranscriptTextSelection,
+    order: &[Arc<str>],
+    index: &HashMap<Arc<str>, usize>,
+) -> Option<TranscriptTextSelection> {
+    let remap = |point: markdown_view::ProseSelectionPoint| {
+        let id = selection.order.get(point.unit)?;
+        Some(markdown_view::ProseSelectionPoint {
+            unit: *index.get(id)?,
+            segment: point.segment,
+            offset: point.offset,
+        })
+    };
+    Some(TranscriptTextSelection {
+        anchor: remap(selection.anchor)?,
+        head: remap(selection.head)?,
+        order: order.to_vec(),
+    })
 }
 
 fn clamp_boundary(text: &str, offset: usize) -> usize {
@@ -146,39 +173,39 @@ fn clamp_boundary(text: &str, offset: usize) -> usize {
     offset
 }
 
-fn message_text_points(
+fn unit_text_points(
     ui: &TranscriptUi,
-    message: usize,
+    unit: usize,
 ) -> Option<(
-    markdown_view::UserSelectionPoint,
-    markdown_view::UserSelectionPoint,
+    markdown_view::ProseSelectionPoint,
+    markdown_view::ProseSelectionPoint,
 )> {
-    let block = ui.user_message_order.get(message)?;
-    let texts = ui.user_message_segments.get(block)?;
+    let block = ui.selection_order.get(unit)?;
+    let texts = ui.selection_segments.get(block)?;
     let last = texts.last()?;
     Some((
-        markdown_view::UserSelectionPoint {
-            message,
+        markdown_view::ProseSelectionPoint {
+            unit,
             segment: 0,
             offset: 0,
         },
-        markdown_view::UserSelectionPoint {
-            message,
+        markdown_view::ProseSelectionPoint {
+            unit,
             segment: texts.len().saturating_sub(1),
             offset: last.len(),
         },
     ))
 }
 
-/// The first and last selectable points across all rendered user messages.
-fn all_user_text_points(
+/// The first and last selectable points across all prose units.
+fn all_text_points(
     ui: &TranscriptUi,
 ) -> Option<(
-    markdown_view::UserSelectionPoint,
-    markdown_view::UserSelectionPoint,
+    markdown_view::ProseSelectionPoint,
+    markdown_view::ProseSelectionPoint,
 )> {
-    let order = &ui.user_message_order;
-    let segments = &ui.user_message_segments;
+    let order = &ui.selection_order;
+    let segments = &ui.selection_segments;
     let first = order.iter().enumerate().find_map(|(index, block)| {
         let texts = segments.get(block)?;
         (!texts.is_empty()).then_some(index)
@@ -190,17 +217,133 @@ fn all_user_text_points(
             .map(|text| (index, texts.len().saturating_sub(1), text.len()))
     })?;
     Some((
-        markdown_view::UserSelectionPoint {
-            message: first,
+        markdown_view::ProseSelectionPoint {
+            unit: first,
             segment: 0,
             offset: 0,
         },
-        markdown_view::UserSelectionPoint {
-            message: last,
+        markdown_view::ProseSelectionPoint {
+            unit: last,
             segment,
             offset,
         },
     ))
+}
+
+/// Which renderer's projection a selectable row needs.
+fn prose_surface(row: &Row) -> markdown_view::ProseSurface {
+    match &row.kind {
+        RowKind::User(_) => markdown_view::ProseSurface::User,
+        _ => markdown_view::ProseSurface::Answer,
+    }
+}
+
+/// The block a row contributes to transcript text selection, if any. Hidden
+/// rows (collapsed work, tool output) never contribute text the user cannot
+/// see.
+fn selectable_prose(row: &Row) -> Option<&Arc<Block>> {
+    if row.hidden {
+        return None;
+    }
+    match &row.kind {
+        RowKind::User(block) => Some(block),
+        RowKind::Content { block, .. } if block.kind == BlockKind::Assistant => Some(block),
+        _ => None,
+    }
+}
+
+/// Project one selectable unit's paint-order segments, reusing the previous
+/// projection until its source changes. Shared by painting, select-all and copy
+/// so highlights and copied characters always describe the same bytes.
+fn ensure_prose_segments(
+    ui: &mut TranscriptUi,
+    block: &Block,
+    surface: markdown_view::ProseSurface,
+) -> Arc<[SharedString]> {
+    if let Some(segments) = ui.selection_segments.get(&block.id) {
+        return segments.clone();
+    }
+    let theme = Theme::default();
+    let projection = markdown_view::prose_segment_texts_block_cached(
+        block,
+        theme.text,
+        &theme,
+        &ui.markdown,
+        surface,
+    );
+    let segments: Arc<[SharedString]> = projection.texts.into();
+    ui.selection_segments
+        .insert(block.id.clone(), segments.clone());
+    ui.selection_images
+        .insert(block.id.clone(), projection.images);
+    segments
+}
+
+/// Browser-style selection gestures shared by user bubbles and answer prose.
+/// A drag that starts on any selectable unit extends through every unit the
+/// pointer crosses, so a selection can span a prompt and the answer it produced.
+fn selection_change_handler(
+    owner: gpui::WeakEntity<VelaApp>,
+    session: String,
+    focus: gpui::FocusHandle,
+    current: Option<(
+        markdown_view::ProseSelectionPoint,
+        markdown_view::ProseSelectionPoint,
+    )>,
+) -> markdown_view::ProseSelectionHandler {
+    Rc::new(move |change, window, cx| match change {
+        markdown_view::ProseSelectionChange::Start {
+            point,
+            text,
+            click_count,
+            shift,
+        } => {
+            window.focus(&focus, cx);
+            let _ = owner.update(cx, |app, cx| {
+                app.stop_conversation_follow(&session);
+                let Some(ui) = app.ui_for_mut(&session) else {
+                    return;
+                };
+                let existing_anchor = current.filter(|_| shift).map(|(anchor, _)| anchor);
+                let (anchor, head) = if click_count >= 3 {
+                    unit_text_points(ui, point.unit).unwrap_or((point, point))
+                } else if click_count == 2 {
+                    let word = selected_word(&text, point.offset);
+                    let start = markdown_view::ProseSelectionPoint {
+                        unit: point.unit,
+                        segment: point.segment,
+                        offset: word.start,
+                    };
+                    let end = markdown_view::ProseSelectionPoint {
+                        unit: point.unit,
+                        segment: point.segment,
+                        offset: word.end,
+                    };
+                    (existing_anchor.unwrap_or(start), end)
+                } else {
+                    (existing_anchor.unwrap_or(point), point)
+                };
+                ui.text_selection = Some(TranscriptTextSelection {
+                    anchor,
+                    head,
+                    order: ui.selection_order.clone(),
+                });
+                cx.notify();
+            });
+        }
+        markdown_view::ProseSelectionChange::Extend { point } => {
+            let _ = owner.update(cx, |app, cx| {
+                if let Some(selection) = app
+                    .ui_for_mut(&session)
+                    .and_then(|ui| ui.text_selection.as_mut())
+                {
+                    selection.head = point;
+                    cx.notify();
+                }
+            });
+        }
+        markdown_view::ProseSelectionChange::End => {}
+    })
 }
 
 /// The word a double-click selects, using Unicode word boundaries. Whitespace
@@ -229,29 +372,138 @@ pub(super) struct TranscriptUi {
     pub(super) tool_open: HashSet<String>,
     tool_groups: HashMap<SharedString, bool>,
     reasoning_open: HashMap<String, bool>,
-    hovered_answer: Option<Arc<str>>,
+    hovered_row: Option<(SharedString, Arc<str>)>,
     copied_answer: Option<Arc<str>>,
     answer_copy_generation: u64,
     answer_copy_owner: Arc<()>,
     focus: HashMap<SharedString, gpui::FocusHandle>,
-    pub(super) user_text_selection: Option<UserTextSelection>,
-    pub(super) user_text_session: Option<String>,
-    user_text_drag: Rc<Cell<bool>>,
-    pub(super) user_message_order: Vec<Arc<str>>,
-    user_message_index: HashMap<Arc<str>, usize>,
-    user_message_sources: HashMap<Arc<str>, (Arc<str>, u64)>,
-    user_order_rows: std::sync::Weak<Vec<Row>>,
-    pub(super) user_message_segments: HashMap<Arc<str>, Vec<SharedString>>,
-    pub(super) user_message_images: HashMap<Arc<str>, Vec<(usize, Arc<gpui::Image>)>>,
-    user_text_focus: HashMap<Arc<str>, gpui::FocusHandle>,
+    pub(super) text_selection: Option<TranscriptTextSelection>,
+    pub(super) text_session: Option<String>,
+    text_drag: Rc<Cell<bool>>,
+    pub(super) selection_order: Vec<Arc<str>>,
+    selection_index: HashMap<Arc<str>, usize>,
+    selection_sources: HashMap<Arc<str>, (Arc<str>, u64)>,
+    selection_order_rows: std::sync::Weak<Vec<Row>>,
+    pub(super) selection_segments: HashMap<Arc<str>, Arc<[SharedString]>>,
+    pub(super) selection_images: HashMap<Arc<str>, Vec<(usize, Arc<gpui::Image>)>>,
+    text_focus: HashMap<Arc<str>, gpui::FocusHandle>,
     pub(super) markdown: markdown_view::MarkdownUi,
     viewport: crate::scroll::ListViewportHandle,
     wheel_input: crate::scroll::TranscriptWheelInput,
     wheel_motion: crate::scroll::WheelMotion,
     pub(super) scroll_generation: u64,
     pub(super) scrolling_to_bottom: bool,
+    /// Prompt positions and the rail view derived from them. Both are rebuilt
+    /// only when the projected row list is replaced or the active tick moves.
+    prompts_rows: Option<std::sync::Weak<Vec<Row>>>,
+    prompts: Arc<[usize]>,
+    prompt_rail: Option<PromptRailCache>,
+    /// Last derived scroll presentation, used to skip redundant notifications.
+    scroll_view: Option<TranscriptScrollView>,
+}
+
+/// Derived scroll presentation that is expensive enough to be worth caching
+/// and stable between many scroll events.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TranscriptScrollView {
+    stick: bool,
+    following_tail: bool,
+    show_bottom: bool,
+    active_prompt: usize,
+    prompt_count: usize,
+}
+
+struct PromptRailCache {
+    active: usize,
+    entity: gpui::Entity<PromptRail>,
+}
+
+/// A static prompt rail. The parent transcript renders every frame while
+/// scrolling; caching this view means its one tick element per turn is built
+/// only when the row list or the active tick changes, not on every frame.
+struct PromptRail {
+    owner: gpui::WeakEntity<VelaApp>,
+    prompts: Arc<[usize]>,
+    active: usize,
+}
+
+impl Render for PromptRail {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::default();
+        let mut rail = div()
+            .id("prompt-navigator")
+            .debug_selector(|| "prompt-navigator".into())
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(2.))
+            .overflow_hidden();
+        for (position, row) in self.prompts.iter().copied().enumerate() {
+            let selected = position == self.active;
+            let owner = self.owner.clone();
+            rail = rail.child(
+                div()
+                    .id(SharedString::from(format!("prompt-tick-{position}")))
+                    .debug_selector({
+                        let selector = format!("prompt-tick-{position}");
+                        move || selector.clone()
+                    })
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(format!(
+                        "Go to prompt {}",
+                        position + 1
+                    )))
+                    .w(px(18.))
+                    .h(px(8.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(3.))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        let _ = owner.update(cx, |app, cx| {
+                            app.prompt_nav_selected = Some(position);
+                            app.jump_to_prompt(row, cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .w(px(10.))
+                            .h(px(2.))
+                            .rounded(px(1.))
+                            .bg(if selected {
+                                theme.text
+                            } else {
+                                theme.faint.opacity(0.65)
+                            }),
+                    ),
+            );
+        }
+        rail
+    }
 }
 impl TranscriptUi {
+    /// Prompt row indices for the projected row list. Cached by list identity:
+    /// every rebuild replaces the `Arc<Vec<Row>>`, so a stable pointer means
+    /// the rail can also keep its built view.
+    pub(super) fn prompt_positions(&mut self, rows: &Arc<Vec<Row>>) -> Arc<[usize]> {
+        let same = self
+            .prompts_rows
+            .as_ref()
+            .is_some_and(|cached| cached.ptr_eq(&Arc::downgrade(rows)));
+        if !same {
+            self.prompts = Arc::from(prompt_row_indices(rows).into_boxed_slice());
+            self.prompts_rows = Some(Arc::downgrade(rows));
+            self.prompt_rail = None;
+        }
+        self.prompts.clone()
+    }
+
     pub(super) fn cancel_wheel_scroll(&mut self) {
         self.wheel_motion.cancel();
     }
@@ -259,13 +511,13 @@ impl TranscriptUi {
     pub(super) fn contains_focused(&self, window: &Window) -> bool {
         self.markdown.contains_focused(window)
             || self.focus.values().any(|focus| focus.is_focused(window))
-            || self.user_text_focus.values().any(|focus| focus.is_focused(window))
+            || self.text_focus.values().any(|focus| focus.is_focused(window))
     }
 
     #[cfg(test)]
     pub(super) fn register_focus_for_test(&mut self, focus: gpui::FocusHandle, user_text: bool) {
         if user_text {
-            self.user_text_focus.insert("test-user".into(), focus);
+            self.text_focus.insert("test-user".into(), focus);
         } else {
             self.focus.insert("test-control".into(), focus);
         }
@@ -277,18 +529,51 @@ impl TranscriptUi {
             && self.copied_answer.as_deref() == Some(key)
     }
 
+    /// The answer body and its footer are separate rows with separate
+    /// hitboxes, so moving from one onto the other dispatches the footer's
+    /// enter before the body's leave (bubble dispatch runs newest hitbox
+    /// first). Tracking the hovered row rather than only the answer keeps the
+    /// footer visible during that crossing instead of clearing it out from
+    /// under the pointer.
+    ///
+    /// Returns whether the tracked state changed.
+    pub(super) fn set_row_hover(
+        &mut self,
+        row: &SharedString,
+        answer: &Arc<str>,
+        hovered: bool,
+    ) -> bool {
+        if hovered {
+            if self.hovered_row.as_ref().is_some_and(|(current, _)| current == row) {
+                return false;
+            }
+            self.hovered_row = Some((row.clone(), answer.clone()));
+            true
+        } else {
+            if !self.hovered_row.as_ref().is_some_and(|(current, _)| current == row) {
+                return false;
+            }
+            self.hovered_row = None;
+            true
+        }
+    }
+
+    fn hovered_answer(&self) -> Option<Arc<str>> {
+        self.hovered_row.as_ref().map(|(_, answer)| answer.clone())
+    }
+
     pub(super) fn answer_footer_visible(
         &self,
         answer: &str,
         footer: &gpui::FocusHandle,
         window: &Window,
     ) -> bool {
-        self.hovered_answer.as_deref() == Some(answer)
+        self.hovered_row.as_ref().map(|(_, key)| key.as_ref()) == Some(answer)
             || footer.is_focused(window)
             || self.markdown.answer_contains_focused(answer, window)
     }
 
-    fn user_text_focus(
+    fn text_focus(
         &mut self,
         session: &str,
         id: &Arc<str>,
@@ -296,7 +581,7 @@ impl TranscriptUi {
         window: &mut Window,
         cx: &mut Context<VelaApp>,
     ) -> gpui::FocusHandle {
-        if let Some(focus) = self.user_text_focus.get(id) {
+        if let Some(focus) = self.text_focus.get(id) {
             return focus.clone();
         }
         let focus = cx.focus_handle();
@@ -320,7 +605,7 @@ impl TranscriptUi {
             app.row_cache.invalidate_session(&blur_session);
             cx.notify();
         }).detach();
-        self.user_text_focus.insert(id.clone(), focus.clone());
+        self.text_focus.insert(id.clone(), focus.clone());
         focus
     }
     pub(super) fn navigate(
@@ -370,6 +655,21 @@ pub(super) struct Row {
     hidden: bool,
     summary: Option<Arc<str>>,
     kind: RowKind,
+}
+
+fn prompt_row_indices(rows: &[Row]) -> Vec<usize> {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| matches!(row.kind, RowKind::User(_)))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn active_prompt_position(prompts: &[usize], scroll: usize) -> usize {
+    prompts
+        .iter()
+        .rposition(|index| *index <= scroll)
+        .unwrap_or(0)
 }
 
 #[derive(Clone)]
@@ -491,19 +791,18 @@ impl Row {
     }
 }
 
-pub(super) fn configure_user_order(ui: &mut TranscriptUi, rows: &Arc<Vec<Row>>) {
-    if ui.user_order_rows.as_ptr() == Arc::as_ptr(rows) {
+pub(super) fn configure_selection_order(ui: &mut TranscriptUi, rows: &Arc<Vec<Row>>) {
+    if ui.selection_order_rows.as_ptr() == Arc::as_ptr(rows) {
         return;
     }
-    ui.user_order_rows = Arc::downgrade(rows);
-    let users = rows.iter().filter_map(|row| match &row.kind {
-        RowKind::User(block) => Some((block, row.presentation)),
-        _ => None,
-    });
-    let mut previous = ui.user_message_order.iter();
-    if users.clone().all(|(block, stamp)| {
+    ui.selection_order_rows = Arc::downgrade(rows);
+    let units = rows
+        .iter()
+        .filter_map(|row| selectable_prose(row).map(|block| (block, row.presentation)));
+    let mut previous = ui.selection_order.iter();
+    if units.clone().all(|(block, stamp)| {
         previous.next() == Some(&block.id)
-            && ui.user_message_sources.get(&block.id).is_some_and(|(text, old_stamp)| {
+            && ui.selection_sources.get(&block.id).is_some_and(|(text, old_stamp)| {
                 *old_stamp == stamp && (Arc::ptr_eq(text, &block.text) || *text == block.text)
             })
     }) && previous.next().is_none() {
@@ -511,25 +810,30 @@ pub(super) fn configure_user_order(ui: &mut TranscriptUi, rows: &Arc<Vec<Row>>) 
     }
     let mut order = Vec::new();
     let mut sources = HashMap::new();
-    for (block, stamp) in users {
+    for (block, stamp) in units {
         order.push(block.id.clone());
         sources.insert(block.id.clone(), (block.text.clone(), stamp));
     }
     let unchanged = |id: &Arc<str>| {
-        ui.user_message_sources.get(id).zip(sources.get(id))
+        ui.selection_sources.get(id).zip(sources.get(id))
             .is_some_and(|((old, old_stamp), (new, new_stamp))| {
                 old_stamp == new_stamp && (Arc::ptr_eq(old, new) || old == new)
             })
     };
-    ui.user_message_segments.retain(|id, _| unchanged(id));
-    ui.user_message_images.retain(|id, _| unchanged(id));
-    ui.user_message_sources = sources;
-    ui.user_message_index = order
+    ui.selection_segments.retain(|id, _| unchanged(id));
+    ui.selection_images.retain(|id, _| unchanged(id));
+    ui.selection_sources = sources;
+    let index: HashMap<Arc<str>, usize> = order
         .iter()
         .enumerate()
-        .map(|(index, id)| (id.clone(), index))
+        .map(|(entry, id)| (id.clone(), entry))
         .collect();
-    ui.user_message_order = order;
+    ui.text_selection = ui
+        .text_selection
+        .as_ref()
+        .and_then(|selection| remap_text_selection(selection, &order, &index));
+    ui.selection_index = index;
+    ui.selection_order = order;
 }
 
 fn push(rows: &mut Vec<Row>, id: String, before: f32, kind: RowKind) {
@@ -1063,37 +1367,25 @@ impl VelaApp {
     }
 
     /// Project selectable text for every user message once, including rows the
-    /// virtualized transcript has not painted yet.
+    /// virtualized transcript has not painted yet. Answer prose is projected on
+    /// demand because it streams and would be re-walked on every delta.
     pub(super) fn ensure_user_segment_texts(&mut self) {
-        let theme = Theme::default();
-        for block in self
-            .blocks
-            .iter()
-            .filter(|block| block.kind == BlockKind::User)
-        {
-            if !self
-                .transcript_ui
-                .user_message_segments
-                .contains_key(&block.id)
-            {
-                let projection = markdown_view::user_segment_texts_block_cached(
-                    block,
-                    theme.text,
-                    &theme,
-                    &self.transcript_ui.markdown,
-                );
-                self.transcript_ui
-                    .user_message_segments
-                    .insert(block.id.clone(), projection.texts);
-                self.transcript_ui
-                    .user_message_images
-                    .insert(block.id.clone(), projection.images);
-            }
+        let blocks = self.blocks.clone();
+        for block in blocks.iter().filter(|block| block.kind == BlockKind::User) {
+            ensure_prose_segments(
+                &mut self.transcript_ui,
+                block,
+                markdown_view::ProseSurface::User,
+            );
         }
     }
 
+    /// Mutable access for controls that may paint differently without
+    /// measuring differently (code-copy feedback, selection, focus). Row views
+    /// repaint once at their existing heights. Callers that change one row's
+    /// layout must also ask for `invalidate_row`.
     pub(super) fn ui_for_mut(&mut self, session: &str) -> Option<&mut TranscriptUi> {
-        self.row_cache.invalidate_session(session);
+        self.row_cache.repaint_session(session);
         self.transcript_ui_mut(session)
     }
 
@@ -1127,7 +1419,7 @@ impl VelaApp {
     }
 
     pub(super) fn remeasure_conversation_row(&mut self, session: &str, row_key: &str) -> bool {
-        self.row_cache.invalidate_session(session);
+        self.row_cache.invalidate_row(session, row_key);
         let Some(list) = self.list_for(session) else { return false; };
         let rows = self.rows_for(session);
         let Some(index) = rows.iter().position(|row| row.id.as_ref() == row_key) else { return false; };
@@ -1152,7 +1444,7 @@ impl VelaApp {
             session,
             &self.transcript_ui,
         ));
-        configure_user_order(&mut self.transcript_ui, &self.transcript_rows);
+        configure_selection_order(&mut self.transcript_ui, &self.transcript_rows);
         self.transcript_viewport.sync(
             &self.transcript_list,
             self.transcript_rows
@@ -1174,76 +1466,70 @@ impl VelaApp {
 
     #[cfg(test)]
     pub(super) fn hovered_answer_for(&self, session: &str) -> Option<Arc<str>> {
-        self.ui_for(session)
-            .and_then(|ui| ui.hovered_answer.clone())
+        self.ui_for(session).and_then(|ui| ui.hovered_answer())
     }
 
-    pub(super) fn user_clipboard_payload_for(
+    pub(super) fn text_clipboard_payload_for(
         &self,
         session: &str,
     ) -> Option<(String, Vec<Arc<gpui::Image>>)> {
         let ui = self.ui_for(session)?;
-        let selection = ui.user_text_selection.as_ref()?;
-        let text = selection.selected_text(&ui.user_message_segments);
-        let images = selection.selected_images(&ui.user_message_segments, &ui.user_message_images);
+        let selection = ui.text_selection.as_ref()?;
+        let text = selection.selected_text(&ui.selection_segments);
+        let images = selection.selected_images(&ui.selection_segments, &ui.selection_images);
         (!text.is_empty() || !images.is_empty()).then_some((text, images))
     }
 
     #[cfg(test)]
-    pub(super) fn user_selection_text_for(&self, session: &str) -> String {
-        self.user_clipboard_payload_for(session)
+    pub(super) fn selection_text_for(&self, session: &str) -> String {
+        self.text_clipboard_payload_for(session)
             .map(|(text, _)| text)
             .unwrap_or_default()
     }
 
     #[cfg(test)]
-    pub(super) fn user_clipboard_payload(&self) -> Option<(String, Vec<Arc<gpui::Image>>)> {
-        self.user_clipboard_payload_for(self.active_id.as_deref()?)
+    pub(super) fn text_clipboard_payload(&self) -> Option<(String, Vec<Arc<gpui::Image>>)> {
+        self.text_clipboard_payload_for(self.active_id.as_deref()?)
     }
 
-    fn copy_user_text_selection_for(&mut self, session: &str, cx: &mut Context<Self>) {
-        let Some((text, images)) = self.user_clipboard_payload_for(session) else {
+    /// Project every selectable prose unit before copying so a selection
+    /// spanning virtualized rows still yields the text the user saw.
+    fn ensure_selection_segments(&mut self, session: &str) {
+        let rows = self.rows_for(session);
+        // Projecting text does not change layout, so keep measured rows.
+        let Some(ui) = self.transcript_ui_mut(session) else {
+            return;
+        };
+        for row in rows.iter() {
+            let Some(block) = selectable_prose(row) else {
+                continue;
+            };
+            ensure_prose_segments(ui, block, prose_surface(row));
+        }
+    }
+
+    fn copy_text_selection_for(&mut self, session: &str, cx: &mut Context<Self>) {
+        self.ensure_selection_segments(session);
+        let Some((text, images)) = self.text_clipboard_payload_for(session) else {
             return;
         };
         super::selection_clipboard::write(cx, &text, &images);
         cx.notify();
     }
 
-    fn select_all_user_text_for(&mut self, session: &str, cx: &mut Context<Self>) {
-        let blocks = if self.active_id.as_deref() == Some(session) {
-            self.blocks.clone()
-        } else {
-            self.panel_transcripts
-                .get(session)
-                .map(|panel| panel.blocks.clone())
-                .unwrap_or_default()
-        };
+    fn select_all_text_for(&mut self, session: &str, cx: &mut Context<Self>) {
         self.stop_conversation_follow(session);
-        let Some(ui) = self.ui_for_mut(session) else {
+        self.ensure_selection_segments(session);
+        let Some(ui) = self.transcript_ui_mut(session) else {
             return;
         };
-        let theme = Theme::default();
-        for block in blocks.iter().filter(|block| block.kind == BlockKind::User) {
-            if !ui.user_message_segments.contains_key(&block.id) {
-                let projection = markdown_view::user_segment_texts_block_cached(
-                    block,
-                    theme.text,
-                    &theme,
-                    &ui.markdown,
-                );
-                ui.user_message_segments
-                    .insert(block.id.clone(), projection.texts);
-                ui.user_message_images
-                    .insert(block.id.clone(), projection.images);
-            }
-        }
-        let Some((anchor, head)) = all_user_text_points(ui) else {
+        let Some((anchor, head)) = all_text_points(ui) else {
             return;
         };
-        ui.user_text_selection = Some(UserTextSelection {
+        ui.text_selection = Some(TranscriptTextSelection {
             anchor,
             head,
-            order: ui.user_message_order.clone(),
+            order: ui.selection_order.clone(),
         });
         cx.notify();
     }
@@ -1269,28 +1555,71 @@ impl VelaApp {
     /// Apply manual scroll intent after GPUI has updated its native geometry.
     /// Only this input path (or explicit latest navigation) can re-arm follow;
     /// growing Markdown, images and completed tools cannot do so.
-    pub(super) fn observe_conversation_scroll(&mut self, session: &str) {
-        let Some(list) = self.list_for(session) else { return; };
+    ///
+    /// Returns whether the derived presentation changed. Scroll callbacks use
+    /// this to avoid a redundant whole-app render when a scroll event leaves
+    /// the follow state, bottom button and active prompt tick unchanged.
+    pub(super) fn observe_conversation_scroll(&mut self, session: &str) -> bool {
+        let Some(list) = self.list_for(session) else { return false; };
         let padding = self.conversation_scroll_padding(session);
         let at_edge = crate::scroll::list_at_live_edge(&list, padding);
         if at_edge && list.is_following_tail() {
             self.cancel_conversation_scroll_restore(session);
             self.turn_anchors.cancel(session);
-            return;
-        }
-        self.stop_conversation_follow(session);
-        if at_edge {
-            if self.active_id.as_deref() == Some(session) {
-                self.stick = true;
-            } else {
-                self.panels.update(session, |panel| panel.stick = true);
+        } else {
+            self.stop_conversation_follow(session);
+            if at_edge {
+                if self.active_id.as_deref() == Some(session) {
+                    self.stick = true;
+                } else {
+                    self.panels.update(session, |panel| panel.stick = true);
+                }
+                list.set_follow_mode(gpui::FollowMode::Tail);
             }
-            list.set_follow_mode(gpui::FollowMode::Tail);
         }
+        let Some(view) = self.transcript_scroll_view(session) else { return false; };
+        let Some(ui) = self.transcript_ui_mut(session) else { return false; };
+        let changed = ui.scroll_view != Some(view);
+        ui.scroll_view = Some(view);
+        changed
+    }
+
+    /// The cached inputs to everything the transcript derives from scroll
+    /// position outside the virtualized list itself.
+    fn transcript_scroll_view(&mut self, session: &str) -> Option<TranscriptScrollView> {
+        let list = self.list_for(session)?;
+        let padding = self.conversation_scroll_padding(session);
+        let rows = self.rows_for(session);
+        let is_active = self.active_id.as_deref() == Some(session);
+        let stick = if is_active {
+            self.stick
+        } else {
+            self.panels
+                .entries()
+                .iter()
+                .find(|panel| panel.session == session)
+                .is_some_and(|panel| panel.stick)
+        };
+        let selected = is_active.then_some(self.prompt_nav_selected).flatten();
+        let ui = self.transcript_ui_mut(session)?;
+        let prompts = ui.prompt_positions(&rows);
+        let active = selected
+            .filter(|selected| *selected < prompts.len())
+            .unwrap_or_else(|| {
+                active_prompt_position(&prompts, list.logical_scroll_top().item_ix)
+            });
+        Some(TranscriptScrollView {
+            stick,
+            following_tail: list.is_following_tail(),
+            show_bottom: !ui.scrolling_to_bottom
+                && crate::scroll::list_distance_from_bottom(&list, padding) > px(24.),
+            active_prompt: active,
+            prompt_count: prompts.len(),
+        })
     }
 
     fn transcript_top_padding(&self) -> Pixels {
-        px(if self.is_codex() { 16. } else { 48. })
+        px(if self.is_default_shell() { 16. } else { 48. })
     }
 
     pub(super) fn focused_transcript_padding(&self) -> Pixels {
@@ -1345,6 +1674,7 @@ impl VelaApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.prompt_nav_selected = None;
         let Some(list) = self.list_for(session) else { return; };
         // Roll back only the discrete list movement before the window paints.
         // The native wheel path also dispatches to scrollable tool/code rows.
@@ -1398,14 +1728,14 @@ impl VelaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.transcript_ui.user_text_session.as_deref() != self.active_id.as_deref() {
-            self.transcript_ui.user_text_selection = None;
-            self.transcript_ui.user_message_segments.clear();
-            self.transcript_ui.user_message_images.clear();
-            self.transcript_ui.user_text_session = self.active_id.clone();
+        if self.transcript_ui.text_session.as_deref() != self.active_id.as_deref() {
+            self.transcript_ui.text_selection = None;
+            self.transcript_ui.selection_segments.clear();
+            self.transcript_ui.selection_images.clear();
+            self.transcript_ui.text_session = self.active_id.clone();
         }
         self.transcript_ui.markdown.keyboard = self.picker_anchors.keyboard.clone();
-        configure_user_order(&mut self.transcript_ui, &self.transcript_rows);
+        configure_selection_order(&mut self.transcript_ui, &self.transcript_rows);
         let rows = self.transcript_rows.clone();
         let top_padding = self.transcript_top_padding();
         let owner = cx.weak_entity();
@@ -1450,7 +1780,7 @@ impl VelaApp {
                 })
                 .size_full()
                 .w_full()
-                // The Codex shell puts the work row in flow; only the
+                // The Default shell puts the work row in flow; only the
                 // classic shell reserves room for its absolute header.
                 .pt(top_padding)
                 .pb(TRANSCRIPT_BOTTOM_PADDING);
@@ -1464,8 +1794,10 @@ impl VelaApp {
         );
         let viewport = viewport.with_padding(self.focused_transcript_padding()).on_scroll(move |_, _, cx| {
             let _ = scroll_owner.update(cx, |app, cx| {
-                if let Some(session) = scroll_session.as_deref() && app.list_for(session).is_some() {
-                    app.observe_conversation_scroll(session);
+                if let Some(session) = scroll_session.as_deref()
+                    && app.list_for(session).is_some()
+                    && app.observe_conversation_scroll(session)
+                {
                     cx.notify();
                 }
             });
@@ -1527,8 +1859,69 @@ impl VelaApp {
             .min_h_0()
             .font(crate::theme::agent_font())
             .child(viewport)
+            .child(self.render_prompt_rail(cx))
             .children(button)
             .into_any_element()
+    }
+
+    /// A compact prompt rail on the transcript's left edge. Each tick is one
+    /// user turn; the highlighted tick follows the scroll position and clicking
+    /// a tick jumps directly to that prompt.
+    ///
+    /// The rail is static between scroll positions, so its element tree is a
+    /// cached view rebuilt only when the row list or the active tick changes.
+    fn render_prompt_rail(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let rows = self.transcript_rows.clone();
+        let prompts = self.transcript_ui.prompt_positions(&rows);
+        if prompts.len() < 2 {
+            return div().into_any_element();
+        }
+        let scroll = self.transcript_list.logical_scroll_top().item_ix;
+        let active = self
+            .prompt_nav_selected
+            .filter(|selected| *selected < prompts.len())
+            .unwrap_or_else(|| active_prompt_position(&prompts, scroll));
+        let cached = self
+            .transcript_ui
+            .prompt_rail
+            .as_ref()
+            .filter(|cache| cache.active == active)
+            .map(|cache| cache.entity.clone());
+        let entity = cached.unwrap_or_else(|| {
+            let owner = cx.weak_entity();
+            let entity = cx.new(|_| PromptRail {
+                owner,
+                prompts: prompts.clone(),
+                active,
+            });
+            self.transcript_ui.prompt_rail = Some(PromptRailCache {
+                active,
+                entity: entity.clone(),
+            });
+            entity
+        });
+        let height = self.transcript_list.viewport_bounds().size.height.max(px(1.));
+        div()
+            .absolute()
+            .right(px(6.))
+            .top_0()
+            .bottom_0()
+            .w(px(18.))
+            .child(entity.cached(gpui::StyleRefinement::default().w(px(18.)).h(height)))
+            .into_any_element()
+    }
+
+    pub(super) fn jump_to_prompt(&mut self, row: usize, cx: &mut Context<Self>) {
+        if let Some(session) = self.active_id.clone() {
+            self.stop_conversation_follow(&session);
+        }
+        self.transcript_viewport
+            .release_turn_anchor(&self.transcript_list);
+        self.transcript_list.scroll_to(ListOffset {
+            item_ix: row,
+            offset_in_item: px(0.),
+        });
+        cx.notify();
     }
 
     pub(super) fn scroll_transcript_to_bottom(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -1823,7 +2216,39 @@ impl VelaApp {
             } => {
                 answer_hover = answer.clone();
                 let block = block.clone();
-                div()
+                let prose = block.kind == BlockKind::Assistant;
+                let selection_focus = prose
+                    .then(|| ui.text_focus(session, &block.id, row, window, cx));
+                let selection_spec = if prose {
+                    let segments =
+                        ensure_prose_segments(ui, &block, markdown_view::ProseSurface::Answer);
+                    let unit = ui.selection_index.get(&block.id).copied();
+                    let current = ui
+                        .text_selection
+                        .as_ref()
+                        .map(|selection| (selection.anchor, selection.head));
+                    let on_change = selection_change_handler(
+                        cx.weak_entity(),
+                        session.to_owned(),
+                        selection_focus.clone().expect("prose focus"),
+                        current,
+                    );
+                    unit.map(|unit| markdown_view::ProseSelectionSpec {
+                        unit,
+                        anchor: current.map(|(anchor, _)| anchor),
+                        head: current.map(|(_, head)| head),
+                        segments,
+                        drag: ui.text_drag.clone(),
+                        fill: gpui::Rgba {
+                            a: 0.32,
+                            ..theme.accent
+                        },
+                        on_change,
+                    })
+                } else {
+                    None
+                };
+                let body = div()
                     .w_full()
                     .min_w_0()
                     .when(*reasoning, |body| body.pl(px(28.)).pr(px(6.)))
@@ -1856,6 +2281,7 @@ impl VelaApp {
                                 let key = format!("{}:{}", session, block.id);
                                 let open = ui.tool_open.contains(&key);
                                 let target_session = session.to_owned();
+                                let target_row = row.id.clone();
                                 let (button, focus) = if expandable {
                                     let (button, focus) = self.transcript_button(
                                         session,
@@ -1866,11 +2292,12 @@ impl VelaApp {
                                         window,
                                         cx,
                                         move |app, _, cx| {
-                                            if let Some(ui) = app.ui_for_mut(&target_session)
+                                            if let Some(ui) = app.transcript_ui_mut(&target_session)
                                                 && !ui.tool_open.remove(&key)
                                             {
                                                 ui.tool_open.insert(key.clone());
                                             }
+                                            app.row_cache.invalidate_row(&target_session, &target_row);
                                             app.rebuild_conversation_rows(&target_session, cx);
                                         },
                                     );
@@ -1915,105 +2342,68 @@ impl VelaApp {
                                     ui: &mut ui.markdown,
                                     list: list.clone(),
                                     answer: answer.clone(),
+                                    selection: selection_spec,
                                 },
                                 window,
                                 cx,
                             )
                         },
                     )
-                    .into_any_element()
+                    .into_any_element();
+                if let Some(focus) = selection_focus {
+                    let copy_session = session.to_owned();
+                    let select_session = session.to_owned();
+                    div()
+                        .id(SharedString::from(format!(
+                            "{session}:answer-text:{}",
+                            block.id
+                        )))
+                        .w_full()
+                        .min_w_0()
+                        // Selecting answer prose in an inactive tile must not
+                        // activate that tile, mirroring the user bubble row.
+                        .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                        .track_focus(&focus)
+                        .on_action(cx.listener(move |app, _: &crate::input::Copy, _, cx| {
+                            app.copy_text_selection_for(&copy_session, cx);
+                        }))
+                        .on_action(cx.listener(move |app, _: &crate::input::SelectAll, window, cx| {
+                            app.select_all_text_for(&select_session, cx);
+                            window.refresh();
+                        }))
+                        .child(body)
+                        .into_any_element()
+                } else {
+                    body
+                }
             }
             RowKind::User(block) => {
-                if !ui.user_message_segments.contains_key(&block.id) {
-                    let projection = markdown_view::user_segment_texts_block_cached(
-                        block,
-                        theme.text,
-                        &theme,
-                        &ui.markdown,
-                    );
-                    ui.user_message_segments
-                        .insert(block.id.clone(), projection.texts);
-                    ui.user_message_images
-                        .insert(block.id.clone(), projection.images);
-                }
-                let segments: Rc<RefCell<Vec<SharedString>>> = Rc::new(RefCell::new(Vec::new()));
-                let drag = ui.user_text_drag.clone();
-                let message = ui.user_message_index.get(&block.id).copied().unwrap_or(0);
-                let selection_focus = ui.user_text_focus(session, &block.id, row, window, cx);
+                let segments =
+                    ensure_prose_segments(ui, block, markdown_view::ProseSurface::User);
+                let unit = ui.selection_index.get(&block.id).copied();
+                let selection_focus = ui.text_focus(session, &block.id, row, window, cx);
                 let current = ui
-                    .user_text_selection
+                    .text_selection
                     .as_ref()
                     .map(|selection| (selection.anchor, selection.head));
-                let owner = cx.weak_entity();
-                let focus = selection_focus.clone();
-                let selection_session = session.to_owned();
-                let on_change: markdown_view::UserSelectionHandler =
-                    Rc::new(move |change, window, cx| match change {
-                        markdown_view::UserSelectionChange::Start {
-                            point,
-                            text,
-                            click_count,
-                            shift,
-                        } => {
-                            window.focus(&focus, cx);
-                            let _ = owner.update(cx, |app, cx| {
-                                app.stop_conversation_follow(&selection_session);
-                                let Some(ui) = app.ui_for_mut(&selection_session) else {
-                                    return;
-                                };
-                                let existing_anchor =
-                                    current.filter(|_| shift).map(|(anchor, _)| anchor);
-                                let (anchor, head) = if click_count >= 3 {
-                                    message_text_points(ui, point.message).unwrap_or((point, point))
-                                } else if click_count == 2 {
-                                    let word = selected_word(&text, point.offset);
-                                    let start = markdown_view::UserSelectionPoint {
-                                        message: point.message,
-                                        segment: point.segment,
-                                        offset: word.start,
-                                    };
-                                    let end = markdown_view::UserSelectionPoint {
-                                        message: point.message,
-                                        segment: point.segment,
-                                        offset: word.end,
-                                    };
-                                    (existing_anchor.unwrap_or(start), end)
-                                } else {
-                                    (existing_anchor.unwrap_or(point), point)
-                                };
-                                ui.user_text_selection = Some(UserTextSelection {
-                                    anchor,
-                                    head,
-                                    order: ui.user_message_order.clone(),
-                                });
-                                cx.notify();
-                            });
-                        }
-                        markdown_view::UserSelectionChange::Extend { point } => {
-                            let _ = owner.update(cx, |app, cx| {
-                                if let Some(selection) = app
-                                    .ui_for_mut(&selection_session)
-                                    .and_then(|ui| ui.user_text_selection.as_mut())
-                                {
-                                    selection.head = point;
-                                    cx.notify();
-                                }
-                            });
-                        }
-                        markdown_view::UserSelectionChange::End => {}
-                    });
-                let selection_spec = markdown_view::UserSelectionSpec {
-                    message,
+                let on_change = selection_change_handler(
+                    cx.weak_entity(),
+                    session.to_owned(),
+                    selection_focus.clone(),
+                    current,
+                );
+                let selection_spec = unit.map(|unit| markdown_view::ProseSelectionSpec {
+                    unit,
                     anchor: current.map(|(anchor, _)| anchor),
                     head: current.map(|(_, head)| head),
-                    segments: segments.clone(),
-                    drag,
+                    segments,
+                    drag: ui.text_drag.clone(),
                     fill: gpui::Rgba {
                         a: 0.32,
                         ..theme.accent
                     },
                     on_change,
-                };
+                });
                 let text_row = div()
                     .id(SharedString::from(format!(
                         "{session}:user-text:{}",
@@ -2031,7 +2421,7 @@ impl VelaApp {
                     &mut ui.markdown,
                     window,
                     cx,
-                    Some(selection_spec),
+                    selection_spec,
                 );
                 let copy_session = session.to_owned();
                 let select_session = session.to_owned();
@@ -2043,10 +2433,11 @@ impl VelaApp {
                     .items_end()
                     .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
                     .on_action(cx.listener(move |app, _: &crate::input::Copy, _, cx| {
-                        app.copy_user_text_selection_for(&copy_session, cx);
+                        app.copy_text_selection_for(&copy_session, cx);
                     }))
-                    .on_action(cx.listener(move |app, _: &crate::input::SelectAll, _, cx| {
-                        app.select_all_user_text_for(&select_session, cx);
+                    .on_action(cx.listener(move |app, _: &crate::input::SelectAll, window, cx| {
+                        app.select_all_text_for(&select_session, cx);
+                        window.refresh();
                     }));
                 row.child(text_row.child(user_content)).into_any_element()
             }
@@ -2074,10 +2465,12 @@ impl VelaApp {
                     cx,
                     {
                         let session = session.clone();
+                        let row_key = key.clone();
                         move |app, _, cx| {
-                            if let Some(ui) = app.ui_for_mut(&session) {
+                            if let Some(ui) = app.transcript_ui_mut(&session) {
                                 ui.tool_groups.insert(key.clone(), !expanded);
                             }
+                            app.row_cache.invalidate_row(&session, &row_key);
                             app.rebuild_conversation_rows(&session, cx);
                         }
                     },
@@ -2105,6 +2498,7 @@ impl VelaApp {
                 let was_open = *open;
                 let label = if *running { "Thinking" } else { "Thought" };
                 let target_session = session.to_owned();
+                let target_row = row.id.clone();
                 let (button, _) = self.transcript_button(
                     session,
                     ui,
@@ -2114,9 +2508,10 @@ impl VelaApp {
                     window,
                     cx,
                     move |app, _, cx| {
-                        if let Some(ui) = app.ui_for_mut(&target_session) {
+                        if let Some(ui) = app.transcript_ui_mut(&target_session) {
                             ui.reasoning_open.insert(target.clone(), !was_open);
                         }
+                        app.row_cache.invalidate_row(&target_session, &target_row);
                         app.rebuild_conversation_rows(&target_session, cx);
                     },
                 );
@@ -2177,6 +2572,7 @@ impl VelaApp {
                 let copy_key = key.clone();
                 let copy_text = text.clone();
                 let copy_session = session.to_owned();
+                let copy_row = row.id.clone();
                 let (button, focus) = self.transcript_button(
                     session,
                     ui,
@@ -2196,20 +2592,22 @@ impl VelaApp {
                             })
                             .unwrap_or_else(|| copy_text.to_string());
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                        let Some(ui) = app.ui_for_mut(&copy_session) else { return; };
+                        let Some(ui) = app.transcript_ui_mut(&copy_session) else { return; };
                         ui.copied_answer = Some(copy_key.clone());
                         ui.answer_copy_generation = ui.answer_copy_generation.wrapping_add(1);
                         let generation = ui.answer_copy_generation;
                         let copy_owner = ui.answer_copy_owner.clone();
                         let key = copy_key.clone();
                         let timer_session = copy_session.clone();
+                        let timer_row = copy_row.clone();
+                        app.row_cache.invalidate_row(&copy_session, &copy_row);
                         cx.spawn(async move |this, cx| {
                             cx.background_executor().timer(Duration::from_secs(2)).await;
                             let _ = this.update(cx, |app, cx| {
-                                if let Some(ui) = app.ui_for_mut(&timer_session)
-                                    && ui.answer_copy_is_current(&copy_owner, generation, &key)
-                                {
+                                let Some(ui) = app.transcript_ui_mut(&timer_session) else { return; };
+                                if ui.answer_copy_is_current(&copy_owner, generation, &key) {
                                     ui.copied_answer = None;
+                                    app.row_cache.invalidate_row(&timer_session, &timer_row);
                                     cx.notify();
                                 }
                             });
@@ -2291,11 +2689,13 @@ impl VelaApp {
                         let key = format!("{session}:{}", block.id);
                         let expanded = ui.tool_open.contains(&key);
                         let target_session = session.to_owned();
+                        let target_row = row.id.clone();
                         let (button, _) = self.transcript_button(
                             session, ui, row, label.clone().into(), "retry", window, cx,
                             move |app, _, cx| {
-                                if let Some(ui) = app.ui_for_mut(&target_session)
+                                if let Some(ui) = app.transcript_ui_mut(&target_session)
                                     && !ui.tool_open.remove(&key) { ui.tool_open.insert(key.clone()); }
+                                app.row_cache.invalidate_row(&target_session, &target_row);
                                 app.rebuild_conversation_rows(&target_session, cx);
                             },
                         );
@@ -2379,6 +2779,7 @@ impl VelaApp {
                                         ui: &mut ui.markdown,
                                         list: list.clone(),
                                         answer: None,
+                                        selection: None,
                                     },
                                     window,
                                     cx,
@@ -2414,6 +2815,7 @@ impl VelaApp {
             }
         };
         let hover_session = session.to_owned();
+        let hover_row = row.id.clone();
         let row_selector = format!("conversation-row:{session}:{}", row.id);
         div()
             .debug_selector(move || row_selector.clone())
@@ -2422,17 +2824,22 @@ impl VelaApp {
             .flex()
             .justify_center()
             .when_some(answer_hover, |row, key| {
+                let hover_row = hover_row.clone();
                 row.on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
-                    let Some(ui) = app.ui_for_mut(&hover_session) else {
+                    // Hover only repaints the answer body/footer pair. Invalidate
+                    // those rows instead of every measured row in the session.
+                    let previous = app
+                        .ui_for(&hover_session)
+                        .and_then(|ui| ui.hovered_row.as_ref())
+                        .map(|(row, _)| row.clone());
+                    let Some(ui) = app.transcript_ui_mut(&hover_session) else {
                         return;
                     };
-                    if *hovered {
-                        if ui.hovered_answer.as_ref() != Some(&key) {
-                            ui.hovered_answer = Some(key.clone());
-                            cx.notify();
+                    if ui.set_row_hover(&hover_row, &key, *hovered) {
+                        if let Some(previous) = previous {
+                            app.row_cache.invalidate_row(&hover_session, &previous);
                         }
-                    } else if ui.hovered_answer.as_ref() == Some(&key) {
-                        ui.hovered_answer = None;
+                        app.row_cache.invalidate_row(&hover_session, &hover_row);
                         cx.notify();
                     }
                 }))
@@ -2508,6 +2915,77 @@ mod tests {
             ..Default::default()
         };
         assert!(!replacement.answer_copy_is_current(&owner, 1, "answer"), "reopened session has a distinct presentation owner");
+    }
+
+    #[test]
+    fn prompt_row_indices_track_each_user_turn_and_scroll_position() {
+        let blocks = vec![
+            block("user-1", "m1", BlockKind::User, "First prompt"),
+            block("assistant-1", "m1", BlockKind::Assistant, "First answer"),
+            block("user-2", "m2", BlockKind::User, "Second prompt"),
+            block("assistant-2", "m2", BlockKind::Assistant, "Second answer"),
+            block("user-3", "m3", BlockKind::User, "Third prompt"),
+        ];
+        let rows = project(&blocks, false, "session", &TranscriptUi::default());
+        let prompts = prompt_row_indices(&rows);
+        assert_eq!(prompts.len(), 3);
+        assert!(prompts.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(active_prompt_position(&prompts, 0), 0);
+        assert_eq!(active_prompt_position(&prompts, 3), 1);
+        assert_eq!(active_prompt_position(&prompts, 99), 2);
+    }
+
+    #[test]
+    fn prompt_rail_reuses_its_positions_until_the_row_projection_is_replaced() {
+        let blocks = vec![
+            block("user-1", "m1", BlockKind::User, "First prompt"),
+            block("assistant-1", "m1", BlockKind::Assistant, "First answer"),
+            block("user-2", "m2", BlockKind::User, "Second prompt"),
+        ];
+        let rows = Arc::new(project(&blocks, false, "session", &TranscriptUi::default()));
+        let mut ui = TranscriptUi::default();
+        let first = ui.prompt_positions(&rows);
+        assert_eq!(first.as_ref(), prompt_row_indices(&rows).as_slice());
+        let second = ui.prompt_positions(&rows);
+        assert!(Arc::ptr_eq(&first, &second), "a frame without row changes must reuse the rail data");
+        let rebuilt = Arc::new(project(&blocks, false, "session", &TranscriptUi::default()));
+        let third = ui.prompt_positions(&rebuilt);
+        assert!(!Arc::ptr_eq(&first, &third), "a replaced projection rebuilds the rail data");
+    }
+
+    #[test]
+    fn hover_tracks_its_row_and_ignores_a_stale_leave() {
+        let mut ui = TranscriptUi::default();
+        let first = SharedString::from("row-first");
+        let second = SharedString::from("row-second");
+        let answer = Arc::<str>::from("answer");
+        assert!(ui.set_row_hover(&first, &answer, true));
+        assert!(!ui.set_row_hover(&first, &answer, true), "re-entering the same row is not a change");
+        assert!(ui.set_row_hover(&second, &answer, true));
+        assert!(
+            !ui.set_row_hover(&first, &answer, false),
+            "a late leave from the previously hovered row must not clear the new one"
+        );
+        assert_eq!(ui.hovered_answer(), Some(answer.clone()));
+        assert!(ui.set_row_hover(&second, &answer, false));
+        assert_eq!(ui.hovered_answer(), None);
+    }
+
+    #[test]
+    fn every_derived_scroll_input_breaks_the_notify_cache() {
+        let base = TranscriptScrollView {
+            stick: true,
+            following_tail: true,
+            show_bottom: false,
+            active_prompt: 1,
+            prompt_count: 4,
+        };
+        assert_eq!(base, base);
+        assert_ne!(base, TranscriptScrollView { stick: false, ..base });
+        assert_ne!(base, TranscriptScrollView { following_tail: false, ..base });
+        assert_ne!(base, TranscriptScrollView { show_bottom: true, ..base });
+        assert_ne!(base, TranscriptScrollView { active_prompt: 2, ..base });
+        assert_ne!(base, TranscriptScrollView { prompt_count: 5, ..base });
     }
 
     fn block(id: &str, message: &str, kind: BlockKind, text: &str) -> Block {
@@ -3105,6 +3583,42 @@ mod tests {
         assert_eq!(&text[selected_word(text, 3)], " ");
         assert_eq!(&text[selected_word(text, text.len())], "bug");
         assert_eq!(selected_word("", 0), 0..0);
+    }
+
+    #[test]
+    fn selection_remaps_by_unit_identity_and_drops_vanished_endpoints() {
+        let point = |unit, offset| markdown_view::ProseSelectionPoint {
+            unit,
+            segment: 0,
+            offset,
+        };
+        let selection = TranscriptTextSelection {
+            anchor: point(0, 2),
+            head: point(1, 5),
+            order: vec![Arc::from("prompt"), Arc::from("answer")],
+        };
+        let order: Vec<Arc<str>> = vec!["intro".into(), "prompt".into(), "answer".into()];
+        let index = order
+            .iter()
+            .enumerate()
+            .map(|(position, id)| (id.clone(), position))
+            .collect::<HashMap<_, _>>();
+        let remapped = remap_text_selection(&selection, &order, &index)
+            .expect("units that survive keep their selection");
+        assert_eq!((remapped.anchor.unit, remapped.anchor.offset), (1, 2));
+        assert_eq!((remapped.head.unit, remapped.head.offset), (2, 5));
+        assert_eq!(remapped.order, order);
+
+        let shrunk: Vec<Arc<str>> = vec!["intro".into()];
+        let index = shrunk
+            .iter()
+            .enumerate()
+            .map(|(position, id)| (id.clone(), position))
+            .collect::<HashMap<_, _>>();
+        assert!(
+            remap_text_selection(&selection, &shrunk, &index).is_none(),
+            "a selection whose endpoints disappeared is dropped"
+        );
     }
 
     #[test]

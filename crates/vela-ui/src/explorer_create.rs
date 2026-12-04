@@ -296,11 +296,16 @@ pub(super) fn create_action(
 ) -> AnyElement {
     let theme = Theme::default();
     let hover_group = group.to_owned();
+    let selector = format!(
+        "create-{}-{parent}",
+        if is_dir { "folder" } else { "file" }
+    );
     let button = div()
-        .id(SharedString::from(format!(
-            "create-{}-{parent}",
-            if is_dir { "folder" } else { "file" }
-        )))
+        .id(SharedString::from(selector.clone()))
+        .debug_selector({
+            let selector = selector.clone();
+            move || selector.clone()
+        })
         .role(Role::Button)
         .aria_label(if is_dir { "New Folder" } else { "New File" })
         .tab_index(0)

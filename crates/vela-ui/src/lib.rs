@@ -35,6 +35,7 @@ mod panel_layout;
 mod panels;
 mod pixel_art;
 mod platform_menu;
+mod platform_open_files;
 mod platform_prompt;
 mod platform_quit;
 mod preformatted;
@@ -53,6 +54,7 @@ mod surface;
 mod switch_cases;
 mod symbols;
 mod syntax;
+pub mod startup;
 pub mod theme;
 mod toasts;
 mod tree_icons;
@@ -65,8 +67,11 @@ mod typography;
 mod window_state;
 
 pub use app::run;
+pub use app::LaunchQueue;
 #[cfg(feature = "transcript-bench")]
 pub use app::transcript_native_bench::{LiveProbe, run_native_transcript_bench};
+#[cfg(feature = "perf-bench")]
+pub use app::perf_bench::{BenchPlan, BenchSession, run_native_perf_bench};
 
 mod turn_anchor;
 

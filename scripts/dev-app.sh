@@ -28,9 +28,18 @@ mkdir -p "$config_root" "$data_root" "$state_root" "$profile_root"
 
 app="$VELA_TARGET_DIR/debug/Vela Native.app"
 binary="$app/Contents/MacOS/Vela Native"
-if pgrep -f "$binary" >/dev/null 2>&1; then
-  echo "Vela Dev is already running. Quit it first (Cmd+Q), then run this again." >&2
-  exit 0
+installed_dev="$HOME/Applications/Vela Dev.app/Contents/MacOS/Vela Native"
+running=""
+for candidate in "$binary" "$installed_dev"; do
+  if pgrep -f "$candidate" >/dev/null 2>&1; then
+    running="$candidate"
+    break
+  fi
+done
+if [[ -n "$running" ]]; then
+  echo "Vela Dev is already running ($running)." >&2
+  echo "Quit it with Cmd+Q, then run this command again." >&2
+  exit 1
 fi
 
 cargo_bin="${VELA_CARGO:-$(command -v cargo || true)}"
@@ -104,6 +113,11 @@ nohup "${launch_env[@]}" "$binary" "${args[@]}" >>"$log" 2>&1 &
 pid=$!
 sleep 2
 if ! kill -0 "$pid" 2>/dev/null; then
+  if pgrep -f "$binary" >/dev/null 2>&1 || pgrep -f "$installed_dev" >/dev/null 2>&1; then
+    echo "A Vela window was already running, so this launch was forwarded to it." >&2
+    echo "That window may not include your latest build. Quit it with Cmd+Q, then run this command again." >&2
+    exit 1
+  fi
   echo "Vela Dev exited during startup. Last log lines:" >&2
   tail -20 "$log" >&2
   exit 1
@@ -111,3 +125,4 @@ fi
 echo "Vela Dev is running (pid $pid)."
 echo "Profile: $dev_root"
 echo "Log: $log"
+echo "Quit with Cmd+Q, then run this command again to test your next change."

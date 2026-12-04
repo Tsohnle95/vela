@@ -116,7 +116,7 @@ Release build, isolated OpenCode service, macOS 27:
 - Warm switching from the large session to a retained demo session showed the
   destination transcript immediately and kept `2 open · 0 warm`; the regression
   test asserts that warm promotion does not require a network reload.
-- Codex is the default shell: 50px rail, flush 202px sidebar, editor, and 325px
+- Default is the default shell: 50px rail, flush 202px sidebar, editor, and 325px
   agent panel, with no top/left panel borders. The Classic floating-card shell
   remains selectable in Appearance and persists across launches.
 - The file explorer read the workspace root and the native editor opened and
@@ -136,7 +136,7 @@ Release build, isolated OpenCode service, macOS 27:
   with GPUI-drawn address/navigation chrome; navigation-policy tests reject
   file/javascript/data/credentialed/custom-scheme URLs.
 - Screenshots were captured from the native window by CGWindow ID (not a
-  desktop crop) after hiding unrelated apps; the set below is the Codex shell.
+  desktop crop) after hiding unrelated apps; the set below is the Default shell.
 - Screenshots: [landing](../assets/native-landing.png),
   [transcript](../assets/native-transcript.png),
   [editor](../assets/native-editor.png),
@@ -147,6 +147,45 @@ Release build, isolated OpenCode service, macOS 27:
   [terminal](../assets/native-terminal.png),
   [Classic shell](../assets/classic-shell.png).
 
+## Startup — first drawn frame
+
+Command:
+
+```sh
+python3 scripts/bench-startup.py --runs 10 --warmup 1
+python3 scripts/bench-startup.py --stack open --runs 5 --warmup 1
+```
+
+Conditions (2026-11-23): reference machine, release build with startup
+instrumentation, 1280×800 window, isolated profile, stub OpenCode binary, World
+of Warcraft closed. A Vela agent session and other applications were still
+active, so wall times include shared-machine load; process CPU time and the
+minimum/p50 are the comparable signals. `VELA_STARTUP_OUT` records marks at
+process entry, settings, engine spawn, GPUI launch, window creation, first
+render, and first drawn frame.
+
+| Launch | From launch (min / p50) | App first frame (min / p50) | App CPU (min / p50) | Pre-main p50 |
+|---|---|---|---|---|
+| Direct binary, 8 warm runs | 172.1 / 186.8 ms | 149.2 / 162.1 ms | 95.9 / 113.1 ms | 21.1 ms |
+| `open` app bundle, 6 warm runs | 245.9 / 250.3 ms | 174.9 / 183.2 ms | 125.2 / 128.6 ms | 61.5 ms |
+
+The `open` row includes LaunchServices and activation, so it is the closer
+estimate of a Dock click. The direct row isolates application work.
+
+The first launch after a release build (new binary pages and framework caches
+cold) varied from 0.69 s to 1.03 s from launch, with 0.48-0.65 s before `main`;
+the app's own first frame was 0.17-0.37 s. That cold cost is page-in and dyld
+work, not startup logic. A minimal AppKit probe also maps WebKit and JavaScriptCore
+at launch on this OS, so lazy-linking the embedded browser would not remove that
+system cost.
+
+**Menu install moved off the critical path.** The first AppKit `setMainMenu`
+lazily loads Writing Tools on macOS 27. Measured after the first frame, that call
+costs 45.1 ms CPU / 62.9 ms wall on this machine. Vela now installs key
+bindings before the window and defers the menu bar until the next frame, so the
+window is drawn first. Before this change the same call was on the first-frame
+path.
+
 ## Not yet measured
 
 - First-frame warm navigation (p50/p95) in the GPUI app.
@@ -155,6 +194,5 @@ Release build, isolated OpenCode service, macOS 27:
 - Terminal throughput and input latency.
 - Browser memory.
 - 1,000-switch memory growth.
-- Cold startup.
 
-These require the UI instrumentation harness described in `methodology.md`.
+The remaining items require additional UI instrumentation; startup now has its own harness described in `methodology.md`.

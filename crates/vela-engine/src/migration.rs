@@ -145,6 +145,7 @@ pub fn import_from(directory: &Path, settings: &mut Settings) -> MigrationReport
     match read_legacy(&directory.join("saved-workspaces.json")) {
         Ok((workspaces, locations)) => {
             for mut workspace in workspaces {
+                let original_directory = workspace.directory.clone();
                 let original = PathBuf::from(&workspace.directory);
                 match resolve_workspace_lookup(&original, &locations) {
                     WorkspaceLookup::Resolved(resolved) => {
@@ -156,6 +157,14 @@ pub fn import_from(directory: &Path, settings: &mut Settings) -> MigrationReport
                     }
                     WorkspaceLookup::Ambiguous { .. } => report.ambiguous += 1,
                     WorkspaceLookup::Missing => {}
+                }
+                if settings.removed_workspaces.contains(&original_directory)
+                    || settings
+                        .removed_workspaces
+                        .contains(&workspace.directory)
+                {
+                    report.skipped += 1;
+                    continue;
                 }
                 if settings
                     .workspaces
@@ -682,6 +691,36 @@ mod tests {
         assert_eq!(second.imported, 0);
         assert_eq!(second.duplicates, 2);
         assert_eq!(settings.workspaces.len(), 2);
+    }
+
+    #[test]
+    fn removed_native_workspaces_are_not_resurrected_by_legacy_import() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy = temp.path();
+        fs::write(
+            legacy.join("saved-workspaces.json"),
+            br#"[{"directory":"/tmp/removed","name":"Removed"},{"directory":"/tmp/kept","name":"Kept"}]"#,
+        )
+        .unwrap();
+        let mut settings = Settings::default();
+        settings.removed_workspaces.insert("/tmp/removed".into());
+        let report = import_from(legacy, &mut settings);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.imported, 1);
+        assert_eq!(
+            settings
+                .workspaces
+                .iter()
+                .map(|workspace| workspace.directory.as_str())
+                .collect::<Vec<_>>(),
+            ["/tmp/kept"]
+        );
+        let second = import_from(legacy, &mut settings);
+        assert_eq!(second.imported, 0);
+        assert!(settings
+            .workspaces
+            .iter()
+            .all(|workspace| workspace.directory != "/tmp/removed"));
     }
 
     #[test]

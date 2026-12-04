@@ -95,6 +95,35 @@ the baseline is recorded as blocked, not estimated. See
 `vela-baseline.md`.
 
 
+## Startup
+
+**Definition.** Warm startup is the wall time from process creation to the first
+drawn frame. Direct launches measure application work; `--stack open` additionally
+includes LaunchServices and activation. Report the minimum and p50 over at least
+five warm launches, plus the first launch of the current binary separately.
+Process CPU time is recorded alongside wall time because the shared machine is
+often busy; CPU time is the comparable signal, wall time is the user-visible one.
+
+**Instrumentation.** Set `VELA_STARTUP_OUT` to a file path before launch. The app
+writes JSON at the first drawn frame and, separately, at the first frame after
+the deferred AppKit menu install and at OpenCode connection readiness. The
+recorder is inert without the variable and never runs in the steady-state frame
+loop. `VELA_STARTUP_TAG` labels a run.
+
+**Command.**
+
+```sh
+python3 scripts/bench-startup.py --runs 10 --warmup 1
+python3 scripts/bench-startup.py --stack open --runs 5 --warmup 1
+python3 scripts/bench-startup.py --real-opencode --ready --runs 5
+```
+
+The default harness uses an isolated profile and a stub OpenCode binary so the
+measurement isolates the app from service startup. `--stack open` builds a
+throwaway, ad-hoc-signed bundle in `/tmp` and launches it through `open`; it does
+not touch the installed app. The app window is 1280×800 and placed on a
+non-main display.
+
 ## UI screenshot capture
 
 Visual checks launch on a non-main display (`VELA_WINDOW_SCREEN=non-main` or

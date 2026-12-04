@@ -5,6 +5,8 @@
 //! It publishes small change notifications; the UI reads immutable snapshots
 //! and never performs network, filesystem, or agent work on the render thread.
 
+pub mod app_update;
+pub mod mobile;
 pub mod provider_usage;
 pub mod engine;
 pub mod changes;
@@ -40,6 +42,8 @@ pub use engine::{
     ConnectionState, Engine, EngineConfig, EngineUpdate, ProviderCredentialRemoval,
     ProviderKeyConnection, SassLine, SassLogLevel, TerminalCommand,
 };
+pub use app_update::{AppUpdateState, AppUpdateStatus};
+pub use mobile::{MobilePairing, MobileReason, MobileState, MobileStatus};
 pub use files::FileEntry;
 pub use file_workspace::FileWorkspace;
 pub use git::GitEntry;

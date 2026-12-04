@@ -5,6 +5,9 @@ use std::borrow::Cow;
 pub struct IconAssets;
 const ICONS: &[(&str, &[u8])] = &[
     ("check", include_bytes!("../assets/icons/check.svg")),
+    ("archive", include_bytes!("../assets/icons/archive.svg")),
+    ("split-editor", include_bytes!("../assets/icons/split-editor.svg")),
+    ("pin", include_bytes!("../assets/icons/pin.svg")),
     ("copy", include_bytes!("../assets/icons/copy.svg")),
     (
         "chevron-right",

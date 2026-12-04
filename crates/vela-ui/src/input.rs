@@ -34,12 +34,18 @@ actions!(
         RequestQuit,
         MinimizeWindow,
         ZoomWindow,
-        BringWindowsToFront
+        BringWindowsToFront,
+        HideApp,
+        HideOtherApps,
+        ToggleFullScreen,
+        ZoomIn,
+        ZoomOut,
+        ActualSize
     ]
 );
 
 /// OS edit selectors are also required by native child views and file dialogs.
-pub fn install_menu(cx: &mut App) {
+pub fn install_key_bindings(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", RequestQuit, None),
         KeyBinding::new("cmd-m", MinimizeWindow, None),
@@ -49,10 +55,26 @@ pub fn install_menu(cx: &mut App) {
         KeyBinding::new("cmd-a", SelectAll, None),
         KeyBinding::new("cmd-z", Undo, None),
         KeyBinding::new("cmd-shift-z", Redo, None),
+        KeyBinding::new("cmd-h", HideApp, None),
+        KeyBinding::new("cmd-alt-h", HideOtherApps, None),
+        KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
+        KeyBinding::new("cmd-=", ZoomIn, None),
+        KeyBinding::new("cmd-shift-=", ZoomIn, None),
+        KeyBinding::new("cmd--", ZoomOut, None),
+        KeyBinding::new("cmd-0", ActualSize, None),
     ]);
+}
+
+/// Install the AppKit menu bar. On macOS the first `setMainMenu` lazily loads
+/// Writing Tools, which can cost hundreds of milliseconds on a cold launch;
+/// the launch path defers this call until after the first frame.
+pub fn install_menus(cx: &mut App) {
     cx.set_menus([
         Menu::new("Vela Native").items([
             MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide Vela", HideApp),
+            MenuItem::action("Hide Others", HideOtherApps),
             MenuItem::separator(),
             MenuItem::action("Quit Vela", RequestQuit),
         ]),
@@ -65,6 +87,13 @@ pub fn install_menu(cx: &mut App) {
             MenuItem::os_action("Paste", Paste, OsAction::Paste),
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
         ]),
+        Menu::new("View").items([
+            MenuItem::action("Zoom In", ZoomIn),
+            MenuItem::action("Zoom Out", ZoomOut),
+            MenuItem::action("Actual Size", ActualSize),
+            MenuItem::separator(),
+            MenuItem::action("Toggle Full Screen", ToggleFullScreen),
+        ]),
         Menu::new("Window").items([
             MenuItem::action("Minimize", MinimizeWindow),
             MenuItem::action("Zoom", ZoomWindow),
@@ -72,6 +101,13 @@ pub fn install_menu(cx: &mut App) {
             MenuItem::action("Bring All to Front", BringWindowsToFront),
         ]),
     ]);
+}
+
+/// Install key bindings and menus together (used by tests and reinitialization).
+#[allow(dead_code)]
+pub fn install_menu(cx: &mut App) {
+    install_key_bindings(cx);
+    install_menus(cx);
 }
 
 pub struct Changed(pub String);
@@ -107,6 +143,7 @@ pub struct TextInput {
     secure: bool,
     settings_field: bool,
     browser_field: bool,
+    sidebar_field: bool,
     multiline: bool,
     selecting: bool,
     lines: Vec<PaintedLine>,
@@ -114,6 +151,10 @@ pub struct TextInput {
     line_height: Pixels,
     scroll_y: Pixels,
     scroll_x: Pixels,
+    /// While set, the input keeps the caret inside its bounded surface. A
+    /// wheel scroll clears it so reviewing earlier lines is not undone by the
+    /// caret pin; the next key, edit, or click restores the caret pin.
+    scroll_pinned: bool,
     pub key_guard: Option<std::rc::Rc<dyn Fn() -> bool>>,
     pub on_focus: Option<std::rc::Rc<dyn Fn()>>,
     pub native_undo: Option<std::rc::Rc<dyn Fn(bool) -> bool>>,
@@ -179,6 +220,7 @@ impl TextInput {
             secure: false,
             settings_field: false,
             browser_field: false,
+            sidebar_field: false,
             multiline,
             selecting: false,
             lines: vec![],
@@ -186,6 +228,7 @@ impl TextInput {
             line_height: px(17.),
             scroll_y: px(0.),
             scroll_x: px(0.),
+            scroll_pinned: true,
             key_guard: None,
             on_focus: None,
             native_undo: None,
@@ -226,6 +269,17 @@ impl TextInput {
         self.browser_field = true;
         self.line_height = px(17.3333);
     }
+    /// A single-line field that fills the container that draws its background,
+    /// such as the sidebar session filter's 28px inset pill. The field measures
+    /// itself at the raw line height, so without this it sits at the top of the
+    /// pill and its placeholder's line box is clipped by the field's own
+    /// overflow mask.
+    pub fn use_sidebar_field(&mut self) {
+        self.settings_field = false;
+        self.browser_field = false;
+        self.sidebar_field = true;
+        self.line_height = px(18.);
+    }
     fn displayed_text(&self) -> SharedString {
         if self.secure {
             "•".repeat(self.buffer.text().encode_utf16().count()).into()
@@ -256,6 +310,7 @@ impl TextInput {
             self.buffer = TextBuffer::new(text);
             self.scroll_y = px(0.);
             self.scroll_x = px(0.);
+            self.scroll_pinned = true;
             cx.notify();
         }
     }
@@ -305,6 +360,7 @@ impl TextInput {
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.user_edited = true;
         self.caret_visible = true;
+        self.scroll_pinned = true;
         cx.emit(Changed(self.buffer.text().to_owned()));
         cx.notify();
     }
@@ -348,6 +404,16 @@ impl TextInput {
         }
         self.buffer.text().len()
     }
+    /// Furthest vertical offset that still shows the last painted line.
+    fn content_scroll_max(&self) -> Pixels {
+        let content = self
+            .lines
+            .iter()
+            .map(|line| f32::from(line.layout.size(self.line_height).height))
+            .sum::<f32>();
+        let viewport = self.bounds.map(|bounds| f32::from(bounds.size.height)).unwrap_or(0.);
+        px((content - viewport).max(0.))
+    }
     fn position_at(&self, index: usize) -> Option<Point<Pixels>> {
         let index = self.display_index(index);
         let line = self.lines.iter().rev().find(|line| index >= line.start)?;
@@ -362,8 +428,10 @@ impl TextInput {
         if self.key_guard.as_ref().is_some_and(|allowed| !allowed()) {
             return;
         }
-        // Any key press (including caret movement) restarts the visible phase.
+        // Any key press (including caret movement) restarts the visible phase
+        // and re-pins the view to the caret after a manual scroll.
         self.caret_visible = true;
+        self.scroll_pinned = true;
         let key = &event.keystroke;
         let command = key.modifiers.platform || key.modifiers.control;
         let shift = key.modifiers.shift;
@@ -398,6 +466,18 @@ impl TextInput {
             ("z", true) if shift => self.buffer.redo(),
             ("z", true) => self.buffer.undo(),
             ("y", true) => self.buffer.redo(),
+            ("pageup" | "pagedown", false) if self.multiline => {
+                // A textarea scrolls its bounded surface without moving the
+                // caret; the next edit re-pins to the caret.
+                let page = self.bounds.map(|bounds| f32::from(bounds.size.height)).unwrap_or(120.);
+                let direction = if key.key == "pageup" { -1. } else { 1. };
+                let max = self.content_scroll_max();
+                self.scroll_y = (self.scroll_y + px(page * 0.9 * direction)).clamp(px(0.), max);
+                self.scroll_pinned = false;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             ("left" | "right", _) => {
                 let right = key.key == "right";
                 if key.modifiers.platform {
@@ -721,6 +801,13 @@ impl Element for InputElement {
         let selection = input.display_index(selection.start)..input.display_index(selection.end);
         let caret = input.position_at(input.buffer.caret());
         let painted_lines = input.lines.clone();
+        let content_height = painted_lines
+            .iter()
+            .map(|line| f32::from(line.layout.size(line_height).height))
+            .sum::<f32>();
+        let max_scroll = px((content_height - f32::from(bounds.size.height)).max(0.));
+        let scroll_pinned = input.scroll_pinned;
+        let scroll_y = input.scroll_y;
         let caret_color = window.text_style().color;
         let caret_visible = input.caret_visible;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -773,8 +860,44 @@ impl Element for InputElement {
                 ));
             }
         });
+        // A manual wheel scroll must survive while the caret keeps its place;
+        // shrinking content, edits or caret movement re-pin to the caret.
+        if multiline {
+            if scroll_y > max_scroll {
+                self.0.update(cx, |input, cx| {
+                    input.scroll_y = max_scroll;
+                    cx.notify();
+                });
+            }
+            let input = self.0.clone();
+            let line_step = line_height * 3.;
+            window.on_mouse_event(move |event: &ScrollWheelEvent, phase, _, cx| {
+                if phase != DispatchPhase::Bubble || !bounds.contains(&event.position) {
+                    return;
+                }
+                let delta = event.delta.pixel_delta(line_step).y;
+                if delta == px(0.) {
+                    return;
+                }
+                let mut consumed = false;
+                input.update(cx, |input, cx| {
+                    let next = (input.scroll_y - delta).clamp(px(0.), max_scroll);
+                    if next != input.scroll_y {
+                        input.scroll_y = next;
+                        input.scroll_pinned = false;
+                        consumed = true;
+                        cx.notify();
+                    }
+                });
+                if consumed {
+                    // Leave non-scrollable inputs transparent to outer scroll
+                    // containers, like a browser textarea at its edge.
+                    cx.stop_propagation();
+                }
+            });
+        }
         // Keep the caret inside the bounded scroll surface while pasting or typing.
-        if let Some(caret) = caret {
+        if let Some(caret) = caret.filter(|_| scroll_pinned) {
             let offset = if caret.y < bounds.top() {
                 caret.y - bounds.top()
             } else if caret.y + line_height > bounds.bottom() {
@@ -784,7 +907,7 @@ impl Element for InputElement {
             };
             if offset != px(0.) {
                 self.0.update(cx, |input, cx| {
-                    input.scroll_y = (input.scroll_y + offset).max(px(0.));
+                    input.scroll_y = (input.scroll_y + offset).clamp(px(0.), max_scroll);
                     cx.notify();
                 });
             }
@@ -898,6 +1021,14 @@ impl Render for TextInput {
                         ])
                     })
             })
+            .when(self.sidebar_field, |input| {
+                input
+                    .debug_selector(|| "session-filter-input".into())
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.5))
+            })
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::on_key))
             .on_action(
@@ -929,6 +1060,7 @@ impl Render for TextInput {
                     window.focus(&this.focus, cx);
                     this.selecting = true;
                     this.caret_visible = true;
+                    this.scroll_pinned = true;
                     let index = this.index_at(event.position);
                     if event.click_count >= 3 {
                         this.buffer.select_all();
@@ -973,6 +1105,9 @@ impl Render for TextInput {
                                 .left(px(2.))
                                 .text_color(rgb(0x757575))
                         })
+                        .when(self.sidebar_field, |placeholder| {
+                            placeholder.h_full().flex().items_center()
+                        })
                         .w_full()
                         .text_color(if self.browser_field {
                             rgb(if theme.dark { 0xaaaaaa } else { 0x757575 })
@@ -994,9 +1129,9 @@ mod tests {
 
     #[test]
     fn text_selection_uses_profile_accent_at_source_alpha() {
-        let codex = Theme::default();
-        let fill = input_selection_fill(&codex);
-        assert_eq!((fill.r, fill.g, fill.b), (codex.accent.r, codex.accent.g, codex.accent.b));
+        let default_shell = Theme::default();
+        let fill = input_selection_fill(&default_shell);
+        assert_eq!((fill.r, fill.g, fill.b), (default_shell.accent.r, default_shell.accent.g, default_shell.accent.b));
         assert!((fill.a - 0.32).abs() < f32::EPSILON);
 
         let kitty = Theme::from_profile(vela_core::appearance::profile("kitty"));
@@ -1238,6 +1373,69 @@ mod tests {
             let caret = input.position_at(input.buffer.caret()).unwrap();
             assert!(caret.x + px(1.) <= bounds.right());
             assert_eq!(input.buffer.text(), source);
+        });
+    }
+    #[gpui::test]
+    fn multiline_input_wheel_and_page_keys_scroll_earlier_lines(cx: &mut TestAppContext) {
+        let source = (0..40)
+            .map(|line| format!("pasted prompt line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (input, cx) = cx.add_window_view(|window, cx| {
+            let mut input = TextInput::new(true, "Message", cx);
+            input.buffer.insert(&source);
+            window.focus(&input.focus.clone(), cx);
+            input
+        });
+        cx.simulate_resize(size(px(320.), px(140.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(320.), px(140.)), |_, _| {
+                input.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        draw(cx);
+        let (bounds, tail_scroll) =
+            input.read_with(cx, |input, _| (input.bounds.unwrap(), input.scroll_y));
+        assert!(
+            tail_scroll > px(0.),
+            "the caret keeps the pasted tail inside the bounded input"
+        );
+        for _ in 0..40 {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: bounds.center(),
+                delta: gpui::ScrollDelta::Lines(point(0., 1.)),
+                ..Default::default()
+            });
+        }
+        draw(cx);
+        input.read_with(cx, |input, _| {
+            assert_eq!(
+                input.scroll_y,
+                px(0.),
+                "wheel scrolling reveals the first pasted lines"
+            );
+            assert!(
+                !input.scroll_pinned,
+                "a manual scroll is not undone by the caret pin"
+            );
+        });
+        cx.simulate_keystrokes("pagedown");
+        draw(cx);
+        input.read_with(cx, |input, _| {
+            assert!(input.scroll_y > px(0.), "PageDown scrolls the input surface");
+            assert!(!input.scroll_pinned);
+        });
+        cx.simulate_keystrokes("up");
+        draw(cx);
+        draw(cx);
+        input.read_with(cx, |input, _| {
+            assert!(
+                input.scroll_y > px(0.),
+                "moving the caret returns the view toward the caret"
+            );
+            assert!(input.scroll_pinned);
+            assert_eq!(input.buffer.text(), source.as_str());
         });
     }
     #[gpui::test]

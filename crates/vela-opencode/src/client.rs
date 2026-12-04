@@ -652,8 +652,14 @@ impl Client {
     pub async fn delete_session(&self, session_id: &str) -> Result<()> {
         let url = self.url(&["api", "session", session_id])?;
         let request = self.http.delete(url);
-        self.send(request).await?;
-        Ok(())
+        match self.send(request).await {
+            Ok(_) => Ok(()),
+            // Deleting a session that is already gone is idempotent success.
+            // Parent deletion cascades to child sessions, so a multi-select can
+            // legitimately include a child that a sibling deletion just removed.
+            Err(OpencodeError::Status { status: 404, .. }) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn list_permissions(
@@ -1024,6 +1030,36 @@ pub fn session_from_value(value: &Value) -> Option<SessionSummary> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn deleting_an_already_missing_session_is_idempotent_success() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = br#"{"_tag":"SessionNotFoundError","sessionID":"ses_gone","message":"Session not found: ses_gone"}"#;
+        let body = body.to_vec();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 2048];
+            let _ = socket.read(&mut request).await;
+            let response = format!(
+                "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(&body).await.unwrap();
+        });
+        let client = Client::new(Endpoint {
+            url: format!("http://{address}"),
+            auth: None,
+            version: None,
+            pid: None,
+        })
+        .unwrap();
+        assert!(client.delete_session("ses_gone").await.is_ok());
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn attachment_wire_contract_encodes_uri_and_validates_files_and_limit() {

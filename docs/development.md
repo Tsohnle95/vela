@@ -53,6 +53,26 @@ source scripts/build-env.sh
 "$VELA_TARGET_DIR/release/vela" --workspace /path/to/repository
 ```
 
+## Build the everyday app
+
+Build the optimized, double-clickable app bundle:
+
+```sh
+bash scripts/release-app.sh
+```
+
+The script builds the release binary, packages
+`build-junk/vela-target/release/Vela Native.app`, installs the app icon, writes
+the resolved OpenCode path into the bundle's `LSEnvironment` so a Dock launch
+can find it, ad hoc signs the bundle, and reveals it in Finder. Drag the app into
+`/Applications` (or `~/Applications`) and then onto the Dock. `--verify` runs the
+full `scripts/verify.sh --release` gate first.
+
+Packaging refuses while any Vela app is running and when OpenCode V2 cannot be
+found. The release bundle uses the production profile at
+`~/Library/Application Support/vela-native` and the regular OpenCode setup; it is
+not notarized for distribution.
+
 ## Open the development app
 
 Use the managed launcher instead of exporting isolated roots by hand:
@@ -65,7 +85,10 @@ Use the managed launcher instead of exporting isolated roots by hand:
 It builds and packages the debug app, creates a persistent dev profile at
 `~/Library/Application Support/Vela Dev`, starts an isolated OpenCode service on
 a free loopback port, and launches the app with logs in that profile. It never
-uses the production Vela or OpenCode data.
+uses the production Vela or OpenCode data. The script finds Cargo through `PATH`
+or `~/.cargo/bin`, and refuses to start when either the packaged dev app or
+`~/Applications/Vela Dev.app` is already running, because both use the same
+development profile. Quit with Cmd+Q and rerun it to test the next change.
 
 For a self-contained double-clickable app:
 
@@ -97,6 +120,23 @@ Repository scripts source `scripts/build-env.sh`, which exports
 want; nothing in it is tracked or required. If preview tooling was installed,
 `tools/preview/node_modules` becomes a broken symlink after that deletion;
 rerun `scripts/setup-preview-toolchain.sh` or remove the symlink.
+
+## Startup timing
+
+Measure the first drawn frame after a launch, including process startup:
+
+```sh
+python3 scripts/bench-startup.py --build --runs 10 --warmup 1
+python3 scripts/bench-startup.py --stack open --runs 5 --warmup 1
+```
+
+The harness uses an isolated profile and a stub OpenCode binary by default so the
+number reflects app startup rather than service startup. `--stack open` measures
+a throwaway bundle through LaunchServices (the Dock-click path); `--real-opencode
+--ready` additionally reports OpenCode connection readiness. The app records
+`VELA_STARTUP_OUT` marks only when that variable is set. See
+[startup methodology](performance/methodology.md#startup) for the metric
+definition and report format.
 
 ## Tests
 
@@ -367,10 +407,10 @@ source scripts/build-env.sh
 VELA_WINDOW_SCREEN=non-main "$VELA_TARGET_DIR/release/vela" --workspace /tmp/demo
 ```
 
-The app now defaults to the largest non-main display when more than one is
-connected. Set `VELA_WINDOW_SCREEN=main` to opt back in to the primary display.
-`VELA_WINDOW_ORIGIN=x,y` overrides both. Window-ID screenshots work regardless
-of which display the window occupies.
+The app defaults to the primary display when more than one is connected. Set
+`VELA_WINDOW_SCREEN=non-main` to launch on the largest non-main display for
+visual checks. `VELA_WINDOW_ORIGIN=x,y` overrides both. Window-ID screenshots
+work regardless of which display the window occupies.
 
 ## Benchmarks
 
@@ -412,8 +452,8 @@ below are operational or acceptance constraints, not a second feature matrix.
 - Editor language tooling is bounded and local, not Monaco or an external LSP;
   see [`architecture/editor.md`](architecture/editor.md) for the supported
   subset and matrix rows for remaining gaps.
-- Codex is the default shell. Classic is intentionally retained under
-  **Settings → Appearance**; do not remove it when changing Codex chrome.
+- Default is the default shell. Classic is intentionally retained under
+  **Settings → Appearance**; do not remove it when changing Default chrome.
 - `surface.rs` clips composed panels with GPUI's rounded paint scope. A rounded
   background plus rectangular overflow clipping cannot contain opaque descendants.
   `settings.rs` owns the shared Settings layout, decoration and rendered width

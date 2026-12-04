@@ -1,5 +1,5 @@
 //! Shared native Settings layout and source-derived decoration.
-use crate::surface::{RoundedSurface, codex_card};
+use crate::surface::{RoundedSurface, shell_card};
 use crate::theme::{self, PANEL_RADIUS, Theme};
 use gpui::{prelude::*, *};
 use std::sync::Arc;
@@ -63,10 +63,13 @@ pub(crate) fn appearance_page(
     scroll: crate::scroll::AutoScrollHandle,
 ) -> AnyElement {
     div()
+        .id("appearance-settings")
         .flex_1()
         .min_w_0()
         .min_h_0()
         .h_full()
+        .role(gpui::Role::Region)
+        .aria_label("Appearance settings")
         .bg(Theme::default().bg)
         .child(crate::scroll::AutoScroll::new(
             scroll,
@@ -95,7 +98,7 @@ pub(crate) fn shell(
     rail: AnyElement,
     nav: AnyElement,
     content: AnyElement,
-    codex: bool,
+    default_shell: bool,
 ) -> AnyElement {
     let row = div()
         .flex_1()
@@ -106,9 +109,9 @@ pub(crate) fn shell(
         .flex()
         .line_height(relative(1.2))
         .child(rail);
-    if codex {
+    if default_shell {
         row.bg(Theme::default().top)
-            .child(codex_card(
+            .child(shell_card(
                 div()
                     .flex_1()
                     .min_w_0()
@@ -131,7 +134,7 @@ pub(crate) fn page(
     body: AnyElement,
     padding: f32,
     scroll: crate::scroll::AutoScrollHandle,
-    codex: bool,
+    default_shell: bool,
 ) -> AnyElement {
     let theme = Theme::default();
     let content = div()
@@ -179,10 +182,10 @@ pub(crate) fn page(
                     .into_any_element()
             },
         ));
-    // Codex already clips the navigation and content inside one outer card.
+    // Default already clips the navigation and content inside one outer card.
     // An additional rounded, bordered page creates a notch and double seam at
     // their join. Keep that join flat; Classic owns separate floating cards.
-    if codex {
+    if default_shell {
         return content.bg(theme.inset).overflow_hidden().into_any_element();
     }
     div()
