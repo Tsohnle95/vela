@@ -1,7 +1,7 @@
 # Application engine (`vela-engine`)
 
 **Owns:** application orchestration and durable state away from the render
-thread: engine commands, session store, warm-session lifecycle, OpenCode
+thread: engine commands, session store, warm-session lifecycle, runtime
 connection/reconnect, persistence, filesystem access, workspace observation,
 recoverable writes, Git status/diffs, changes review, terminal relay, Sass
 watch/compile, preview servers, runtime management, provider OAuth/usage,
@@ -197,11 +197,44 @@ engine only relays bytes and lifecycle.
   validates and atomically installs CSS/source maps.
 - Last-owner close cancels the worker; retired generations cannot write or
   publish.
-- Preview servers are app-owned child processes with readiness checks,
-  cancellation, and cleanup on workspace close/app shutdown.
+- Preview servers are app-owned child processes in their own process group with
+  readiness checks, cancellation, and process-group cleanup on stop, workspace
+  close, and app shutdown. Each spawn records its pid and Vite entry point in
+  the engine data directory; the next instance reaps any matching live record
+  before accepting commands, ignoring a recycled pid whose command line no
+  longer matches. Discovery serves only user project pages: `.git`,
+  `node_modules`, `target`, `build-junk`, `.vela-recovery`, `archive` and any
+  `.gitignore` match are never descended, `index.html` wins before depth, and
+  depth (proximity to the workspace root) wins before path name. A toggle that
+  finds no legitimate page, or whose Vite start fails, reports that target's
+  error without starting or stopping another preview.
 - Runtime management discovers the installed CLI and exposes capabilities used
   to gate provider, permission, steering, attachment, command, and TUI
   controls. Fixture/double behavior is test-only.
+- `runtime_registry` maps the persisted `Settings.harness` selection to a
+  factory. Factories own discovery, CLI service lifecycle, sync/update and
+  adapter construction because those run before an adapter instance exists;
+  the connected adapter implements `vela_core::runtime::Runtime`. OpenCode and
+  DeepSeek Harness are both registered: OpenCode keeps retrying a missing
+  service, while DSH's spawn/auth failure is published as an explicit
+  disconnected state with that runtime's message. An unregistered id publishes
+  the neutral capability manifest — never an OpenCode fallback or a silent
+  OpenCode connection.
+- Async construction runs inside the connect worker, never on the GPUI thread.
+  When the adapter owns OS resources (DSH's child and mux), the registry keeps
+  the concrete adapter beside the trait object so a harness switch or app quit
+  can await `shutdown()` before the next runtime connects.
+- Prompts and other commands route through the connected seam adapter. A
+  harness switch cancels in-flight connect/reconnect work, invalidates their
+  results, stops the old event stream, drops buffered frames, awaits the old
+  adapter's shutdown, then connects the newly selected runtime. Capability
+  updates are pushed on connect and on every selection change, including while
+  disconnected.
+- `Engine::reconnect` (the sidebar Retry path) runs that same teardown order for
+  the unchanged `Settings` selection: it never writes settings, coalesces into a
+  connect that is already in flight instead of opening a second stream, and is
+  callable again after a failed attempt publishes `Disconnected` with the
+  runtime-named error.
 
 ## Providers, queue, forms, and permissions
 

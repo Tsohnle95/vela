@@ -524,6 +524,19 @@ impl Documents {
     /// Activate an existing buffer without a disk read, or register a read.
     /// Clean preview tabs may be replaced; edited previews become pinned.
     pub fn open(&mut self, request: u64, key: DocumentKey, pinned: bool) -> bool {
+        self.open_protecting(request, key, pinned, &[])
+    }
+
+    /// Open a document without evicting previews that `protect` names. The
+    /// editor groups pass the documents another pane is displaying: a preview
+    /// opened in one group must never remove the document shown in another.
+    pub fn open_protecting(
+        &mut self,
+        request: u64,
+        key: DocumentKey,
+        pinned: bool,
+        protect: &[DocumentKey],
+    ) -> bool {
         if !self.workspaces.contains_key(&key.workspace) {
             self.workspace_order.push(key.workspace.clone());
         }
@@ -540,7 +553,11 @@ impl Documents {
         if let Some(tab) = workspace.tabs.iter_mut().find(|t| t.key == key) {
             tab.pinned |= pinned;
         } else {
-            if let Some(index) = workspace.tabs.iter().position(|t| !t.pinned) {
+            if let Some(index) = workspace
+                .tabs
+                .iter()
+                .position(|t| !t.pinned && !protect.contains(&t.key))
+            {
                 let previous = workspace.tabs.remove(index);
                 // Cancel this preview's pending read. Its eventual response must
                 // not reopen it or replace a later selection.
@@ -1167,6 +1184,38 @@ mod tests {
         assert!(d.open(id, key.clone(), pin));
         d.finish_load(id, &key.rel, Some(text.into())).unwrap();
     }
+    #[test]
+    fn a_preview_protected_by_another_pane_is_not_evicted() {
+        let mut documents = Documents::default();
+        let index = key("/workspace", "index.html");
+        let styles = key("/workspace", "css/styles.css");
+        load(&mut documents, 1, &index, "<html>", false);
+        // Opening the second preview without protection evicts the first.
+        assert!(documents.open(2, styles.clone(), false));
+        assert!(
+            documents.get(&index).is_none(),
+            "preview replacement is the default"
+        );
+
+        let mut documents = Documents::default();
+        load(&mut documents, 1, &index, "<html>", false);
+        assert!(documents.open_protecting(2, styles.clone(), false, std::slice::from_ref(&index)));
+        documents
+            .finish_load(2, &styles.rel, Some("body {}".into()))
+            .unwrap();
+        assert!(
+            documents.get(&index).is_some(),
+            "a document another group displays must survive the preview"
+        );
+        assert!(documents.get(&styles).is_some());
+        let tabs = documents
+            .tabs("/workspace")
+            .iter()
+            .map(|tab| tab.key.rel.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(tabs, vec!["index.html", "css/styles.css"]);
+    }
+
     #[test]
     fn crlf_documents_edit_as_lf_and_restore_their_eol_on_save() {
         let mut documents = Documents::default();

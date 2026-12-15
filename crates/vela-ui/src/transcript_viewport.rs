@@ -59,25 +59,19 @@ impl TranscriptViewport {
         self.turn_reservation.is_some()
     }
 
-    #[cfg(test)]
-    pub(crate) fn reserved_turn(&self) -> Option<&str> {
-        self.turn_reservation.as_ref().map(|reservation| reservation.id.as_ref())
-    }
-
     /// Anchor an actual newly submitted user row, after its first snapshot was
     /// reconciled. No state changes if the row has not arrived yet.
     ///
-    /// Native tail following plus a viewport-sized reservation lets the reply
-    /// grow below the prompt while keeping a little preceding context visible.
-    /// As the reply fills that space, the same native follow mode follows its
-    /// live edge without a second programmatic scroll or synthetic spacer row.
+    /// Reserve enough space for the prompt to sit near the top even when the
+    /// reply is short. Keep that position as the answer grows so the first
+    /// screen of the turn remains readable until the user scrolls.
     pub(crate) fn anchor_turn(
         &mut self,
         list: &ListState,
         row_id: &str,
         previous_context: Pixels,
     ) -> bool {
-        let Some(row) = self.rows.iter().find(|row| row.id.as_ref() == row_id) else {
+        let Some((index, row)) = self.rows.iter().enumerate().find(|(_, row)| row.id.as_ref() == row_id) else {
             return false;
         };
         self.turn_reservation = Some(TurnReservation {
@@ -85,7 +79,11 @@ impl TranscriptViewport {
             previous_context: previous_context.max(px(0.)),
         });
         self.refresh_turn_reservation(list);
-        list.set_follow_mode(FollowMode::Tail);
+        list.set_follow_mode(FollowMode::Normal);
+        list.scroll_to(ListOffset {
+            item_ix: index,
+            offset_in_item: -previous_context.max(px(0.)),
+        });
         true
     }
 
@@ -132,18 +130,6 @@ impl TranscriptViewport {
         follow: bool,
     ) -> ChangeSummary {
         let offset = list.logical_scroll_top();
-        // Retire only after layout has scrolled into the reserved turn. A
-        // height estimate can report "filled" while the previous panel layout
-        // still has the prompt near the top with preceding context.
-        if self.turn_reservation.as_ref().is_some_and(|reservation| {
-            self.rows.get(..=offset.item_ix)
-                .is_some_and(|rows| rows.iter().any(|row| row.id == reservation.id))
-        })
-            && list.viewport_bounds().size.height > px(0.)
-            && list.tail_reservation_filled()
-        {
-            self.release_turn_anchor(list);
-        }
         if !follow {
             list.set_follow_mode(FollowMode::Normal);
         }
@@ -154,7 +140,7 @@ impl TranscriptViewport {
         let bootstrap = list.item_count() != self.rows.len();
         if !bootstrap && self.rows == next {
             self.refresh_turn_reservation(list);
-            if follow && !list.is_following_tail() {
+            if follow && self.turn_reservation.is_none() && !list.is_following_tail() {
                 list.set_follow_mode(FollowMode::Tail);
             }
             return ChangeSummary::default();
@@ -170,7 +156,7 @@ impl TranscriptViewport {
         } else {
             reconcile(&self.rows, &next)
         };
-        let anchor = (!follow).then(|| {
+        let anchor = (!follow || self.turn_reservation.is_some()).then(|| {
             if bootstrap {
                 ListOffset {
                     item_ix: offset.item_ix.min(next.len().saturating_sub(1)),
@@ -198,7 +184,7 @@ impl TranscriptViewport {
         // Splices work in list indices and cannot update this identity-owned
         // reservation themselves. Remap it after history prepends/corrections.
         self.refresh_turn_reservation(list);
-        if follow {
+        if follow && self.turn_reservation.is_none() {
             if changed || !list.is_following_tail() {
                 list.set_follow_mode(FollowMode::Tail);
             }
@@ -575,7 +561,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn new_turn_keeps_context_then_naturally_follows_a_long_reply(cx: &mut TestAppContext) {
+    fn new_turn_keeps_prompt_visible_as_reply_outgrows_viewport(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
             let list = ListState::new(0, ListAlignment::Top, px(100.)).measure_all();
             let mut viewport = TranscriptViewport::default();
@@ -605,7 +591,7 @@ mod tests {
                 user.origin.y - view.list.viewport_bounds().origin.y,
                 px(24.)
             );
-            assert!(view.list.is_following_tail());
+            assert!(!view.list.is_following_tail());
         });
         view.update(cx, |view, cx| {
             view.rows.insert(0, RowRevision::new("history", 0));
@@ -630,13 +616,13 @@ mod tests {
         });
         draw(cx);
         view.read_with(cx, |view, _| {
-            let reply = view.list.bounds_for_item(5).unwrap();
-            assert_eq!(reply.bottom(), view.list.viewport_bounds().bottom());
+            let user = view.list.bounds_for_item(4).unwrap();
+            assert_eq!(user.top() - view.list.viewport_bounds().top(), px(24.));
             assert!(view.list.tail_reservation_filled());
         });
         view.update(cx, |view, cx| {
+            view.viewport.release_turn_anchor(&view.list);
             view.viewport.sync(&view.list, view.rows.clone(), true);
-            assert!(view.viewport.turn_reservation.is_none());
             assert!(view.list.is_following_tail());
             cx.notify();
         });

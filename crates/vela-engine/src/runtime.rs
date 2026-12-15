@@ -13,45 +13,10 @@ pub enum RuntimeAction {
     Update,
 }
 
-/// Capabilities reported by the connected runtime. Vela currently ships the
-/// OpenCode runtime; keeping this explicit lets Settings gate controls that the
-/// reference manifest disables (notably steering).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RuntimeCapabilities {
-    pub attachments: bool,
-    pub commands: bool,
-    pub models: bool,
-    pub agents: bool,
-    pub permissions: bool,
-    pub provider_credentials: bool,
-    pub session_fork: bool,
-    pub session_resume: bool,
-    pub steering: bool,
-    pub tui: bool,
-}
-
-impl RuntimeCapabilities {
-    pub fn opencode(tui: bool) -> Self {
-        Self {
-            attachments: true,
-            commands: true,
-            models: true,
-            agents: true,
-            permissions: true,
-            provider_credentials: true,
-            session_fork: true,
-            session_resume: true,
-            steering: false,
-            tui,
-        }
-    }
-}
-
-impl Default for RuntimeCapabilities {
-    fn default() -> Self {
-        Self::opencode(false)
-    }
-}
+/// Capability manifest. It lives in the domain crate so the runtime seam and
+/// the UI can both name it; values are unchanged and Vela still ships only the
+/// OpenCode manifest.
+pub use vela_core::runtime::RuntimeCapabilities;
 
 #[derive(Clone, Debug)]
 pub struct RuntimeResult {

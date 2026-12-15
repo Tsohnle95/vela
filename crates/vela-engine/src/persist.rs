@@ -11,6 +11,34 @@ use tokio_util::sync::CancellationToken;
 
 const SETTINGS_VERSION: u32 = 3;
 
+/// The anchor a tangent conversation must be reverted to.
+///
+/// A tangent is not a second runtime session: its prompts go to the parent
+/// session so the model keeps the full context without a resend or re-read.
+/// The side conversation only disappears from the model's history when the
+/// runtime reverts to `boundary_message_id` (the last message before the
+/// tangent). Persisting the boundary is what lets an interrupted tangent be
+/// completed instead of leaving the side conversation polluting history.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TangentBoundary {
+    /// Owning runtime session. Duplicated from the map key so a boundary read
+    /// on its own still names its session.
+    #[serde(default)]
+    pub session_id: String,
+    /// Last message of the main conversation. Reverting here removes every
+    /// message the tangent added after it.
+    #[serde(default)]
+    pub boundary_message_id: String,
+    /// Wall-clock millis at Begin. A boundary older than the running engine was
+    /// written by a previous process and therefore needs recovery on next open.
+    #[serde(default)]
+    pub started_at: i64,
+    /// Revert policy: `false` keeps the tangent's file edits. A tangent is for
+    /// questions, so ending one must never silently discard the working tree.
+    #[serde(default)]
+    pub files: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
@@ -42,6 +70,11 @@ pub struct Settings {
     pub experimental_art: bool,
     #[serde(default)]
     pub auto_approve_tools: bool,
+    /// Active agent harness (`opencode` or `deepseek`). The engine owns the
+    /// snapshot and the selection gates which runtime connects; it defaults to
+    /// OpenCode.
+    #[serde(default = "default_harness")]
+    pub harness: String,
     #[serde(default)]
     pub last_workspace: Option<String>,
     #[serde(default)]
@@ -68,10 +101,19 @@ pub struct Settings {
     /// renderer localStorage. Native settings own the same session-keyed map.
     #[serde(default)]
     pub compaction_baselines: std::collections::BTreeMap<String, i64>,
+    /// Tangent conversations that have not been ended yet, keyed by runtime
+    /// session. They share the atomic settings document with the other
+    /// session-keyed runtime state instead of introducing a second file format.
+    #[serde(default)]
+    pub tangents: std::collections::BTreeMap<String, TangentBoundary>,
 }
 
 fn default_shell() -> String {
     "default".into()
+}
+
+fn default_harness() -> String {
+    crate::harness::Harness::default().id().into()
 }
 
 fn default_experimental_art() -> bool {
@@ -101,6 +143,7 @@ impl Default for Settings {
             shell: default_shell(),
             experimental_art: true,
             auto_approve_tools: false,
+            harness: default_harness(),
             last_workspace: None,
             workspaces: Vec::new(),
             removed_workspaces: BTreeSet::new(),
@@ -111,6 +154,7 @@ impl Default for Settings {
             follow_up_behavior: Default::default(),
             agent_panel_modes: Default::default(),
             compaction_baselines: Default::default(),
+            tangents: Default::default(),
         }
     }
 }
@@ -130,6 +174,13 @@ fn settings_path(directory: Option<&Path>) -> Option<PathBuf> {
 }
 
 impl Settings {
+    /// Typed runtime tag for the persisted harness selection. `harness` keeps
+    /// its string form because it is the on-disk contract; every consumer that
+    /// needs to reason about the runtime reads this instead.
+    pub fn active_runtime(&self) -> vela_core::runtime::RuntimeId {
+        crate::harness::Harness::from_id(&self.harness).unwrap_or_default()
+    }
+
     /// Clamp persisted values that would otherwise disable the warm cache or
     /// overflow the recent-session list. Shared by load and engine handoff so
     /// an in-memory update and the next launch behave identically.
@@ -151,6 +202,9 @@ impl Settings {
         {
             self.appearance = "daybreak".into();
         }
+        if crate::harness::Harness::from_id(&self.harness).is_none() {
+            self.harness = default_harness();
+        }
         self.schema_version = SETTINGS_VERSION;
         if self.warm_sessions == 0 {
             self.warm_sessions = default_warm_sessions();
@@ -165,6 +219,14 @@ impl Settings {
         if self.workspace_locations.len() > 512 {
             self.workspace_locations
                 .drain(..self.workspace_locations.len() - 512);
+        }
+        // A boundary without a message id can never be reverted, and the map
+        // key is the authoritative session. Normalizing here keeps an older or
+        // hand-edited document from pinning an unusable tangent forever.
+        self.tangents
+            .retain(|id, boundary| !id.is_empty() && !boundary.boundary_message_id.is_empty());
+        for (id, boundary) in &mut self.tangents {
+            boundary.session_id.clone_from(id);
         }
         self
     }
@@ -524,6 +586,43 @@ mod tests {
     }
 
     #[test]
+    fn tangent_boundaries_round_trip_and_normalize_to_the_map_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut settings = Settings::load(Some(temp.path()));
+        assert!(settings.tangents.is_empty());
+        settings.tangents.insert(
+            "ses_one".into(),
+            TangentBoundary {
+                session_id: "wrong-key".into(),
+                boundary_message_id: "msg_anchor".into(),
+                started_at: 1_700_000_000_000,
+                files: false,
+            },
+        );
+        // Unusable rows from a hand-edited or older document are dropped on
+        // load rather than pinning a tangent that can never be reverted.
+        settings.tangents.insert(
+            "ses_empty".into(),
+            TangentBoundary::default(),
+        );
+        settings.save(Some(temp.path())).unwrap();
+        let loaded = Settings::load(Some(temp.path()));
+        assert_eq!(loaded.tangents.len(), 1);
+        let boundary = loaded.tangents.get("ses_one").unwrap();
+        assert_eq!(boundary.session_id, "ses_one");
+        assert_eq!(boundary.boundary_message_id, "msg_anchor");
+        assert_eq!(boundary.started_at, 1_700_000_000_000);
+        assert!(!boundary.files);
+    }
+
+    #[test]
+    fn legacy_settings_without_tangents_load_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("settings.json"), br#"{"shell":"classic"}"#).unwrap();
+        assert!(Settings::load(Some(temp.path())).tangents.is_empty());
+    }
+
+    #[test]
     fn legacy_immediate_follow_up_aliases_steer() {
         let temp = tempfile::tempdir().unwrap();
         fs::write(
@@ -555,6 +654,35 @@ mod tests {
             Settings::load(Some(temp.path())).follow_up_behavior,
             crate::message_queue::FollowUpBehavior::Steer
         );
+    }
+
+    #[test]
+    fn active_harness_defaults_to_opencode_and_round_trips() {
+        let temp = tempfile::tempdir().unwrap();
+        let defaults = Settings::load(Some(temp.path()));
+        assert_eq!(defaults.harness, "opencode");
+        assert_eq!(defaults.harness, crate::harness::Harness::default().id());
+
+        fs::write(
+            temp.path().join("settings.json"),
+            br#"{"harness":"deepseek"}"#,
+        )
+        .unwrap();
+        assert_eq!(Settings::load(Some(temp.path())).harness, "deepseek");
+
+        fs::write(
+            temp.path().join("settings.json"),
+            br#"{"harness":"an-invented-harness"}"#,
+        )
+        .unwrap();
+        assert_eq!(Settings::load(Some(temp.path())).harness, "opencode");
+
+        let settings = Settings {
+            harness: "deepseek".into(),
+            ..Default::default()
+        };
+        settings.save(Some(temp.path())).unwrap();
+        assert_eq!(Settings::load(Some(temp.path())).harness, "deepseek");
     }
 
     #[test]

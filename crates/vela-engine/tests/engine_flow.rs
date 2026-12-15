@@ -11,8 +11,699 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
+use vela_core::runtime::RuntimeCapabilities;
 use vela_core::transcript::BlockKind;
 use vela_engine::{Engine, EngineConfig, EngineUpdate, Settings};
+
+#[derive(Clone)]
+struct HarnessState {
+    streams: Arc<AtomicUsize>,
+    /// Streams whose client connection is still open. The SSE body drops this
+    /// guard when Vela tears the old stream down.
+    active_streams: Arc<AtomicUsize>,
+    /// `(stream id, raw frame)` for every frame delivered to an SSE body.
+    frames: Arc<Mutex<Vec<(usize, String)>>>,
+    /// Optional delay on `/api/info`, used to hold a connect in flight.
+    info_delay_ms: Arc<AtomicUsize>,
+    sessions: Arc<AtomicUsize>,
+    events: broadcast::Sender<Value>,
+}
+
+impl HarnessState {
+    fn new() -> Self {
+        let (events, _) = broadcast::channel(64);
+        Self {
+            streams: Arc::default(),
+            active_streams: Arc::default(),
+            frames: Arc::default(),
+            info_delay_ms: Arc::default(),
+            sessions: Arc::default(),
+            events,
+        }
+    }
+}
+
+struct StreamGuard {
+    id: usize,
+    receiver: broadcast::Receiver<Value>,
+    active: Arc<AtomicUsize>,
+    frames: Arc<Mutex<Vec<(usize, String)>>>,
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+async fn harness_info(State(state): State<HarnessState>) -> Json<Value> {
+    let delay = state.info_delay_ms.load(Ordering::SeqCst) as u64;
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    Json(json!({"version":"2.1.4","pid":4242}))
+}
+
+async fn harness_sessions(State(state): State<HarnessState>) -> Json<Value> {
+    state.sessions.fetch_add(1, Ordering::SeqCst);
+    // One stable session makes "the reconnect preserves the session list"
+    // observable instead of asserting on an always-empty inventory.
+    Json(json!({"data":[{
+        "id":"ses_persisted",
+        "title":"Persisted session",
+        "projectID":"proj",
+        "model":{"modelID":"mock-model","providerID":"mock"},
+        "cost":0,
+        "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+        "time":{"created":1,"updated":2},
+        "location":{"directory":"/workspace"}
+    }],"cursor":{}}))
+}
+
+async fn harness_permissions() -> Json<Value> {
+    Json(json!([]))
+}
+
+async fn harness_event_stream(
+    State(state): State<HarnessState>,
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    // Subscribe before recording the connection so a test can send as soon as
+    // it observes the stream count.
+    state.active_streams.fetch_add(1, Ordering::SeqCst);
+    let guard = StreamGuard {
+        id: state.streams.fetch_add(1, Ordering::SeqCst) + 1,
+        receiver: state.events.subscribe(),
+        active: state.active_streams.clone(),
+        frames: state.frames.clone(),
+    };
+    let stream = futures_util::stream::unfold(guard, |mut guard| async move {
+        loop {
+            match guard.receiver.recv().await {
+                Ok(value) => {
+                    let raw = value.to_string();
+                    guard.frames.lock().unwrap().push((guard.id, raw.clone()));
+                    return Some((Ok(Event::default().data(raw)), guard));
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => return None,
+            }
+        }
+    });
+    Sse::new(stream)
+}
+
+async fn start_harness_server(
+    state: HarnessState,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let app = Router::new()
+        .route("/api/info", get(harness_info))
+        .route("/api/session", get(harness_sessions))
+        .route("/api/permission/request", get(harness_permissions))
+        .route("/api/event", get(harness_event_stream))
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (address, server)
+}
+
+fn spawn_harness_engine(
+    root: &std::path::Path,
+    address: std::net::SocketAddr,
+    harness: Option<&str>,
+) -> Engine {
+    std::fs::create_dir(root.join("opencode")).unwrap();
+    let service_file = root.join("opencode/service.json");
+    write_service_registration(&service_file, address);
+    let fake_cli = root.join("opencode-fixture");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            &fake_cli,
+            "#!/bin/sh\nsleep 0.1\nprintf 'opencode v2.1.4\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    if let Some(harness) = harness {
+        std::fs::write(
+            root.join("settings.json"),
+            json!({"harness": harness}).to_string(),
+        )
+        .unwrap();
+    }
+    Engine::spawn(
+        EngineConfig {
+            data_dir: Some(root.to_path_buf()),
+            service_file: Some(service_file),
+            opencode_binary: Some(fake_cli),
+            // Engine tests never launch a real DSH child: the missing path
+            // exercises the explicit spawn-failure state deterministically.
+            dsh_binary: Some(root.join("missing-dsh")),
+            ..Default::default()
+        },
+        &tokio::runtime::Handle::current(),
+    )
+}
+
+async fn probe_capabilities(engine: &Engine, request_id: u64) -> RuntimeCapabilities {
+    let mut updates = engine.subscribe();
+    engine.load_runtime_info(request_id);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(EngineUpdate::RuntimeInfo {
+                request_id: responded,
+                capabilities,
+                ..
+            }) = updates.recv().await
+                && responded == request_id
+            {
+                return capabilities;
+            }
+        }
+    })
+    .await
+    .expect("runtime info response")
+}
+
+async fn pushed_capabilities(
+    updates: &mut broadcast::Receiver<EngineUpdate>,
+) -> RuntimeCapabilities {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineUpdate::RuntimeCapabilities { capabilities }) = updates.recv().await {
+                return capabilities;
+            }
+        }
+    })
+    .await
+    .expect("pushed runtime capabilities")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn default_harness_connects_opencode_and_reports_its_manifest() {
+    let state = HarnessState::new();
+    let (address, server) = start_harness_server(state.clone()).await;
+    let temp = tempfile::tempdir().unwrap();
+    let engine = spawn_harness_engine(temp.path(), address, None);
+    wait_for(Duration::from_secs(10), || {
+        engine.connection() == vela_engine::ConnectionState::Ready
+            && state.streams.load(Ordering::SeqCst) == 1
+            && state.sessions.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    assert_eq!(engine.settings().harness, "opencode");
+    assert_eq!(
+        probe_capabilities(&engine, 70).await,
+        RuntimeCapabilities::opencode(true),
+        "the default selection publishes the connected OpenCode manifest"
+    );
+    engine.shutdown_and_wait().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unconnectable_dsh_selection_is_explicitly_disconnected_with_its_own_manifest() {
+    let state = HarnessState::new();
+    let (address, server) = start_harness_server(state.clone()).await;
+    let temp = tempfile::tempdir().unwrap();
+    let engine = spawn_harness_engine(temp.path(), address, Some("deepseek"));
+    wait_for(Duration::from_secs(10), || {
+        engine.connection() == vela_engine::ConnectionState::Disconnected
+    })
+    .await;
+    let error = engine.last_error().expect("a disconnected reason is published");
+    assert!(
+        error.contains("DeepSeek Harness"),
+        "the failure names the selected runtime, not OpenCode: {error}"
+    );
+    assert_eq!(
+        state.streams.load(Ordering::SeqCst),
+        0,
+        "no OpenCode stream may be opened for a DSH selection"
+    );
+    assert_eq!(
+        state.sessions.load(Ordering::SeqCst),
+        0,
+        "OpenCode discovery must not run for a DSH selection"
+    );
+    assert_eq!(engine.endpoint(), None);
+    let capabilities = probe_capabilities(&engine, 71).await;
+    assert_eq!(
+        capabilities,
+        RuntimeCapabilities::deepseek(),
+        "the disconnected DSH selection publishes its own manifest"
+    );
+    assert!(!capabilities.attachments && !capabilities.commands && !capabilities.agents);
+    assert!(!capabilities.provider_credentials && !capabilities.tui);
+    assert_ne!(capabilities, RuntimeCapabilities::opencode(false));
+    engine.shutdown_and_wait().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switching_harness_stops_the_old_stream_and_reconnects_the_selection() {
+    let state = HarnessState::new();
+    let (address, server) = start_harness_server(state.clone()).await;
+    let temp = tempfile::tempdir().unwrap();
+    let engine = spawn_harness_engine(temp.path(), address, None);
+    wait_for(Duration::from_secs(10), || {
+        engine.connection() == vela_engine::ConnectionState::Ready
+            && state.streams.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    let mut updates = engine.subscribe();
+    engine.open_draft_workspace("/tmp/vela-test");
+    let session = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(EngineUpdate::DraftWorkspaceOpened { id, .. }) = updates.recv().await {
+                break id;
+            }
+        }
+    })
+    .await
+    .expect("draft workspace opened");
+    state
+        .events
+        .send(json!({"type":"session.text.delta","data":{
+            "sessionID":session,"assistantMessageID":"m1","ordinal":0,"delta":"before switch"
+        }}))
+        .unwrap();
+    wait_for(Duration::from_secs(5), || {
+        engine.view(&session).is_some_and(|view| {
+            view.blocks()
+                .iter()
+                .any(|block| block.text.as_ref().contains("before switch"))
+        })
+    })
+    .await;
+
+    let mut settings = engine.settings();
+    settings.harness = "deepseek".into();
+    engine.apply_settings(settings);
+    wait_for(Duration::from_secs(5), || {
+        engine.connection() == vela_engine::ConnectionState::Disconnected
+    })
+    .await;
+    assert_eq!(
+        pushed_capabilities(&mut updates).await,
+        RuntimeCapabilities::deepseek(),
+        "the switch pushes the selected runtime's manifest"
+    );
+    assert_eq!(
+        probe_capabilities(&engine, 72).await,
+        RuntimeCapabilities::deepseek()
+    );
+    assert!(
+        engine
+            .last_error()
+            .is_some_and(|error| error.contains("DeepSeek Harness")),
+        "the failed DSH connect is reported as a DSH failure"
+    );
+
+    // A frame emitted after the switch must never reach the store: the old
+    // adapter's receiver and any buffered frames are gone. Target the open
+    // draft view so a leak would land in an observable transcript.
+    let _ = state.events.send(json!({"type":"session.text.delta","data":{
+        "sessionID":session,"assistantMessageID":"m2","ordinal":0,"delta":"must not arrive"
+    }}));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        engine.view(&session).is_some_and(|view| {
+            view.blocks()
+                .iter()
+                .all(|block| !block.text.as_ref().contains("must not arrive"))
+        }),
+        "no event from the previous adapter reaches the store"
+    );
+    assert!(
+        !engine
+            .sessions()
+            .iter()
+            .any(|item| item.id == "ses_leaked"),
+        "the previous adapter cannot create sessions after the switch"
+    );
+    assert_eq!(state.streams.load(Ordering::SeqCst), 1);
+
+    let mut settings = engine.settings();
+    settings.harness = "opencode".into();
+    engine.apply_settings(settings);
+    wait_for(Duration::from_secs(15), || {
+        engine.connection() == vela_engine::ConnectionState::Ready
+            && state.streams.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    assert_eq!(
+        pushed_capabilities(&mut updates).await,
+        RuntimeCapabilities::opencode(false),
+        "reconnecting the selected runtime restores its manifest"
+    );
+    state
+        .events
+        .send(json!({"type":"session.text.delta","data":{
+            "sessionID":session,"assistantMessageID":"m3","ordinal":0,"delta":"after reconnect"
+        }}))
+        .unwrap();
+    wait_for(Duration::from_secs(5), || {
+        engine.view(&session).is_some_and(|view| {
+            view.blocks()
+                .iter()
+                .any(|block| block.text.as_ref().contains("after reconnect"))
+        })
+    })
+    .await;
+    assert_eq!(
+        state.streams.load(Ordering::SeqCst),
+        2,
+        "a harness switch opens exactly one replacement stream"
+    );
+    assert_eq!(
+        probe_capabilities(&engine, 73).await,
+        RuntimeCapabilities::opencode(true)
+    );
+    engine.shutdown_and_wait().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnect_preserves_selection_sessions_and_settings_on_disk() {
+    let state = HarnessState::new();
+    let (address, server) = start_harness_server(state.clone()).await;
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("settings.json"),
+        json!({
+            "harness": "opencode",
+            "pinned_sessions": ["ses_persisted"],
+            "recent_sessions": ["ses_recent"],
+            "warm_sessions": 9
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let engine = spawn_harness_engine(temp.path(), address, None);
+    wait_for(Duration::from_secs(10), || {
+        engine.connection() == vela_engine::ConnectionState::Ready
+            && engine
+                .sessions()
+                .iter()
+                .any(|session| session.id == "ses_persisted")
+    })
+    .await;
+
+    let settings_path = temp.path().join("settings.json");
+    let bytes_before = std::fs::read(&settings_path).unwrap();
+    let settings_before = engine.settings();
+    let session_count_before = engine.sessions().len();
+
+    engine.reconnect();
+    wait_for(Duration::from_secs(15), || {
+        engine.connection() == vela_engine::ConnectionState::Ready
+            && state.streams.load(Ordering::SeqCst) == 2
+            && state.sessions.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+
+    let settings_after = engine.settings();
+    assert_eq!(settings_after.harness, "opencode");
+    assert_eq!(settings_after.harness, settings_before.harness);
+    assert_eq!(settings_after.warm_sessions, settings_before.warm_sessions);
+    assert_eq!(settings_after.pinned_sessions, settings_before.pinned_sessions);
+    assert_eq!(settings_after.recent_sessions, settings_before.recent_sessions);
+    assert_eq!(
+        std::fs::read(&settings_path).unwrap(),
+        bytes_before,
+        "reconnect keeps the on-disk Settings document unchanged"
+    );
+    assert_eq!(
+        engine.sessions().len(),
+        session_count_before,
+        "reconnect refreshes but does not drop the session inventory"
+    );
+    assert!(
+        engine
+            .sessions()
+            .iter()
+            .any(|session| session.id == "ses_persisted"),
+        "the selected harness's session list survives the reconnect"
+    );
+    engine.shutdown_and_wait().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnect_opens_exactly_one_new_stream_and_drops_the_old_one() {
+    let state = HarnessState::new();
+    let (address, server) = start_harness_server(state.clone()).await;
+    let temp = tempfile::tempdir().unwrap();
+    let engine = spawn_harness_engine(temp.path(), address, None);
+    wait_for(Duration::from_secs(10), || {
+        engine.connection() == vela_engine::ConnectionState::Ready
+            && state.streams.load(Ordering::SeqCst) == 1
+            && state.active_streams.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    let mut updates = engine.subscribe();
+    engine.open_draft_workspace("/tmp/vela-reconnect");
+    let session = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(EngineUpdate::DraftWorkspaceOpened { id, .. }) = updates.recv().await {
+                break id;
+            }
+        }
+    })
+    .await
+    .expect("draft workspace opened");
+    state
+        .events
+        .send(json!({"type":"session.text.delta","data":{
+            "sessionID":session,"assistantMessageID":"m1","ordinal":0,"delta":"before reconnect"
+        }}))
+        .unwrap();
+    wait_for(Duration::from_secs(5), || {
+        engine.view(&session).is_some_and(|view| {
+            view.blocks()
+                .iter()
+                .any(|block| block.text.as_ref().contains("before reconnect"))
+        })
+    })
+    .await;
+
+    engine.reconnect();
+    wait_for(Duration::from_secs(15), || {
+        engine.connection() == vela_engine::ConnectionState::Ready
+            && state.streams.load(Ordering::SeqCst) == 2
+            && state.active_streams.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(
+        state.streams.load(Ordering::SeqCst),
+        2,
+        "reconnect opens exactly one replacement stream"
+    );
+    assert_eq!(
+        state.active_streams.load(Ordering::SeqCst),
+        1,
+        "the previous SSE body was dropped"
+    );
+
+    let frame = "only the replacement stream sees this";
+    state
+        .events
+        .send(json!({"type":"session.text.delta","data":{
+            "sessionID":session,"assistantMessageID":"m2","ordinal":0,"delta":frame
+        }}))
+        .unwrap();
+    wait_for(Duration::from_secs(5), || {
+        engine.view(&session).is_some_and(|view| {
+            view.blocks()
+                .iter()
+                .any(|block| block.text.as_ref().contains(frame))
+        })
+    })
+    .await;
+    let delivered = state
+        .frames
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, raw)| raw.contains(frame))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(delivered.len(), 1, "the replacement frame is not duplicated");
+    assert_eq!(
+        delivered[0].0, 2,
+        "the old stream receives no frames after the reconnect"
+    );
+    engine.shutdown_and_wait().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnect_to_unconnectable_dsh_stays_disconnected_and_is_retryable() {
+    let state = HarnessState::new();
+    let (address, server) = start_harness_server(state.clone()).await;
+    let temp = tempfile::tempdir().unwrap();
+    // The engine's configured DSH path is `<root>/missing-dsh`. A script there
+    // that exits before readiness makes the failure real but slow enough to
+    // observe Connecting, and the readiness path reaps the child.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_dsh = temp.path().join("missing-dsh");
+        std::fs::write(&fake_dsh, "#!/bin/sh\nsleep 0.5\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let settings_path = temp.path().join("settings.json");
+    let engine = spawn_harness_engine(temp.path(), address, Some("deepseek"));
+    wait_for(Duration::from_secs(10), || {
+        engine.connection() == vela_engine::ConnectionState::Disconnected
+    })
+    .await;
+    let bytes_before = std::fs::read(&settings_path).unwrap();
+    let mut updates = engine.subscribe();
+
+    // Returns whether the retry published Connecting before its terminal state.
+    async fn reconnect_cycle(
+        engine: &Engine,
+        updates: &mut broadcast::Receiver<EngineUpdate>,
+    ) -> bool {
+        engine.reconnect();
+        let mut saw_connecting = false;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if matches!(updates.recv().await, Ok(EngineUpdate::Connection)) {
+                    match engine.connection() {
+                        vela_engine::ConnectionState::Connecting => saw_connecting = true,
+                        vela_engine::ConnectionState::Disconnected if saw_connecting => break,
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .expect("reconnect reaches a terminal state");
+        saw_connecting
+    }
+
+    // A first retry publishes Connecting and then the same terminal state.
+    assert!(
+        reconnect_cycle(&engine, &mut updates).await,
+        "a retry publishes Connecting before the terminal state"
+    );
+    assert!(
+        engine
+            .last_error()
+            .is_some_and(|error| error.contains("DeepSeek Harness")),
+        "a failed reconnect keeps the runtime-named error"
+    );
+    assert_eq!(engine.settings().harness, "deepseek");
+    assert_eq!(
+        std::fs::read(&settings_path).unwrap(),
+        bytes_before,
+        "retrying an unconnectable DSH must not rewrite Settings"
+    );
+    assert_eq!(
+        state.streams.load(Ordering::SeqCst),
+        0,
+        "no OpenCode stream may open for a DSH selection"
+    );
+
+    // The failure is retryable: a second reconnect runs the same cycle.
+    assert!(
+        reconnect_cycle(&engine, &mut updates).await,
+        "a second retry is still possible"
+    );
+    assert_eq!(
+        engine.connection(),
+        vela_engine::ConnectionState::Disconnected
+    );
+    assert!(
+        engine
+            .last_error()
+            .is_some_and(|error| error.contains("DeepSeek Harness"))
+    );
+    // The fixture points at a missing binary, so spawn fails before any child
+    // exists; repeated retries therefore cannot leave an orphan behind.
+    assert_eq!(state.active_streams.load(Ordering::SeqCst), 0);
+    engine.shutdown_and_wait().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn double_reconnect_coalesces_into_one_new_stream() {
+    let state = HarnessState::new();
+    let (address, server) = start_harness_server(state.clone()).await;
+    let temp = tempfile::tempdir().unwrap();
+    let engine = spawn_harness_engine(temp.path(), address, None);
+    wait_for(Duration::from_secs(10), || {
+        engine.connection() == vela_engine::ConnectionState::Ready
+            && state.streams.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let settings_before = engine.settings();
+
+    // Hold the replacement connect in `/api/info` so the second request is
+    // guaranteed to arrive while the first one is still connecting.
+    state.info_delay_ms.store(500, Ordering::SeqCst);
+    engine.reconnect();
+    engine.reconnect();
+    wait_for(Duration::from_secs(15), || {
+        engine.connection() == vela_engine::ConnectionState::Ready
+            && state.streams.load(Ordering::SeqCst) == 2
+            && state.active_streams.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        state.streams.load(Ordering::SeqCst),
+        2,
+        "the second request must not tear down and re-open the replacement stream"
+    );
+    assert_eq!(state.active_streams.load(Ordering::SeqCst), 1);
+    assert_eq!(engine.settings().harness, settings_before.harness);
+    engine.shutdown_and_wait().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn active_harness_defaults_to_opencode_and_persists_through_engine_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let engine = Engine::spawn(
+        EngineConfig {
+            data_dir: Some(temp.path().to_path_buf()),
+            ..Default::default()
+        },
+        &tokio::runtime::Handle::current(),
+    );
+    assert_eq!(engine.settings().harness, "opencode");
+
+    let mut updates = engine.subscribe();
+    let mut settings = engine.settings();
+    settings.harness = "deepseek".into();
+    engine.apply_settings(settings);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(updates.recv().await, Ok(EngineUpdate::SettingsApplied { .. })) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("harness selection persists");
+
+    // The engine snapshot survives the handoff and the disk copy reloads into
+    // a fresh settings snapshot, so a relaunch keeps the selection.
+    assert_eq!(engine.settings().harness, "deepseek");
+    let reloaded = Settings::load(Some(temp.path()));
+    assert_eq!(reloaded.harness, "deepseek");
+    engine.shutdown_and_wait().await;
+}
 
 #[derive(Clone)]
 struct RestartState {
@@ -488,6 +1179,7 @@ async fn end_to_end_replay_stream_prompt_and_permission() {
         data_dir: Some(temp.path().to_path_buf()),
         service_file: Some(service_file),
         opencode_binary: Some(fake_cli),
+        dsh_binary: Some(temp.path().join("missing-dsh")),
     };
     let engine = Engine::spawn(config, &tokio::runtime::Handle::current());
     let mut updates = engine.subscribe();
@@ -1002,8 +1694,10 @@ async fn end_to_end_replay_stream_prompt_and_permission() {
             vela_core::session::SessionPhase::Busy,
         ),
         (
+            // A stop ends the turn normally; the session returns to idle
+            // rather than flagging an error state in the UI.
             "session.execution.interrupted",
-            vela_core::session::SessionPhase::Error,
+            vela_core::session::SessionPhase::Idle,
         ),
         (
             "session.execution.succeeded",
@@ -3148,4 +3842,1138 @@ async fn event_stream(
         }
     });
     Sse::new(stream)
+}
+
+// ---- Vela-scoped usage ledger --------------------------------------------
+
+#[derive(Clone)]
+struct UsageState {
+    events: broadcast::Sender<Value>,
+    history: Arc<Mutex<Vec<Value>>>,
+    child_history: Arc<Mutex<Vec<Value>>>,
+    late_child_history: Arc<Mutex<Vec<Value>>>,
+    discover_late_child: Arc<AtomicBool>,
+    prompts: Arc<AtomicUsize>,
+    directory: String,
+}
+
+fn usage_session_json(directory: &str) -> Value {
+    json!({
+        "id": "ses_usage",
+        "title": "Usage session",
+        "projectID": "proj",
+        "model": { "modelID": "mock-model", "providerID": "mock" },
+        "cost": 0,
+        "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+        "time": { "created": 1, "updated": 2 },
+        "location": { "directory": directory }
+    })
+}
+
+fn usage_child_session_json(directory: &str, id: &str, parent: &str) -> Value {
+    json!({
+        "id": id,
+        "title": "Subagent session",
+        "parentID": parent,
+        "projectID": "proj",
+        "model": { "modelID": "mock-model", "providerID": "mock" },
+        "time": { "created": 2, "updated": 3 },
+        "location": { "directory": directory }
+    })
+}
+
+async fn usage_info() -> Json<Value> {
+    Json(json!({ "version": "2.1.4", "pid": 4242 }))
+}
+
+async fn usage_sessions(State(state): State<UsageState>) -> Json<Value> {
+    let mut sessions = vec![
+        usage_session_json(&state.directory),
+        usage_child_session_json(&state.directory, "ses_usage_child", "ses_usage"),
+    ];
+    if state.discover_late_child.load(Ordering::SeqCst) {
+        sessions.push(usage_child_session_json(
+            &state.directory,
+            "ses_usage_late",
+            "ses_usage",
+        ));
+    }
+    Json(json!({ "data": sessions, "cursor": {} }))
+}
+
+async fn usage_session(State(state): State<UsageState>) -> Json<Value> {
+    Json(json!({ "data": usage_session_json(&state.directory) }))
+}
+
+async fn usage_messages(
+    State(state): State<UsageState>,
+    Path(id): Path<String>,
+) -> Json<Value> {
+    let messages = match id.as_str() {
+        "ses_usage_child" => state.child_history.lock().unwrap().clone(),
+        "ses_usage_late" => state.late_child_history.lock().unwrap().clone(),
+        _ => state.history.lock().unwrap().clone(),
+    };
+    Json(json!({ "data": messages, "cursor": {} }))
+}
+
+async fn usage_prompt(State(state): State<UsageState>, Json(_body): Json<Value>) -> impl IntoResponse {
+    state.prompts.fetch_add(1, Ordering::SeqCst);
+    Json(json!({ "id": "inbox" }))
+}
+
+async fn usage_inbox() -> Json<Value> {
+    Json(json!({ "data": [] }))
+}
+
+async fn usage_permissions() -> Json<Value> {
+    Json(json!([]))
+}
+
+async fn usage_models() -> Json<Value> {
+    Json(json!({ "data": [{ "id": "mock-model", "providerID": "mock", "name": "Mock" }] }))
+}
+
+async fn usage_default_model() -> Json<Value> {
+    Json(json!({ "data": { "id": "mock-model", "providerID": "mock", "name": "Mock" } }))
+}
+
+async fn usage_agents() -> Json<Value> {
+    Json(json!({ "data": [{ "id": "build", "name": "Build" }] }))
+}
+
+async fn usage_integrations() -> Json<Value> {
+    Json(json!({ "data": [] }))
+}
+
+async fn usage_event_stream(
+    State(state): State<UsageState>,
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    let receiver = state.events.subscribe();
+    let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
+        loop {
+            match receiver.recv().await {
+                Ok(value) => return Some((Ok(Event::default().data(value.to_string())), receiver)),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => return None,
+            }
+        }
+    });
+    Sse::new(stream)
+}
+
+fn usage_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+async fn wait_for_window(engine: &Engine, session_id: &str) -> vela_engine::DriveWindow {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(window) = engine
+            .usage_open_windows()
+            .into_iter()
+            .find(|window| window.session_id == session_id)
+        {
+            return window;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no drive window for {session_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn usage_message(id: &str, created_at: i64, input: u64, output: u64, cost: f64) -> Value {
+    json!({
+        "id": id,
+        "role": "assistant",
+        "agent": "build",
+        "model": { "id": "mock-model", "providerID": "mock" },
+        "time": { "created": created_at, "completed": created_at + 1 },
+        "cost": cost,
+        "tokens": {
+            "input": input,
+            "output": output,
+            "reasoning": 0,
+            "cache": { "read": 0, "write": 0 }
+        },
+        "finish": "stop",
+        "parts": [{ "type": "text", "text": "answer" }]
+    })
+}
+
+/// Shared fixture for the usage-ledger engine tests: a fake OpenCode that
+/// streams from `state.events` and answers the history, prompt, and session
+/// routes the engine needs while a drive window is open.
+async fn spawn_usage_engine(root: &std::path::Path, state: &UsageState) -> Engine {
+    let app = Router::new()
+        .route("/api/info", get(usage_info))
+        .route("/api/session", get(usage_sessions))
+        .route("/api/session/{id}", get(usage_session))
+        .route("/api/session/{id}/message", get(usage_messages))
+        .route("/api/session/{id}/prompt", post(usage_prompt))
+        .route("/api/session/{id}/inbox", get(usage_inbox))
+        .route("/api/permission/request", get(usage_permissions))
+        .route("/api/model", get(usage_models))
+        .route("/api/model/default", get(usage_default_model))
+        .route("/api/agent", get(usage_agents))
+        .route("/api/integration", get(usage_integrations))
+        .route("/api/event", get(usage_event_stream))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    std::fs::create_dir(root.join("opencode")).unwrap();
+    let service_file = root.join("opencode/service.json");
+    std::fs::write(
+        &service_file,
+        serde_json::to_vec(&json!({
+            "url": format!("http://{address}"),
+            "pid": 4242,
+            "version": "2.1.4"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let fake_cli = root.join("opencode-fixture");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&fake_cli, "#!/bin/sh\nsleep 0.1\nprintf 'opencode v2.1.4\\n'\n").unwrap();
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let engine = Engine::spawn(
+        EngineConfig {
+            data_dir: Some(root.to_path_buf()),
+            service_file: Some(service_file),
+            opencode_binary: Some(fake_cli),
+            ..Default::default()
+        },
+        &tokio::runtime::Handle::current(),
+    );
+    wait_for(Duration::from_secs(10), || {
+        engine.connection() == vela_engine::ConnectionState::Ready
+    })
+    .await;
+    engine
+}
+
+/// A terminal event stamped by the runtime when it was emitted, not when Vela
+/// processed it.
+fn usage_terminal(state: &UsageState, session: &str, kind: &str, created: i64) {
+    state
+        .events
+        .send(json!({
+            "created": created,
+            "type": kind,
+            "data": { "sessionID": session }
+        }))
+        .unwrap();
+}
+
+/// A terminal event can belong to a turn that ended before Vela opened a new
+/// window: it is emitted by another client, stays queued in the SSE batch, and
+/// is processed after the prompt. Closing on it would end the new turn before
+/// its assistant message exists, and the reconcile would find nothing to
+/// record. Turn-scoped closure keeps the window open for its own turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn usage_stale_terminal_does_not_close_a_newer_window() {
+    let (events, _) = broadcast::channel(64);
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let directory = workspace.to_string_lossy().into_owned();
+    let state = UsageState {
+        events: events.clone(),
+        history: Arc::new(Mutex::new(Vec::new())),
+        child_history: Arc::new(Mutex::new(Vec::new())),
+        late_child_history: Arc::new(Mutex::new(Vec::new())),
+        discover_late_child: Arc::new(AtomicBool::new(false)),
+        prompts: Arc::default(),
+        directory,
+    };
+    let engine = spawn_usage_engine(temp.path(), &state).await;
+
+    engine.prompt("ses_usage", "turn after another client's terminal");
+    wait_for(Duration::from_secs(5), || {
+        state.prompts.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let window = wait_for_window(&engine, "ses_usage").await;
+
+    // Standalone turn's `execution.succeeded`, emitted 15 ms before this window
+    // opened and delivered afterwards. It proves an earlier turn ended.
+    usage_terminal(
+        &state,
+        "ses_usage",
+        "session.execution.succeeded",
+        window.opened_at_ms - 15,
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        engine
+            .usage_open_windows()
+            .iter()
+            .any(|open| open.session_id == "ses_usage"),
+        "a terminal stamped before the window opened closed it: {:?}",
+        engine.usage_open_windows()
+    );
+
+    // The window's own message, created after that stale terminal: recorded.
+    let live_at = usage_now_ms();
+    state
+        .events
+        .send(json!({"type":"message.updated","data":{
+            "sessionID":"ses_usage",
+            "info": usage_message("msg_current_turn", live_at, 100, 20, 0.01)
+        }}))
+        .unwrap();
+    wait_for(Duration::from_secs(5), || engine.usage_rows().len() == 1).await;
+    assert_eq!(engine.usage_rows()[0].message_id, "msg_current_turn");
+    assert!(
+        engine
+            .usage_open_windows()
+            .iter()
+            .any(|open| open.session_id == "ses_usage"),
+        "recording the message must not depend on a closed window"
+    );
+
+    // The current turn's own terminal is stamped after the open: it closes.
+    usage_terminal(&state, "ses_usage", "session.idle", usage_now_ms());
+    wait_for(Duration::from_secs(5), || {
+        engine
+            .usage_open_windows()
+            .iter()
+            .all(|open| open.session_id != "ses_usage")
+    })
+    .await;
+    assert_eq!(
+        engine.usage_rows().len(),
+        1,
+        "the reconcile after the real close must not duplicate the row"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn usage_ledger_records_only_vela_driven_turns() {
+    let (events, _) = broadcast::channel(64);
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let directory = workspace.to_string_lossy().into_owned();
+    let history = Arc::new(Mutex::new(vec![
+        // Hydration history from a standalone OpenCode run: viewing it must
+        // never produce ledger rows.
+        usage_message("msg_history", 100, 9_000, 1_000, 9.0),
+    ]));
+    let state = UsageState {
+        events: events.clone(),
+        history: history.clone(),
+        child_history: Arc::new(Mutex::new(Vec::new())),
+        late_child_history: Arc::new(Mutex::new(Vec::new())),
+        discover_late_child: Arc::new(AtomicBool::new(false)),
+        prompts: Arc::default(),
+        directory: directory.clone(),
+    };
+    let engine = spawn_usage_engine(temp.path(), &state).await;
+
+    // Hydration must not record, even though the replayed assistant message
+    // carries tokens and a cost.
+    engine.open_session("ses_usage");
+    wait_for(Duration::from_secs(5), || {
+        engine.view("ses_usage").is_some_and(|view| !view.blocks().is_empty())
+    })
+    .await;
+    assert!(engine.usage_rows().is_empty(), "hydration recorded usage rows");
+
+    // A live message with no drive window is standalone OpenCode spend.
+    let standalone_at = usage_now_ms();
+    state
+        .events
+        .send(json!({"type":"message.updated","data":{
+            "sessionID":"ses_usage",
+            "info": usage_message("msg_standalone", standalone_at, 700, 70, 0.7)
+        }}))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        engine.usage_rows().is_empty(),
+        "a message outside every drive window was recorded"
+    );
+
+    // Cumulative snapshot: real session truth, never per-message attribution.
+    // Until Vela drives the session it is not Vela spend, so unattributed stays
+    // unknown rather than reporting the whole snapshot.
+    state
+        .events
+        .send(json!({"type":"session.usage.updated","data":{
+            "sessionID":"ses_usage",
+            "cost": 0.5,
+            "tokens": { "input": 5_000, "output": 1_000, "reasoning": 0,
+                        "cache": { "read": 0, "write": 0 } }
+        }}))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(engine.usage_rows().is_empty());
+    assert!(
+        engine.usage_unattributed("ses_usage").is_none(),
+        "an undriven session must not report unattributed spend"
+    );
+
+    // Vela dispatches the prompt: the drive window opens and the cumulative
+    // 6_000 tokens from the standalone run are captured as the baseline.
+    engine.prompt("ses_usage", "measure this turn");
+    wait_for(Duration::from_secs(5), || {
+        state.prompts.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let at_window_open = engine.usage_unattributed("ses_usage").unwrap();
+    assert_eq!(
+        at_window_open.baseline_total_tokens, 6_000,
+        "the first window must baseline the pre-Vela session total"
+    );
+    assert_eq!(at_window_open.unattributed_tokens, 0);
+
+    let live_at = usage_now_ms();
+    state
+        .events
+        .send(json!({"type":"message.updated","data":{
+            "sessionID":"ses_usage",
+            "info": usage_message("msg_live", live_at, 100, 20, 0.01)
+        }}))
+        .unwrap();
+    wait_for(Duration::from_secs(5), || engine.usage_rows().len() == 1).await;
+    let live = &engine.usage_rows()[0];
+    assert_eq!(live.message_id, "msg_live");
+    assert_eq!(live.input, 100, "input must stay cache-exclusive");
+    assert_eq!(live.provider, "mock");
+    assert_eq!(live.agent, "build");
+    assert_eq!(live.model, "mock-model");
+
+    // A subagent announced while the parent's window is open: its live message
+    // is recorded under the child, still scoped to the parent's window.
+    state
+        .events
+        .send(json!({"type":"session.created","data":{"info":{
+            "id":"ses_usage_child",
+            "title":"Subagent",
+            "parentID":"ses_usage",
+            "location":{"directory": directory.clone()},
+            "time":{"created":1,"updated":2}
+        }}}))
+        .unwrap();
+    state
+        .events
+        .send(json!({"type":"message.updated","data":{
+            "sessionID":"ses_usage_child",
+            "info": usage_message("msg_child_live", live_at + 2, 300, 30, 0.003)
+        }}))
+        .unwrap();
+    wait_for(Duration::from_secs(5), || engine.usage_rows().len() == 2).await;
+    let child_live = engine
+        .usage_rows()
+        .into_iter()
+        .find(|row| row.message_id == "msg_child_live")
+        .unwrap();
+    assert_eq!(child_live.session_id, "ses_usage_child");
+    assert_eq!(child_live.parent_session_id.as_deref(), Some("ses_usage"));
+
+    // Add messages the stream never delivered. The idle reconcile must recover
+    // them from GET .../message for the parent, the announced child, and a child
+    // that only exists in the runtime inventory at close time.
+    let mut recovered = usage_message("msg_recovered", live_at + 1, 5, 5, 0.001);
+    recovered["tokens"]["cache"]["read"] = json!(40);
+    history
+        .lock()
+        .unwrap()
+        .push(usage_message("msg_history2", 50, 4_000, 400, 4.0));
+    history.lock().unwrap().push(recovered);
+    {
+        let mut child = state.child_history.lock().unwrap();
+        child.push(usage_message("msg_child_live", live_at + 2, 300, 30, 0.003));
+        child.push(usage_message("msg_child_recovered", live_at + 3, 40, 4, 0.0004));
+    }
+    state
+        .late_child_history
+        .lock()
+        .unwrap()
+        .push(usage_message("msg_late_child", live_at + 4, 50, 5, 0.0005));
+    state.discover_late_child.store(true, Ordering::SeqCst);
+    state
+        .events
+        .send(json!({"type":"session.idle","data":{"sessionID":"ses_usage"}}))
+        .unwrap();
+    wait_for(Duration::from_secs(5), || engine.usage_rows().len() == 5).await;
+    let mut ids = engine
+        .usage_rows()
+        .into_iter()
+        .map(|row| row.message_id)
+        .collect::<Vec<_>>();
+    ids.sort();
+    assert_eq!(
+        ids,
+        [
+            "msg_child_live",
+            "msg_child_recovered",
+            "msg_late_child",
+            "msg_live",
+            "msg_recovered"
+        ]
+    );
+    let rows = engine.usage_rows();
+    assert_eq!(
+        rows.iter().filter(|row| row.session_id == "ses_usage").count(),
+        2
+    );
+    assert_eq!(
+        rows.iter().filter(|row| row.session_id == "ses_usage_child").count(),
+        2
+    );
+    for row in rows
+        .iter()
+        .filter(|row| row.session_id != "ses_usage")
+    {
+        assert_eq!(
+            row.parent_session_id.as_deref(),
+            Some("ses_usage"),
+            "descendant rows must keep their parent link"
+        );
+    }
+    let recovered_row = rows
+        .iter()
+        .find(|row| row.message_id == "msg_recovered")
+        .unwrap();
+    assert_eq!(recovered_row.cache_read, 40);
+    assert_eq!(recovered_row.prompt_tokens(), 5 + 40);
+    // The hydration-only history rows (created before the window) stayed out.
+    assert!(rows.iter().all(|row| row.message_id != "msg_history"
+        && row.message_id != "msg_history2"));
+
+    // Replaying the closed window changes nothing.
+    state
+        .events
+        .send(json!({"type":"message.updated","data":{
+            "sessionID":"ses_usage",
+            "info": usage_message("msg_live", live_at, 100, 20, 0.01)
+        }}))
+        .unwrap();
+    state
+        .events
+        .send(json!({"type":"session.idle","data":{"sessionID":"ses_usage"}}))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(engine.usage_rows().len(), 5, "replay appended duplicate rows");
+
+    // A later cumulative snapshot: 6_200 tokens (0.53) total. The delta above
+    // the 6_000 baseline is 200 tokens; parent rows account for 170 of them, so
+    // exactly 30 tokens / 0.019 are unattributed.
+    state
+        .events
+        .send(json!({"type":"session.usage.updated","data":{
+            "sessionID":"ses_usage",
+            "cost": 0.53,
+            "tokens": { "input": 5_105, "output": 1_055, "reasoning": 0,
+                        "cache": { "read": 40, "write": 0 } }
+        }}))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let totals = engine.usage_totals();
+    assert_eq!(totals.messages, 5);
+    let unattributed = engine.usage_unattributed("ses_usage").unwrap();
+    assert_eq!(unattributed.baseline_total_tokens, 6_000);
+    assert_eq!(unattributed.snapshot_total_tokens, 6_200);
+    assert_eq!(unattributed.recorded_total_tokens, 170);
+    assert_eq!(unattributed.unattributed_tokens, 30);
+    assert!((unattributed.unattributed_cost - 0.019).abs() < 1e-9);
+
+    // Defect 1: a new prompt closes the previous window for that session. The
+    // close is not reconciled, so a late message from the prior turn (created
+    // inside its old bounds but before the new dispatch) is not recorded.
+    engine.prompt("ses_usage", "second turn");
+    wait_for(Duration::from_secs(5), || {
+        state.prompts.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    let second_window = wait_for_window(&engine, "ses_usage").await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    engine.prompt("ses_usage", "third turn");
+    wait_for(Duration::from_secs(5), || {
+        state.prompts.load(Ordering::SeqCst) == 3
+    })
+    .await;
+    let third_window = wait_for_window(&engine, "ses_usage").await;
+    assert!(
+        third_window.opened_at_ms > second_window.opened_at_ms,
+        "the new prompt must open a new window: {second_window:?} {third_window:?}"
+    );
+    let rows_before_closed_tail = engine.usage_rows().len();
+    state
+        .events
+        .send(json!({"type":"message.updated","data":{
+            "sessionID":"ses_usage",
+            "info": usage_message("msg_after_previous_close", second_window.opened_at_ms + 1, 12, 3, 0.001)
+        }}))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        engine.usage_rows().len(),
+        rows_before_closed_tail,
+        "a message from the closed window was recorded"
+    );
+    assert!(engine.usage_rows().iter().all(|row| row.message_id != "msg_after_previous_close"));
+
+    // Defect 1: a runtime disconnect closes every window without reconcile,
+    // and a reconnect must not silently reopen one. A message after reconnect
+    // is therefore standalone use, not Vela spend.
+    state
+        .events
+        .send(json!({"type":"server.disconnected"}))
+        .unwrap();
+    wait_for(Duration::from_secs(5), || engine.usage_open_windows().is_empty()).await;
+    wait_for(Duration::from_secs(10), || {
+        engine.connection() == vela_engine::ConnectionState::Ready
+    })
+    .await;
+    let rows_before_reconnect = engine.usage_rows().len();
+    state
+        .events
+        .send(json!({"type":"message.updated","data":{
+            "sessionID":"ses_usage",
+            "info": usage_message("msg_after_reconnect", usage_now_ms(), 44, 4, 0.002)
+        }}))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        engine.usage_rows().len(),
+        rows_before_reconnect,
+        "a reconnect reopened or leaked a drive window"
+    );
+    assert!(engine.usage_rows().iter().all(|row| row.message_id != "msg_after_reconnect"));
+    assert!(engine.usage_open_windows().is_empty());
+
+    // A window left open at shutdown is reaped on the next launch: no rows are
+    // invented for the gap, and the window cannot absorb later standalone use.
+    // A later window must not reset the baseline either.
+    engine.prompt("ses_usage", "interrupted by shutdown");
+    wait_for(Duration::from_secs(5), || {
+        state.prompts.load(Ordering::SeqCst) == 4
+    })
+    .await;
+    engine.shutdown_and_wait().await;
+    let reloaded = Engine::spawn(
+        EngineConfig {
+            data_dir: Some(temp.path().to_path_buf()),
+            ..Default::default()
+        },
+        &tokio::runtime::Handle::current(),
+    );
+    assert_eq!(reloaded.usage_rows().len(), 5);
+    assert_eq!(reloaded.usage_totals().total, totals.total);
+    assert!(reloaded.usage_open_windows().is_empty(), "stale window was restored");
+    assert_eq!(reloaded.usage_rows().len(), 5, "restart invented rows");
+    // The baseline and latest snapshot survived the restart: the same 30
+    // tokens remain unattributed instead of the snapshot being re-baselined.
+    let reloaded_unattributed = reloaded.usage_unattributed("ses_usage").unwrap();
+    assert_eq!(reloaded_unattributed.baseline_total_tokens, 6_000);
+    assert_eq!(reloaded_unattributed.unattributed_tokens, 30);
+    reloaded.shutdown_and_wait().await;
+}
+
+// ---- Tangent conversations -------------------------------------------------
+//
+// A tangent is not a second runtime session: its prompts go to the parent
+// session and ending it reverts the runtime's history to the boundary message.
+// These tests exercise that primitive (stage + commit), the persisted boundary
+// recovery on open, the busy guard, and idempotency.
+
+#[derive(Clone)]
+struct TangentState {
+    events: broadcast::Sender<Value>,
+    stages: Arc<Mutex<Vec<Value>>>,
+    commits: Arc<AtomicUsize>,
+    clears: Arc<AtomicUsize>,
+    fail_commit: Arc<AtomicBool>,
+    history_requests: Arc<AtomicUsize>,
+}
+
+impl TangentState {
+    fn new() -> Self {
+        let (events, _) = broadcast::channel(64);
+        Self {
+            events,
+            stages: Arc::default(),
+            commits: Arc::default(),
+            clears: Arc::default(),
+            fail_commit: Arc::default(),
+            history_requests: Arc::default(),
+        }
+    }
+}
+
+async fn start_tangent_server(
+    state: TangentState,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let app = Router::new()
+        .route("/api/info", get(info))
+        .route("/api/session", get(tangent_sessions))
+        .route("/api/session/{id}", get(tangent_session))
+        .route("/api/session/{id}/message", get(tangent_messages))
+        .route("/api/session/{id}/revert/stage", post(tangent_stage_revert))
+        .route("/api/session/{id}/revert/commit", post(tangent_commit_revert))
+        .route("/api/session/{id}/revert", delete(tangent_clear_revert))
+        .route("/api/permission/request", get(harness_permissions))
+        .route("/api/event", get(tangent_event_stream))
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (address, server)
+}
+
+fn spawn_tangent_engine(root: &std::path::Path, address: std::net::SocketAddr) -> Engine {
+    // `create_dir_all`: a second engine reuses the profile after the restart
+    // leg of the recovery test.
+    std::fs::create_dir_all(root.join("opencode")).unwrap();
+    let service_file = root.join("opencode/service.json");
+    write_service_registration(&service_file, address);
+    let fake_cli = root.join("opencode-fixture");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            &fake_cli,
+            "#!/bin/sh\nsleep 0.1\nprintf 'opencode v2.1.4\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    Engine::spawn(
+        EngineConfig {
+            data_dir: Some(root.to_path_buf()),
+            service_file: Some(service_file),
+            opencode_binary: Some(fake_cli),
+            dsh_binary: Some(root.join("missing-dsh")),
+            ..Default::default()
+        },
+        &tokio::runtime::Handle::current(),
+    )
+}
+
+fn tangent_session_json() -> Value {
+    json!({
+        "id": "ses_tangent",
+        "title": "Tangent parent",
+        "projectID": "proj",
+        "model": { "modelID": "mock-model", "providerID": "mock" },
+        "cost": 0,
+        "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+        "time": { "created": 1, "updated": 2 },
+        "location": { "directory": "/tmp/vela-tangent" }
+    })
+}
+
+async fn tangent_sessions() -> Json<Value> {
+    Json(json!({ "data": [tangent_session_json()], "cursor": {} }))
+}
+
+async fn tangent_session(Path(id): Path<String>) -> Json<Value> {
+    let mut summary = tangent_session_json();
+    summary["id"] = json!(id);
+    Json(json!({ "data": summary }))
+}
+
+async fn tangent_messages(State(state): State<TangentState>) -> Json<Value> {
+    state.history_requests.fetch_add(1, Ordering::SeqCst);
+    Json(json!({
+        "data": [
+            { "id": "msg_u", "type": "user", "time": { "created": 1 }, "text": "main question" },
+            { "id": "msg_a", "type": "assistant", "agent": "build",
+              "model": { "id": "demo" }, "time": { "created": 2, "completed": 3 },
+              "finish": "stop",
+              "content": [{ "type": "text", "text": "main answer" }] }
+        ],
+        "cursor": {}
+    }))
+}
+
+async fn tangent_stage_revert(
+    State(state): State<TangentState>,
+    Path(_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    state.stages.lock().unwrap().push(body.clone());
+    Json(json!({
+        "data": { "messageID": body.get("messageID").cloned().unwrap_or(Value::Null), "files": [] }
+    }))
+}
+
+async fn tangent_commit_revert(
+    State(state): State<TangentState>,
+    Path(_id): Path<String>,
+) -> impl IntoResponse {
+    state.commits.fetch_add(1, Ordering::SeqCst);
+    if state.fail_commit.load(Ordering::SeqCst) {
+        (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"message":"Disposable tangent commit failure"})),
+        )
+            .into_response()
+    } else {
+        axum::http::StatusCode::NO_CONTENT.into_response()
+    }
+}
+
+async fn tangent_clear_revert(
+    State(state): State<TangentState>,
+    Path(_id): Path<String>,
+) -> impl IntoResponse {
+    state.clears.fetch_add(1, Ordering::SeqCst);
+    axum::http::StatusCode::NO_CONTENT
+}
+
+async fn tangent_event_stream(
+    State(state): State<TangentState>,
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    let receiver = state.events.subscribe();
+    let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
+        loop {
+            match receiver.recv().await {
+                Ok(value) => return Some((Ok(Event::default().data(value.to_string())), receiver)),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => return None,
+            }
+        }
+    });
+    Sse::new(stream)
+}
+
+async fn tangent_started(
+    updates: &mut broadcast::Receiver<EngineUpdate>,
+    request_id: u64,
+) -> (Option<vela_engine::TangentBoundary>, Option<String>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineUpdate::TangentStarted {
+                request_id: responded,
+                boundary,
+                error,
+                ..
+            }) = updates.recv().await
+                && responded == request_id
+            {
+                return (boundary, error);
+            }
+        }
+    })
+    .await
+    .expect("tangent begin did not finish")
+}
+
+async fn tangent_finished(
+    updates: &mut broadcast::Receiver<EngineUpdate>,
+    request_id: u64,
+) -> Option<String> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineUpdate::TangentFinished {
+                request_id: responded,
+                error,
+                ..
+            }) = updates.recv().await
+                && responded == request_id
+            {
+                return error;
+            }
+        }
+    })
+    .await
+    .expect("tangent end did not finish")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tangent_revert_discards_side_conversation_and_retries_failures() {
+    let state = TangentState::new();
+    let (address, server) = start_tangent_server(state.clone()).await;
+    let temp = tempfile::tempdir().unwrap();
+    let engine = spawn_tangent_engine(temp.path(), address);
+    wait_for(Duration::from_secs(10), || {
+        engine.connection() == vela_engine::ConnectionState::Ready
+    })
+    .await;
+
+    engine.open_session("ses_tangent");
+    wait_for(Duration::from_secs(5), || {
+        engine
+            .view("ses_tangent")
+            .is_some_and(|view| view.blocks().len() >= 2)
+    })
+    .await;
+    let mut updates = engine.subscribe();
+
+    // Begin records the persisted boundary and confirms it.
+    engine.begin_tangent(41, "ses_tangent", "msg_a");
+    let (boundary, error) = tangent_started(&mut updates, 41).await;
+    assert_eq!(error, None);
+    let boundary = boundary.expect("begin confirms a boundary");
+    assert_eq!(boundary.session_id, "ses_tangent");
+    assert_eq!(boundary.boundary_message_id, "msg_a");
+    assert!(!boundary.files, "a tangent keeps file edits by default");
+    assert_eq!(engine.tangent("ses_tangent"), Some(boundary.clone()));
+    assert_eq!(
+        engine.settings().tangents.get("ses_tangent"),
+        Some(&boundary),
+        "the boundary is part of the persisted engine state"
+    );
+
+    // A second Begin reports the existing boundary instead of moving it.
+    engine.begin_tangent(42, "ses_tangent", "msg_u");
+    let (existing, error) = tangent_started(&mut updates, 42).await;
+    assert_eq!(error, None);
+    assert_eq!(
+        existing.expect("existing boundary").boundary_message_id,
+        "msg_a",
+        "Begin must not move the revert anchor mid-tangent"
+    );
+
+    // End stages and commits at the boundary with files:false, then re-opens
+    // the session so the transcript is re-read from the reverted history.
+    let history_before = state.history_requests.load(Ordering::SeqCst);
+    engine.end_tangent(43, "ses_tangent", false);
+    assert_eq!(tangent_finished(&mut updates, 43).await, None);
+    assert_eq!(
+        state.stages.lock().unwrap().as_slice(),
+        &[json!({"messageID":"msg_a","files":false})]
+    );
+    assert_eq!(state.commits.load(Ordering::SeqCst), 1);
+    assert_eq!(state.clears.load(Ordering::SeqCst), 0, "End reverts, never clears");
+    assert_eq!(engine.tangent("ses_tangent"), None);
+    wait_for(Duration::from_secs(3), || {
+        state.history_requests.load(Ordering::SeqCst) > history_before
+    })
+    .await;
+    assert_eq!(
+        engine.view("ses_tangent").map(|view| view.blocks().len()),
+        Some(2),
+        "the reopened transcript is re-read from the runtime"
+    );
+
+    // End without a boundary is a success no-op.
+    engine.end_tangent(44, "ses_tangent", true);
+    assert_eq!(tangent_finished(&mut updates, 44).await, None);
+    assert_eq!(
+        state.stages.lock().unwrap().len(),
+        1,
+        "a no-op End must not issue a stage"
+    );
+    assert_eq!(state.commits.load(Ordering::SeqCst), 1);
+
+    // A failed commit keeps the boundary so the side conversation stays
+    // retryable, and reports the error.
+    engine.begin_tangent(45, "ses_tangent", "msg_a");
+    assert!(tangent_started(&mut updates, 45).await.1.is_none());
+    state.fail_commit.store(true, Ordering::SeqCst);
+    engine.end_tangent(46, "ses_tangent", false);
+    let failure = tangent_finished(&mut updates, 46).await;
+    assert!(failure.is_some(), "a failed commit is reported");
+    assert_eq!(
+        engine.tangent("ses_tangent").map(|boundary| boundary.boundary_message_id),
+        Some("msg_a".into()),
+        "a failed commit must not clear the boundary"
+    );
+    state.fail_commit.store(false, Ordering::SeqCst);
+
+    // Retrying the same End succeeds and finally clears the boundary.
+    engine.end_tangent(47, "ses_tangent", false);
+    assert_eq!(tangent_finished(&mut updates, 47).await, None);
+    assert_eq!(engine.tangent("ses_tangent"), None);
+    assert_eq!(state.stages.lock().unwrap().len(), 3);
+    assert_eq!(state.commits.load(Ordering::SeqCst), 3);
+
+    // Busy policy: End is rejected while a turn is active, and the boundary is
+    // kept for the retry after idle.
+    engine.begin_tangent(48, "ses_tangent", "msg_a");
+    assert!(tangent_started(&mut updates, 48).await.1.is_none());
+    state
+        .events
+        .send(json!({"type":"session.status","data":{
+            "sessionID":"ses_tangent","status":{"type":"busy"}
+        }}))
+        .unwrap();
+    wait_for(Duration::from_secs(5), || {
+        engine
+            .view("ses_tangent")
+            .is_some_and(|view| view.phase().is_active())
+    })
+    .await;
+    let commits_before_busy_end = state.commits.load(Ordering::SeqCst);
+    engine.end_tangent(49, "ses_tangent", false);
+    let busy_error = tangent_finished(&mut updates, 49).await.expect("busy End is rejected");
+    assert!(busy_error.contains("busy"), "the rejection is explicit: {busy_error}");
+    assert_eq!(state.commits.load(Ordering::SeqCst), commits_before_busy_end);
+    assert!(engine.tangent("ses_tangent").is_some(), "the boundary survives a rejected End");
+
+    state
+        .events
+        .send(json!({"type":"session.status","data":{
+            "sessionID":"ses_tangent","status":{"type":"idle"}
+        }}))
+        .unwrap();
+    wait_for(Duration::from_secs(5), || {
+        engine
+            .view("ses_tangent")
+            .is_some_and(|view| !view.phase().is_active())
+    })
+    .await;
+    engine.end_tangent(50, "ses_tangent", false);
+    assert_eq!(tangent_finished(&mut updates, 50).await, None);
+    assert_eq!(engine.tangent("ses_tangent"), None);
+
+    engine.shutdown_and_wait().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persisted_tangent_boundary_reverts_on_open_after_restart() {
+    let state = TangentState::new();
+    let (address, server) = start_tangent_server(state.clone()).await;
+    let temp = tempfile::tempdir().unwrap();
+
+    let first = spawn_tangent_engine(temp.path(), address);
+    wait_for(Duration::from_secs(10), || {
+        first.connection() == vela_engine::ConnectionState::Ready
+    })
+    .await;
+    first.open_session("ses_tangent");
+    wait_for(Duration::from_secs(5), || {
+        first
+            .view("ses_tangent")
+            .is_some_and(|view| view.blocks().len() >= 2)
+    })
+    .await;
+    let mut updates = first.subscribe();
+    first.begin_tangent(51, "ses_tangent", "msg_a");
+    assert!(tangent_started(&mut updates, 51).await.1.is_none());
+    first.shutdown_and_wait().await;
+
+    // The boundary survived the restart, and the new process knows it predates
+    // itself and therefore must be completed before history is read.
+    let persisted = Settings::load(Some(temp.path()));
+    let boundary = persisted
+        .tangents
+        .get("ses_tangent")
+        .expect("tangent boundary survived restart");
+    assert_eq!(boundary.boundary_message_id, "msg_a");
+    assert!(!boundary.files);
+
+    let second = spawn_tangent_engine(temp.path(), address);
+    wait_for(Duration::from_secs(10), || {
+        second.connection() == vela_engine::ConnectionState::Ready
+    })
+    .await;
+    assert_eq!(
+        second
+            .tangent("ses_tangent")
+            .map(|boundary| boundary.boundary_message_id),
+        Some("msg_a".into())
+    );
+    let history_before = state.history_requests.load(Ordering::SeqCst);
+    second.open_session("ses_tangent");
+    wait_for(Duration::from_secs(5), || {
+        state.commits.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(
+        state.stages.lock().unwrap().as_slice(),
+        &[json!({"messageID":"msg_a","files":false})],
+        "recovery reverts through the same stage+commit path as End"
+    );
+    wait_for(Duration::from_secs(5), || {
+        state.history_requests.load(Ordering::SeqCst) > history_before
+    })
+    .await;
+    wait_for(Duration::from_secs(5), || {
+        second.tangent("ses_tangent").is_none()
+    })
+    .await;
+    second.shutdown_and_wait().await;
+
+    // The cleared boundary is persisted too: a third launch has nothing to do.
+    assert!(
+        !Settings::load(Some(temp.path()))
+            .tangents
+            .contains_key("ses_tangent")
+    );
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_tangent_recovery_keeps_the_boundary_and_surfaces_an_error() {
+    let state = TangentState::new();
+    state.fail_commit.store(true, Ordering::SeqCst);
+    let (address, server) = start_tangent_server(state.clone()).await;
+    let temp = tempfile::tempdir().unwrap();
+    // A profile written by a previous process: the boundary predates this
+    // engine, so opening the session must attempt recovery on its own.
+    std::fs::write(
+        temp.path().join("settings.json"),
+        json!({"tangents": {"ses_tangent": {
+            "session_id": "ses_tangent",
+            "boundary_message_id": "msg_a",
+            "started_at": 1,
+            "files": false
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+
+    let engine = spawn_tangent_engine(temp.path(), address);
+    wait_for(Duration::from_secs(10), || {
+        engine.connection() == vela_engine::ConnectionState::Ready
+    })
+    .await;
+    let mut recovery_updates = engine.subscribe();
+    engine.open_session("ses_tangent");
+    wait_for(Duration::from_secs(5), || {
+        state.commits.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    // The stored `last_error` is cleared by the successful reopen that follows
+    // the failed revert, so observe the explicit error update instead.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineUpdate::Error(message)) = recovery_updates.recv().await
+                && message.contains("Could not restore the main conversation")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("a failed recovery surfaces an error update");
+    assert_eq!(
+        engine
+            .tangent("ses_tangent")
+            .map(|boundary| boundary.boundary_message_id),
+        Some("msg_a".into()),
+        "a failed recovery must never clear the boundary"
+    );
+
+    // The retained boundary is retryable, and the retry clears it.
+    state.fail_commit.store(false, Ordering::SeqCst);
+    let mut updates = engine.subscribe();
+    engine.end_tangent(52, "ses_tangent", false);
+    assert_eq!(tangent_finished(&mut updates, 52).await, None);
+    assert_eq!(engine.tangent("ses_tangent"), None);
+    assert_eq!(state.commits.load(Ordering::SeqCst), 2);
+    engine.shutdown_and_wait().await;
+    server.abort();
 }

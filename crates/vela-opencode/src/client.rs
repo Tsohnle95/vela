@@ -1,11 +1,16 @@
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
 use vela_core::event::PermissionRequest;
 use vela_core::session::{SessionSummary, SessionUsage};
+
+// The seam vocabulary lives in `vela-core`. Re-exported here so existing
+// `vela_opencode::…` import paths keep compiling.
+pub use vela_core::runtime::{
+    AgentInfo, InboxItem, ModelInfo, PermissionReply, PromptFile, PromptMention,
+};
 
 use crate::service::Endpoint;
 
@@ -24,22 +29,6 @@ pub enum OpencodeError {
 }
 
 pub type Result<T> = std::result::Result<T, OpencodeError>;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PromptFile {
-    pub path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mention: Option<PromptMention>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PromptMention {
-    pub start: usize,
-    pub end: usize,
-    pub text: String,
-}
 
 async fn prompt_file_spec(file: &PromptFile) -> Result<Value> {
     let path = std::path::Path::new(&file.path);
@@ -73,49 +62,6 @@ async fn prompt_file_spec(file: &PromptFile) -> Result<Value> {
             .map_err(|error| OpencodeError::Protocol(error.to_string()))?;
     }
     Ok(spec)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PermissionReply {
-    Allow,
-    AllowAlways,
-    Deny,
-}
-
-impl PermissionReply {
-    pub fn decision(self) -> &'static str {
-        match self {
-            Self::Allow => "allow",
-            Self::AllowAlways => "always",
-            Self::Deny => "deny",
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct ModelInfo {
-    pub id: String,
-    pub provider_id: String,
-    pub name: String,
-    pub context_limit: Option<u64>,
-    pub variant: Option<String>,
-    pub variants: Vec<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct AgentInfo {
-    pub id: String,
-    pub name: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct InboxItem {
-    pub id: String,
-    pub session_id: String,
-    pub text: String,
-    pub delivery: String,
-    pub kind: String,
-    pub attachment_count: usize,
 }
 
 #[derive(Clone)]
@@ -906,10 +852,14 @@ impl Client {
             .collect())
     }
 
+    /// Cumulative session counters from the runtime's session record. Used to
+    /// baseline a session before Vela's first drive window; `None` when the
+    /// runtime omits `tokens` (cost alone is display-only, not usage truth).
     pub async fn session_usage(&self, session_id: &str) -> Result<Option<SessionUsage>> {
-        let value = self.get_session(session_id).await?;
-        let _ = value;
-        Ok(None)
+        let value = self.get_json(&["api", "session", session_id], &[]).await?;
+        Ok(session_usage_from_value(
+            value.get("data").unwrap_or(&value),
+        ))
     }
 
     pub async fn health(&self) -> bool {
@@ -996,6 +946,29 @@ pub fn model_from_value(value: &Value) -> Option<ModelInfo> {
     })
 }
 
+fn session_usage_from_value(value: &Value) -> Option<SessionUsage> {
+    let tokens = value.get("tokens")?;
+    let count = |path: &str| -> u64 {
+        let found = if path.starts_with('/') {
+            tokens.pointer(path)
+        } else {
+            tokens.get(path)
+        };
+        found
+            .and_then(Value::as_f64)
+            .map(|number| number.max(0.0) as u64)
+            .unwrap_or(0)
+    };
+    Some(SessionUsage {
+        cost: value.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
+        input_tokens: count("input"),
+        output_tokens: count("output"),
+        reasoning_tokens: count("reasoning"),
+        cache_read_tokens: count("/cache/read"),
+        cache_write_tokens: count("/cache/write"),
+    })
+}
+
 pub fn session_from_value(value: &Value) -> Option<SessionSummary> {
     let id = value.get("id").and_then(Value::as_str)?.to_string();
     let directory = value
@@ -1024,6 +997,7 @@ pub fn session_from_value(value: &Value) -> Option<SessionSummary> {
             .get("agent")
             .and_then(Value::as_str)
             .map(str::to_string),
+        runtime: vela_core::runtime::RuntimeId::OpenCode,
     })
 }
 
@@ -1032,6 +1006,45 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn session_usage_reads_cumulative_tokens_from_the_session_record() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = br#"{"data":{"id":"ses_usage","cost":0.5,"tokens":{"input":5000,"output":1000,"reasoning":5,"cache":{"read":40,"write":7}}}}"#.to_vec();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(&body).await.unwrap();
+        });
+        let client = Client::new(Endpoint {
+            url: format!("http://{address}"),
+            auth: None,
+            version: None,
+            pid: None,
+        })
+        .unwrap();
+        let usage = client.session_usage("ses_usage").await.unwrap().unwrap();
+        assert_eq!(usage.cost, 0.5);
+        assert_eq!(usage.input_tokens, 5_000);
+        assert_eq!(usage.output_tokens, 1_000);
+        assert_eq!(usage.reasoning_tokens, 5);
+        assert_eq!(usage.cache_read_tokens, 40);
+        assert_eq!(usage.cache_write_tokens, 7);
+        assert_eq!(usage.total_tokens(), 6_052);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn session_usage_without_reported_tokens_is_unknown_not_zero() {
+        assert!(session_usage_from_value(&json!({ "id": "ses_usage", "cost": 0.5 })).is_none());
+    }
 
     #[tokio::test]
     async fn deleting_an_already_missing_session_is_idempotent_success() {

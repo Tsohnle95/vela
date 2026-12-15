@@ -3,22 +3,23 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, CursorStyle, Focusable, Font, FontStyle, FontWeight, Hsla,
-    IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
-    MouseMoveEvent, PathPromptOptions, Pixels, Render, SharedString, StyledText, TextRun, Window,
-    WindowBounds, WindowOptions, div, list, point, px, relative, size,
+    Anchor, AnyElement, App, Bounds, Context, CursorStyle, Focusable, Font, FontStyle, FontWeight,
+    Hsla, IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
+    MouseDownEvent, MouseMoveEvent, PathPromptOptions, Pixels, Render, SharedString, StyledText,
+    TextRun, Window, WindowBounds, WindowOptions, anchored, div, list, point, px, relative, size,
 };
 
 use vela_browser::{BrowserEvent, BrowserHost, BrowserProfile};
 use vela_core::document::{DocumentKey, Documents, ExternalChange, FileRequest};
 use vela_core::event::{PermissionRequest, TodoItem};
 use vela_core::session::{SessionPhase, SessionSummary, SessionUsage};
-use vela_core::transcript::{Block, BlockKind, ToolStatus};
+use vela_core::transcript::{Block, BlockKind, Role as MessageRole, ToolStatus};
+use vela_engine::harness::Harness;
 use vela_engine::runtime::RuntimeCapabilities;
 use vela_engine::{ConnectionState, Engine, EngineUpdate, FileEntry, GitEntry, Settings};
 use vela_opencode::client::PermissionReply;
@@ -38,7 +39,12 @@ use crate::settings::{setting_row, settings_group_title, settings_list, tracked_
 use crate::surface::{RoundedSurface, shell_card};
 use crate::theme::{self, Theme};
 
-use crate::theme::{AGENT_WIDTH, PANEL_RADIUS, RAIL_WIDTH, TITLEBAR_HEIGHT};
+use crate::theme::{
+    AGENT_WIDTH, AURORA_COMPOSER_WIDTH, AURORA_HEADER_HEIGHT, AURORA_NAV_ROW_HEIGHT,
+    AURORA_SEARCH_HEIGHT, AURORA_SIDEBAR_WIDTH, AURORA_TOP_RIGHT_GAP, AURORA_TOP_RIGHT_GLYPH,
+    AURORA_TOP_RIGHT_ICON, AURORA_TOP_RIGHT_INSET, AURORA_TOP_RIGHT_TOP,
+    AURORA_TRAFFIC_LIGHT_INSET, PANEL_RADIUS, RAIL_WIDTH, TITLEBAR_HEIGHT,
+};
 
 const SIDEBAR_MIN_WIDTH: f32 = 230.0;
 const SIDEBAR_MAX_WIDTH: f32 = 520.0;
@@ -47,12 +53,16 @@ const AGENT_MIN_WIDTH: f32 = 280.0;
 
 
 const CODICON_FONT: &[u8] = include_bytes!("../assets/codicon.ttf");
+/// The rail draws Codicon glyphs from the same face as the rest of the shell.
+/// A renamed "older" face was tried for outline parity but GPUI's font loader
+/// rejects faces without an 'm' glyph, so it never registered and every rail
+/// icon rendered as tofu. Glyph parity is not worth a broken rail.
+const RAIL_CODICON_FAMILY: &str = "codicon";
 const OPENCODE_INTER_FONT: &[u8] = include_bytes!("../assets/opencode-inter.ttf");
 
 /// Fraction of the viewport reserved for simultaneous agent panels. The
 /// single-panel layout keeps its fixed source width; tiled mode needs more room
 /// for legible side-by-side transcripts.
-const TILED_PANEL_FRACTION: f32 = 0.68;
 /// Source caps the agent composer at `min(100%, 105ch)`
 /// (`.agent-panel [data-component="session-prompt-dock"] > .composer`). At the
 /// 13px UI font that is 105 x the zero advance of the macOS system font
@@ -60,15 +70,41 @@ const TILED_PANEL_FRACTION: f32 = 0.68;
 const AGENT_COMPOSER_MAX_WIDTH: f32 = 814.0;
 /// Height reserved for the browser download shelf while it is open.
 const BROWSER_DOWNLOADS_HEIGHT: f32 = 108.0;
+/// Quiet period after the last edit before the editor writes the document.
+/// Long enough that a normal typing burst coalesces into one write, short
+/// enough that navigating away rarely beats the timer (navigation flushes
+/// immediately regardless).
+const AUTOSAVE_IDLE: Duration = Duration::from_millis(800);
+
+/// Redraw cadence for the short-lived editor-group focus tint.
+const FOCUS_FLASH_FRAME: Duration = Duration::from_millis(16);
 
 /// Centre the composer at Source's capped width; the full-width shell around it
 /// keeps the dock's background and key handling unchanged.
-fn composer_column(content: AnyElement) -> AnyElement {
+fn composer_column(content: AnyElement, measured: gpui::WeakEntity<VelaApp>) -> AnyElement {
+    // The slot spans the panel's content width even when the composer column
+    // is capped and centred. The pickers use it as the panel bounds for their
+    // left clamp, so measure it alongside the card itself.
+    let slot_measurement = gpui::canvas(
+        move |bounds, _, cx| {
+            let _ = measured.update(cx, |app, cx| {
+                if app.composer_slot_bounds != Some(bounds) {
+                    app.composer_slot_bounds = Some(bounds);
+                    cx.notify();
+                }
+            });
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full();
     div()
         .debug_selector(|| "composer-slot".into())
+        .relative()
         .w_full()
         .flex()
         .justify_center()
+        .child(slot_measurement)
         .child(
             div()
                 .debug_selector(|| "composer-column".into())
@@ -359,6 +395,10 @@ mod markdown_view;
 mod model_picker;
 #[path = "locale_clock.rs"]
 mod locale_clock;
+#[path = "harness_settings.rs"]
+mod harness_settings;
+#[path = "usage_settings.rs"]
+mod usage_settings;
 #[path = "model_settings.rs"]
 mod model_settings;
 #[path = "preview_settings.rs"]
@@ -376,8 +416,6 @@ mod tool_view;
 #[path = "transcript_view.rs"]
 mod transcript_view;
 #[cfg(test)]
-#[path = "transcript_scoping_tests.rs"]
-mod transcript_scoping_tests;
 #[cfg(test)]
 #[path = "transcript_keyboard_tests.rs"]
 mod transcript_keyboard_tests;
@@ -589,7 +627,7 @@ fn scroll_key_for(sessions: &[SessionSummary], session: &str) -> String {
 }
 
 fn usage_count(value: u64) -> String {
-    if value >= 1_000_000 {
+    let text = if value >= 1_000_000 {
         let places = if value >= 10_000_000 { 0 } else { 1 };
         format!("{}M", js_fixed(value as f64 / 1_000_000., places))
     } else if value >= 1_000 {
@@ -597,23 +635,78 @@ fn usage_count(value: u64) -> String {
         format!("{}k", js_fixed(value as f64 / 1_000., places))
     } else {
         value.to_string()
-    }
+    };
+    #[cfg(test)]
+    usage_settings::record_rendered_text(&text);
+    text
+}
+
+/// Generated text in the popup: the same `output + reasoning` definition the
+/// Settings page uses, never a generated+context total.
+fn usage_generated(usage: &SessionUsage) -> u64 {
+    usage_settings::generated_tokens(usage.output_tokens, usage.reasoning_tokens)
+}
+
+/// Context re-read in the popup: the same `input + cache read + cache write`
+/// definition the Settings page uses. Cache share is computed against this,
+/// never against a combined total.
+fn usage_context_re_read(usage: &SessionUsage) -> u64 {
+    usage_settings::context_tokens(
+        usage.input_tokens,
+        usage.cache_read_tokens,
+        usage.cache_write_tokens,
+    )
 }
 
 fn usage_cache_summary(usage: &SessionUsage) -> String {
-    let cache = usage
-        .cache_read_tokens
-        .saturating_add(usage.cache_write_tokens);
-    let total = usage.total_tokens();
-    if cache == 0 || total == 0 {
-        usage_count(cache)
-    } else {
-        format!(
-            "{} · {}%",
-            usage_count(cache),
-            ((cache as f64 / total as f64) * 100.).round() as u64
-        )
+    let cache = usage.cache_read_tokens;
+    let context = usage_context_re_read(usage);
+    if context == 0 {
+        return format!("{} · not recorded", usage_settings::format_tokens(cache));
     }
+    format!(
+        "{} · {}",
+        usage_settings::format_tokens(cache),
+        usage_settings::cache_warmth_text(context, cache)
+    )
+}
+
+/// The popup reads the cumulative `SessionUsage.cost`, which is a plain `f64`
+/// (unlike a ledger `UsageRow.cost: Option<f64>`), so it cannot express an
+/// absent cost. A reported `0.0` is a real measurement — a free model costs
+/// exactly zero — so it renders as `0.000000` rather than "not reported".
+/// Only the ledger-backed Usage page can tell absence from zero.
+fn usage_popup_cost(value: f64) -> String {
+    usage_cost(value)
+}
+
+/// One labelled popup row. The label carries a real debug selector and, under
+/// test, records its visible text, so the anti-combination test can prove a
+/// removed "Total tokens" label is absent from rendered output.
+fn usage_popup_label(label: &'static str, theme: &Theme) -> AnyElement {
+    #[cfg(test)]
+    usage_settings::record_rendered_text(label);
+    div()
+        .debug_selector(move || format!("usage-popup-row-{label}"))
+        .text_size(px(11.))
+        .text_color(theme.dim)
+        .child(label)
+        .into_any_element()
+}
+
+fn usage_popup_component(label: &'static str, value: u64, theme: &Theme) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(usage_popup_label(label, theme))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(theme.text)
+                .child(usage_settings::format_tokens(value)),
+        )
+        .into_any_element()
 }
 
 const COMPACTION_BASELINE_WINDOW: i64 = 10_000;
@@ -842,6 +935,11 @@ pub fn run(
     launch: Option<std::sync::Arc<LaunchQueue>>,
 ) {
     crate::startup::mark("ui_run_enter");
+    theme::set_shell(if settings.shell == "aurora" {
+        vela_core::appearance::Shell::Aurora
+    } else {
+        vela_core::appearance::Shell::Codex
+    });
     theme::set_appearance(&settings.appearance);
     crate::startup::mark("appearance_set");
     let explicit_origin = std::env::var("VELA_WINDOW_ORIGIN").ok().and_then(|value| {
@@ -1111,6 +1209,116 @@ struct TileComposer {
     todos_collapsed: bool,
 }
 
+/// Editor view registry key. A document's buffer is shared by every group
+/// showing it, but each pane owns its own [`CodeEditor`], so the caret,
+/// selection, scroll, folds, focus and transient view state never leak
+/// between groups.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct EditorViewKey {
+    group: usize,
+    document: DocumentKey,
+}
+
+impl EditorViewKey {
+    fn new(group: usize, document: DocumentKey) -> Self {
+        Self { group, document }
+    }
+}
+
+/// One debounced write per document. Replacing the slot cancels the previous
+/// timer (GPUI cancels a task when its handle is dropped), so a typing burst
+/// leaves only the newest timer armed. `generation` identifies the edit batch
+/// a fired timer belongs to and rejects a stale wakeup.
+struct AutosaveTimer {
+    generation: u64,
+    session: String,
+    task: gpui::Task<()>,
+}
+
+/// The last completed assistant message at or before `clicked`. A tangent can
+/// only revert to a settled answer: an in-flight or empty assistant row has no
+/// history the runtime can safely cut back to.
+fn boundary_in_messages(
+    messages: &[vela_core::transcript::Message],
+    clicked: &str,
+) -> Result<String, &'static str> {
+    let position = messages
+        .iter()
+        .position(|message| message.id == clicked)
+        .ok_or("This message is not in the conversation yet.")?;
+    messages[..=position]
+        .iter()
+        .rev()
+        .find(|message| {
+            message.role == MessageRole::Assistant
+                && message.completed_at.is_some()
+                && !message.parts.iter().any(|part| part.kind.is_streaming())
+        })
+        .map(|message| message.id.clone())
+        .ok_or("No completed response at or before this message.")
+}
+
+/// Fallback boundary lookup before the session's engine view is installed.
+/// Blocks are in transcript order and carry the owning message id.
+fn boundary_in_blocks(blocks: &[Block], clicked: &str) -> Result<String, &'static str> {
+    let mut messages: Vec<(String, bool, bool)> = Vec::new();
+    for block in blocks {
+        let assistant = block.kind != BlockKind::User;
+        match messages.last_mut() {
+            Some((id, is_assistant, complete)) if id.as_str() == block.message_id.as_ref() => {
+                *is_assistant |= assistant;
+                if assistant {
+                    *complete = !block.streaming && block.completed_at.is_some();
+                }
+            }
+            _ => messages.push((
+                block.message_id.to_string(),
+                assistant,
+                assistant && !block.streaming && block.completed_at.is_some(),
+            )),
+        }
+    }
+    let position = messages
+        .iter()
+        .position(|(id, _, _)| id == clicked)
+        .ok_or("This message is not in the conversation yet.")?;
+    messages[..=position]
+        .iter()
+        .rev()
+        .find(|(_, assistant, complete)| *assistant && *complete)
+        .map(|(id, _, _)| id.clone())
+        .ok_or("No completed response at or before this message.")
+}
+
+fn message_export_name(message_id: &str) -> String {
+    let safe: String = message_id
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+                character
+            } else {
+                '-'
+            }
+        })
+        .take(48)
+        .collect();
+    let safe = safe.trim_matches('-');
+    format!("{}.md", if safe.is_empty() { "message" } else { safe })
+}
+
+/// One open message action menu. `boundary` is the last completed assistant
+/// message at or before the clicked message; `None` disables the tangent item
+/// and `reason` explains why in its accessible description.
+struct MessageMenu {
+    session: String,
+    message_id: String,
+    answer_key: Option<String>,
+    text: String,
+    position: gpui::Point<gpui::Pixels>,
+    boundary: Option<String>,
+    reason: Option<&'static str>,
+}
+
 struct VelaApp {
     closing: Option<close::Request>,
     close_sequence: u64,
@@ -1138,7 +1346,6 @@ struct VelaApp {
     panel_composers: HashMap<String, TileComposer>,
     panel_form_docks: HashMap<String, gpui::Entity<forms::FormDock>>,
     /// Active splitter drag: boundary panel index and last pointer x.
-    panel_resize: Option<(usize, f32)>,
     attachments: Vec<attachments::StagedAttachment>,
     attachment_drag_over: bool,
     attachment_drag_lifetime: attachments::DragLifetime,
@@ -1283,19 +1490,42 @@ struct VelaApp {
     document_sessions: HashMap<String, String>,
     document_scopes: HashMap<String, String>,
     change_reviews: HashMap<String, gpui::Entity<crate::changes_view::ChangesView>>,
-    editor_views: HashMap<DocumentKey, gpui::Entity<CodeEditor>>,
+    editor_views: HashMap<EditorViewKey, gpui::Entity<CodeEditor>>,
     pending_editor_jump: Option<(DocumentKey, usize)>,
     /// Extra editor groups after the primary pane. `None` renders an empty
     /// group; up to three extras complete the four-group limit.
     /// Extra editor-group assignments keyed by activation-owned document
     /// workspace. Panels opening the same physical root must not share panes.
     editor_groups: HashMap<String, Vec<Option<DocumentKey>>>,
+    /// The primary (group 0) selection per workspace. Secondary groups live in
+    /// `editor_groups`; a document may appear in both only after the user
+    /// splits, which deliberately copies the focused document.
+    editor_group_main: HashMap<String, Option<DocumentKey>>,
     active_editor_groups: HashMap<String, usize>,
     editor_group_fraction_x: f32,
     editor_group_fraction_y: f32,
     editor_group_bounds: Option<Bounds<Pixels>>,
     editor_group_drag: Option<EditorGroupDrag>,
+    /// Transient focus tint and the single fade loop that drives it.
+    focus_flash: HashMap<String, FocusFlash>,
+    focus_flash_task: Option<gpui::Task<()>>,
+    focus_flash_generation: u64,
+    /// Group under the pointer, keyed by workspace, while a tab is dragged.
+    editor_tab_drag_target: Option<(String, usize)>,
     close_after_save: HashSet<DocumentKey>,
+    /// Debounced editor writes, one armed timer per document.
+    autosave: HashMap<DocumentKey, AutosaveTimer>,
+    autosave_generation: u64,
+    /// Test-only count of dispatched document writes.
+    #[cfg(test)]
+    save_dispatches: std::cell::Cell<usize>,
+    /// Test-only count of Aurora top-right cluster mounts, so a second copy
+    /// cannot hide behind the same debug selector.
+    #[cfg(test)]
+    aurora_cluster_renders: std::cell::Cell<usize>,
+    /// Test-only count of Aurora titlebar drag starts.
+    #[cfg(test)]
+    aurora_drag_begins: std::cell::Cell<usize>,
     editor_focus_pending: bool,
     file_error: Option<String>,
     browser: Option<Rc<BrowserHost>>,
@@ -1347,6 +1577,18 @@ struct VelaApp {
     runtime_probe: Option<u64>,
     runtime_probe_visible: bool,
     runtime_cli_version: Option<String>,
+    harness_probe: Option<u64>,
+    harness_probe_visible: bool,
+    harness_cli_version: Option<String>,
+    /// Session-header harness picker. `None` keeps the menu closed; the point
+    /// is the click position used to place the popup.
+    harness_menu: Option<gpui::Point<gpui::Pixels>>,
+    /// Whether the pointer is over the Vela brand, which is the harness
+    /// affordance on the Sessions tab. Drives the hover-only chevron.
+    harness_brand_hovered: bool,
+    /// Painted bounds of the brand button, so the harness menu can anchor
+    /// directly beneath it instead of guessing a header offset.
+    harness_brand_bounds: Rc<std::cell::Cell<Option<Bounds<gpui::Pixels>>>>,
     runtime_capabilities: RuntimeCapabilities,
     runtime_confirmation: Option<u64>,
     runtime_action: Option<(u64, vela_engine::runtime::RuntimeAction)>,
@@ -1364,8 +1606,47 @@ struct VelaApp {
     settings_scroll: crate::scroll::AutoScrollHandle,
     appearance_grid: crate::settings::ThemeGrid,
     picker: Option<PickerKind>,
+    /// Toolbar control that opened the popover. Closing restores its focus.
+    picker_origin: PickerKind,
+    /// Keyboard cursor row in the open page; `None` until an arrow key is used.
+    picker_cursor: Option<usize>,
+    /// Focus the model page's search field on the next render.
+    picker_focus_search: bool,
+    /// Reveal the keyboard cursor row after an arrow moved it.
+    picker_reveal_cursor: bool,
     picker_anchors: composer::PickerAnchors,
     composer_bounds: Option<Bounds<gpui::Pixels>>,
+    /// Full panel-content bounds around the capped composer column. Pickers
+    /// clamp against this so an oversized page never leaves the panel.
+    composer_slot_bounds: Option<Bounds<gpui::Pixels>>,
+    /// Active tangent boundaries by session. A tangent is a side conversation
+    /// appended to the same runtime session; the UI hides everything after the
+    /// boundary from the main transcript until it is ended (and reverted).
+    tangent_boundaries: std::collections::HashMap<String, vela_engine::TangentBoundary>,
+    /// The sheet is open over the active conversation. `tangent_session` names
+    /// the session whose boundary it renders; a different session closes it.
+    tangent_open: bool,
+    tangent_session: Option<String>,
+    /// Boundary chosen by a just-issued Begin, before `TangentStarted` confirms.
+    tangent_pending: Option<(String, String)>,
+    tangent_rows: Arc<Vec<transcript_view::Row>>,
+    tangent_ui: transcript_view::TranscriptUi,
+    tangent_list: ListState,
+    tangent_input: gpui::Entity<TextInput>,
+    tangent_focus: gpui::FocusHandle,
+    tangent_composer: String,
+    tangent_error: Option<String>,
+    tangent_begin_requests: HashMap<u64, (String, String)>,
+    tangent_end_requests: HashMap<u64, String>,
+    #[cfg(test)]
+    tangent_sent: Vec<(String, String)>,
+    #[cfg(test)]
+    tangent_end_calls: Vec<(String, bool)>,
+    tangent_back_focus: gpui::FocusHandle,
+    tangent_end_focus: gpui::FocusHandle,
+    tangent_send_focus: gpui::FocusHandle,
+    message_menu: Option<MessageMenu>,
+    message_menu_focus: [gpui::FocusHandle; 3],
     strength_scroll: crate::scroll::AutoScrollHandle,
     agent_picker_scroll: crate::scroll::AutoScrollHandle,
     model_picker_scroll: crate::scroll::AutoScrollHandle,
@@ -1401,15 +1682,21 @@ struct VelaApp {
     sidebar_before_agent_mode: Option<bool>,
     /// Source's anchor panel while its slot is hidden in Agent Mode.
     hidden_agent_anchor: Option<crate::panels::PanelState>,
-    tile_compact: bool,
     panel_tile_lists: HashMap<String, ListState>,
-    free_drag: Option<(String, f32)>,
     sidebar_width: f32,
+    /// Open agent panels seen on the previous frame. Source shrinks the sidebar
+    /// from its 234px launch default to its 230px minimum when the first
+    /// workspace panel opens; native tracks the same 0 -> N edge.
+    open_workspaces_seen: usize,
     sidebar_drag: Option<f32>,
     agent_width: f32,
     agent_drag: Option<f32>,
     sidebar_open: bool,
     ui_shell: UiShell,
+    /// Last shell whose native traffic-light position was applied. Aurora moves
+    /// the system controls onto its floating sidebar; switching back restores
+    /// the Codex position.
+    traffic_shell: Option<UiShell>,
     terminal_panel: TerminalPanel,
     status_menu_open: bool,
     sass_pending: Option<(uuid::Uuid, String)>,
@@ -1420,6 +1707,7 @@ struct VelaApp {
     sass_scroll: crate::scroll::AutoScrollHandle,
     sass_output: gpui::Entity<sass_output::SassOutput>,
     settings_section: SettingsSection,
+    usage_settings: usage_settings::UsageSettingsState,
     changes_open: bool,
     preview_servers: Vec<vela_engine::preview::PreviewServer>,
     preview_pending: HashMap<u64, Option<String>>,
@@ -1433,6 +1721,8 @@ enum SettingsSection {
     Providers,
     Voice,
     Model,
+    Harnesses,
+    Usage,
     Servers,
     Mobile,
     About,
@@ -1448,6 +1738,16 @@ enum EditorGroupAxis {
 struct EditorGroupDrag {
     axis: EditorGroupAxis,
     last: f32,
+}
+
+/// A transient cue that a group gained focus. `started` comes from the GPUI
+/// clock so tests can advance it; `generation` lets a newer focus supersede an
+/// older fade loop.
+#[derive(Clone, Copy, Debug)]
+struct FocusFlash {
+    index: usize,
+    started: Instant,
+    generation: u64,
 }
 
 #[derive(Clone)]
@@ -1527,13 +1827,61 @@ enum TerminalPanel {
 enum UiShell {
     Default,
     Classic,
+    /// The appearance-driven floating shell. Selected only by an appearance
+    /// whose `shell` field is `aurora`; the Default/Classic choice still owns
+    /// every Codex profile.
+    Aurora,
 }
 
+/// Resolve the window shell from the persisted Interface preference. The
+/// color theme no longer selects a shell: Default, Classic and Aurora are three
+/// independent interface options sharing whichever palette is active.
+fn shell_for_preference(preference: &str) -> UiShell {
+    match preference {
+        "aurora" => UiShell::Aurora,
+        "classic" => UiShell::Classic,
+        _ => UiShell::Default,
+    }
+}
+
+/// Theme-side shell flag used by shell-specific styling (for example the
+/// prompt rail's right inset).
+fn theme_shell(shell: UiShell) -> vela_core::appearance::Shell {
+    if shell == UiShell::Aurora {
+        vela_core::appearance::Shell::Aurora
+    } else {
+        vela_core::appearance::Shell::Codex
+    }
+}
+
+/// The open page of the composer's combined model/effort popover.
+///
+/// `Root` is the reference's two-row menu (`Model` and `Effort`); `Model` and
+/// `Strength` are its subpages. `Agent` is a separate composer affordance that
+/// keeps its own page. One value is the page state, so Esc can walk back from a
+/// subpage to `Root` and from `Root` to closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PickerKind {
+    Root,
     Model,
     Agent,
     Strength,
+}
+
+impl PickerKind {
+    /// The toolbar control that owns this `PickerKind`, so closing a page can
+    /// put focus back on a control that still exists.
+    fn toolbar_anchor(self) -> PickerKind {
+        match self {
+            PickerKind::Strength => PickerKind::Strength,
+            PickerKind::Agent => PickerKind::Agent,
+            _ => PickerKind::Model,
+        }
+    }
+
+    fn is_subpage(self) -> bool {
+        matches!(self, PickerKind::Model | PickerKind::Strength)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1769,28 +2117,31 @@ impl VelaApp {
         }
 
         let sessions = Arc::new(engine.sessions());
+        let initial_runtime = Harness::from_id(&settings.harness).unwrap_or_default();
         let initial_filtered = sessions
             .iter()
             .enumerate()
-            .filter(|(_, session)| !settings.pinned_sessions.contains(&session.id))
+            .filter(|(_, session)| {
+                session.runtime == initial_runtime
+                    && !settings.pinned_sessions.contains(&session.id)
+            })
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
         let initial_pinned = sessions
             .iter()
             .enumerate()
-            .filter(|(_, session)| settings.pinned_sessions.contains(&session.id))
+            .filter(|(_, session)| {
+                session.runtime == initial_runtime
+                    && settings.pinned_sessions.contains(&session.id)
+            })
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
         let connection = engine.connection();
         let transcript_list = ListState::new(0, ListAlignment::Top, px(420.0));
-        let ui_shell = if settings.shell == "classic" {
-            UiShell::Classic
-        } else {
-            UiShell::Default
-        };
+        let ui_shell = shell_for_preference(&settings.shell);
         let composer_input = cx.new(|cx| {
             let mut input =
-                TextInput::new(true, "Ask about this repository or describe a change…", cx);
+                TextInput::new(true, composer::COMPOSER_PLACEHOLDER, cx);
             input.submit_on_enter = true;
             input
         });
@@ -1807,6 +2158,17 @@ impl VelaApp {
             cx.notify();
         })
         .detach();
+        let tangent_input = cx.new(|cx| {
+            let mut input = TextInput::new(true, "Ask a follow-up without leaving the conversation…", cx);
+            input.submit_on_enter = true;
+            input
+        });
+        let tangent_focus = tangent_input.read(cx).focus_handle(cx);
+        cx.subscribe(&tangent_input, |this, _, change: &Changed, cx| {
+            this.tangent_composer = change.0.clone();
+            cx.notify();
+        })
+        .detach();
         let browser_input = cx.new(|cx| TextInput::new(false, "Search or enter a URL", cx));
         browser_input.update(cx, |input, _| input.set_label("Address"));
         let browser_focus = browser_input.read(cx).focus_handle(cx);
@@ -1816,7 +2178,14 @@ impl VelaApp {
             cx.notify();
         })
         .detach();
-        let entry_name = cx.new(|cx| TextInput::new(false, "Entry name", cx));
+        let entry_name = cx.new(|cx| {
+            let mut input = TextInput::new(false, "Entry name", cx);
+            // The create/rename row is an editable tree row. Measure the field
+            // at the row's full height so its placeholder cannot be clipped by
+            // the field's own overflow mask.
+            input.use_tree_field();
+            input
+        });
         let session_search_input = cx.new(|cx| {
             let mut input = TextInput::new(false, "Filter sessions…", cx);
             input.use_sidebar_field();
@@ -1828,9 +2197,11 @@ impl VelaApp {
             cx.notify();
         })
         .detach();
-        let model_search_input = cx.new(|cx| TextInput::new(false, "Search models", cx));
+        let model_search_input = cx.new(|cx| TextInput::new(false, "Search models…", cx));
         cx.subscribe(&model_search_input, |app, _, change: &Changed, cx| {
             app.model_search = change.0.clone();
+            app.picker_cursor = None;
+            app.picker_reveal_cursor = false;
             app.model_picker_scroll
                 .native_handle()
                 .set_offset(point(px(0.), px(0.)));
@@ -1907,6 +2278,10 @@ impl VelaApp {
         })
         .detach();
         let preview_servers = engine.preview_servers();
+        // The persisted harness decides the starting manifest. A selection with
+        // no connected adapter starts neutral, never with OpenCode's gates.
+        let runtime_capabilities =
+            RuntimeCapabilities::for_runtime(settings.active_runtime(), false);
         let browser_downloads = engine
             .data_dir()
             .map(|directory| crate::browser_downloads::load(&directory))
@@ -1937,7 +2312,6 @@ impl VelaApp {
             panel_focuses: HashMap::new(),
             panel_composers: HashMap::new(),
             panel_form_docks: HashMap::new(),
-            panel_resize: None,
             attachments: Vec::new(),
             attachment_drag_over: false,
             attachment_drag_lifetime: attachments::DragLifetime::default(),
@@ -2072,12 +2446,25 @@ impl VelaApp {
             editor_views: HashMap::new(),
             pending_editor_jump: None,
             editor_groups: HashMap::new(),
+            editor_group_main: HashMap::new(),
             active_editor_groups: HashMap::new(),
             editor_group_fraction_x: 0.5,
             editor_group_fraction_y: 0.5,
             editor_group_bounds: None,
             editor_group_drag: None,
+            focus_flash: HashMap::new(),
+            focus_flash_task: None,
+            focus_flash_generation: 0,
+            editor_tab_drag_target: None,
             close_after_save: HashSet::new(),
+            autosave: HashMap::new(),
+            autosave_generation: 0,
+            #[cfg(test)]
+            save_dispatches: std::cell::Cell::new(0),
+            #[cfg(test)]
+            aurora_cluster_renders: std::cell::Cell::new(0),
+            #[cfg(test)]
+            aurora_drag_begins: std::cell::Cell::new(0),
             editor_focus_pending: false,
             file_error: None,
             browser: None,
@@ -2129,7 +2516,13 @@ impl VelaApp {
             runtime_probe: None,
             runtime_probe_visible: false,
             runtime_cli_version: None,
-            runtime_capabilities: RuntimeCapabilities::default(),
+            harness_probe: None,
+            harness_probe_visible: false,
+            harness_cli_version: None,
+            harness_menu: None,
+            harness_brand_hovered: false,
+            harness_brand_bounds: Rc::new(std::cell::Cell::new(None)),
+            runtime_capabilities,
             runtime_confirmation: None,
             runtime_action: None,
             runtime_feedback: String::new(),
@@ -2146,8 +2539,35 @@ impl VelaApp {
             settings_scroll: crate::scroll::AutoScrollHandle::default(),
             appearance_grid: crate::settings::ThemeGrid::default(),
             picker: None,
+            picker_origin: PickerKind::Model,
+            picker_cursor: None,
+            picker_focus_search: false,
+            picker_reveal_cursor: false,
             picker_anchors: composer::PickerAnchors::new(cx),
             composer_bounds: None,
+            composer_slot_bounds: None,
+            tangent_boundaries: std::collections::HashMap::new(),
+            tangent_open: false,
+            tangent_session: None,
+            tangent_pending: None,
+            tangent_rows: Arc::new(Vec::new()),
+            tangent_ui: transcript_view::TranscriptUi::default(),
+            tangent_list: ListState::new(0, ListAlignment::Bottom, px(300.)),
+            tangent_input,
+            tangent_focus,
+            tangent_composer: String::new(),
+            tangent_error: None,
+            tangent_begin_requests: HashMap::new(),
+            tangent_end_requests: HashMap::new(),
+            #[cfg(test)]
+            tangent_sent: Vec::new(),
+            #[cfg(test)]
+            tangent_end_calls: Vec::new(),
+            tangent_back_focus: cx.focus_handle().tab_stop(true),
+            tangent_end_focus: cx.focus_handle().tab_stop(true),
+            tangent_send_focus: cx.focus_handle().tab_stop(true),
+            message_menu: None,
+            message_menu_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             strength_scroll: crate::scroll::AutoScrollHandle::default(),
             agent_picker_scroll: crate::scroll::AutoScrollHandle::default(),
             model_picker_scroll: crate::scroll::AutoScrollHandle::default(),
@@ -2180,15 +2600,15 @@ impl VelaApp {
             agent_mode: false,
             sidebar_before_agent_mode: None,
             hidden_agent_anchor: None,
-            tile_compact: false,
             panel_tile_lists: HashMap::new(),
-            free_drag: None,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
+            open_workspaces_seen: 0,
             sidebar_drag: None,
             agent_width: AGENT_WIDTH,
             agent_drag: None,
             sidebar_open: true,
             ui_shell,
+            traffic_shell: None,
             terminal_panel: TerminalPanel::Terminal,
             status_menu_open: false,
             sass_pending: None,
@@ -2199,6 +2619,7 @@ impl VelaApp {
             sass_scroll: Default::default(),
             sass_output,
             settings_section: SettingsSection::Appearance,
+            usage_settings: Default::default(),
             changes_open: false,
             preview_servers,
             preview_pending: HashMap::new(),
@@ -2266,13 +2687,7 @@ impl VelaApp {
                             if self.close_after_save.remove(&old) && owned_relocation {
                                 self.close_after_save.insert(new.clone());
                             }
-                            if let Some(view) = self.editor_views.remove(&old) {
-                                view.update(cx, |editor, cx| {
-                                    editor.key = new.clone();
-                                    cx.notify();
-                                });
-                                self.editor_views.insert(new.clone(), view);
-                            }
+                            self.remap_editor_views(&old, &new, cx);
                             for group in self.editor_group_layout_mut(&old.workspace) {
                                 if group.as_ref() == Some(&old) {
                                     *group = Some(new.clone());
@@ -2301,8 +2716,8 @@ impl VelaApp {
                                 .borrow_mut()
                                 .observe(&key, external, change.write_id)
                         };
-                        if changed && let Some(view) = self.editor_views.get(&key) {
-                            view.update(cx, |_, cx| cx.notify());
+                        if changed {
+                            self.notify_editor_views(&key, cx);
                         }
                     }
                 }
@@ -2415,6 +2830,22 @@ impl VelaApp {
                     cx.notify();
                 }
             }
+            EngineUpdate::HarnessInfo { request_id, version } => {
+                if self.harness_probe == Some(request_id) {
+                    self.harness_cli_version = version;
+                    cx.notify();
+                }
+            }
+            EngineUpdate::RuntimeCapabilities { capabilities } => {
+                // Pushed by the engine on connect and on every harness change,
+                // so gates follow the selection while it is disconnected.
+                self.runtime_capabilities = capabilities;
+                // A harness change also changes whose sessions the list may
+                // show; re-filter so the previous runtime's rows disappear
+                // while the new runtime is still connecting.
+                self.refresh_session_filter();
+                cx.notify();
+            }
             EngineUpdate::Connection => {
                 let connection = self.engine.connection();
                 let error = self.engine.last_error();
@@ -2466,6 +2897,18 @@ impl VelaApp {
                         && self.launch_directory.as_deref() == Some(directory.as_str());
                     let adds = self.workspace_open_adds;
                     self.workspace_open_adds = false;
+                    // The launcher's draft workspace is only a placeholder for
+                    // this directory context. Remember its editor scope when
+                    // the open replaces the draft with the real session, so
+                    // the files opened in it survive the session swap.
+                    let replaced_draft = (!adds)
+                        .then(|| self.draft_workspace.clone())
+                        .flatten()
+                        .filter(|draft| {
+                            self.engine.view(draft).is_some_and(|view| {
+                                view.summary().directory == directory
+                            })
+                        });
                     match result {
                         Ok(id) => {
                             let was_agent_mode = self.agent_mode;
@@ -2477,24 +2920,12 @@ impl VelaApp {
                                 self.agent_panel_open = true;
                                 self.settings_open = false;
                             }
-                            let opened = id.clone();
-                            let already_open = self.panels.contains(&opened);
-                            if adds && !already_open && self.occupied_panel_slots() >= 8 {
-                                self.toasts.update(cx, |toasts, cx| {
-                                    toasts.push(
-                                        "Agent panel limit reached".to_string(),
-                                        true,
-                                        cx,
-                                    )
-                                });
-                            } else {
-                                self.open_session(id.clone(), cx);
-                                if adds && !was_agent_mode {
-                                    self.detach_panels_except(&opened, cx);
-                                }
-                                if adds {
-                                    self.panels.even_widths();
-                                }
+                            if let Some(draft) = replaced_draft.as_deref() {
+                                self.adopt_draft_editor_scope(draft, &id);
+                            }
+                            self.open_session(id.clone(), cx);
+                            if adds {
+                                self.detach_panels_except(&id, cx);
                             }
                             self.refresh_active();
                             self.ensure_changes_view(cx);
@@ -2883,11 +3314,11 @@ impl VelaApp {
                         .count();
                     let target = validation_target(&key.rel);
                     let editor_diagnostics = validation_diagnostics(target, &diagnostics);
-                    if let Some(editor) = self.editor_views.get(&key) {
-                        editor.update(cx, |editor, cx| {
-                            editor.set_validation_diagnostics(editor_diagnostics.clone(), cx)
-                        });
-                    }
+                    self.notify_validation_diagnostics(
+                        &key,
+                        editor_diagnostics.clone(),
+                        cx,
+                    );
                     self.validation_result = (!failed).then_some(editor_diagnostics.clone());
                     self.validation_markers_shown = !failed && !editor_diagnostics.is_empty();
                     self.problems = diagnostics;
@@ -2992,6 +3423,7 @@ impl VelaApp {
                 for directory in refresh {
                     self.request_directory(directory);
                 }
+                self.sync_completion_paths(cx);
                 cx.notify();
             }
             EngineUpdate::EntriesImported {
@@ -3077,8 +3509,8 @@ impl VelaApp {
                         None,
                     );
                 }
-                if let Some(view) = owner.as_ref().and_then(|key| self.editor_views.get(key)) {
-                    view.update(cx, |_, cx| cx.notify());
+                if let Some(owner) = owner.as_ref() {
+                    self.notify_editor_views(owner, cx);
                 }
                 if owner
                     .as_ref()
@@ -3104,6 +3536,12 @@ impl VelaApp {
                     conflict,
                 );
                 if let Some((owner, next)) = result {
+                    if has_conflict {
+                        // The conflict banner owns the next move. Automatic
+                        // writes stay off for this document until the user
+                        // reloads, merges or explicitly overwrites.
+                        self.cancel_autosave(&owner);
+                    }
                     if let Some(error) = error.as_ref() {
                         self.toasts.update(cx, |toasts, cx| {
                             toasts.push(format!("Failed to save {}: {error}", owner.rel), true, cx);
@@ -3122,12 +3560,23 @@ impl VelaApp {
                             .is_some_and(|d| !d.is_modified());
                         if clean {
                             self.documents.borrow_mut().close(&owner);
-                            self.editor_views.remove(&owner);
+                            self.remove_editor_views(&owner);
                             for group in self.editor_group_layout_mut(&owner.workspace) {
                                 if group.as_ref() == Some(&owner) {
                                     *group = None;
                                 }
                             }
+                            if self
+                                .editor_group_main
+                                .get(&owner.workspace)
+                                .cloned()
+                                .flatten()
+                                .as_ref()
+                                == Some(&owner)
+                            {
+                                self.set_editor_group_main(&owner.workspace, None);
+                            }
+                            self.retarget_editor_group_main(&owner.workspace);
                             self.editor_focus_pending =
                                 owner.workspace == self.document_workspace();
                         }
@@ -3294,6 +3743,117 @@ impl VelaApp {
                     }
                     cx.notify();
                 }
+            }
+            EngineUpdate::TangentStarted {
+                request_id,
+                session_id,
+                boundary,
+                error,
+            } => {
+                let requested = self.tangent_begin_requests.remove(&request_id);
+                if let Some(boundary) = boundary {
+                    self.tangent_boundaries
+                        .insert(session_id.clone(), boundary);
+                    if requested.is_some() {
+                        self.tangent_pending = None;
+                    }
+                    if self.active_id.as_deref() == Some(session_id.as_str()) {
+                        self.open_tangent_sheet(&session_id);
+                        self.rebuild_conversation_rows(&session_id, cx);
+                    }
+                }
+                if let Some(error) = error {
+                    if requested.is_some() {
+                        self.tangent_pending = None;
+                        if self.active_id.as_deref() == Some(session_id.as_str()) {
+                            self.tangent_open = false;
+                            self.rebuild_conversation_rows(&session_id, cx);
+                        }
+                    }
+                    self.file_error = Some(error.clone());
+                    self.toasts
+                        .update(cx, |toasts, cx| toasts.push(error, true, cx));
+                }
+                cx.notify();
+            }
+            EngineUpdate::TangentChanged {
+                session_id,
+                boundary,
+            } => {
+                match boundary {
+                    Some(boundary) => {
+                        self.tangent_boundaries
+                            .insert(session_id.clone(), boundary);
+                        if self.active_id.as_deref() == Some(session_id.as_str()) {
+                            self.clear_tangent_turn_anchor(&session_id);
+                            self.open_tangent_sheet(&session_id);
+                            self.rebuild_conversation_rows(&session_id, cx);
+                        }
+                    }
+                    None => {
+                        let previous = self
+                            .tangent_boundaries
+                            .remove(&session_id)
+                            .map(|boundary| boundary.boundary_message_id)
+                            .or_else(|| {
+                                self.tangent_pending
+                                    .as_ref()
+                                    .filter(|(pending, _)| pending == &session_id)
+                                    .map(|(_, boundary)| boundary.clone())
+                            });
+                        if self.active_id.as_deref() == Some(session_id.as_str()) {
+                            self.clear_tangent_turn_anchor(&session_id);
+                            if let Some(boundary) = previous {
+                                self.truncate_tangent_blocks(&session_id, &boundary);
+                            }
+                            self.clear_tangent_sheet();
+                            self.rebuild_conversation_rows(&session_id, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            EngineUpdate::TangentFinished {
+                request_id,
+                session_id,
+                error,
+            } => {
+                let requested = self.tangent_end_requests.remove(&request_id);
+                match error {
+                    Some(error) => {
+                        if self.active_id.as_deref() == Some(session_id.as_str())
+                            && (requested.is_some() || self.tangent_open)
+                        {
+                            self.tangent_session = Some(session_id.clone());
+                            self.tangent_open = true;
+                            self.tangent_error = Some(error.clone());
+                        }
+                        self.file_error = Some(error.clone());
+                        self.toasts
+                            .update(cx, |toasts, cx| toasts.push(error, true, cx));
+                    }
+                    None => {
+                        let previous = self
+                            .tangent_boundaries
+                            .remove(&session_id)
+                            .map(|boundary| boundary.boundary_message_id)
+                            .or_else(|| {
+                                self.tangent_pending
+                                    .as_ref()
+                                    .filter(|(pending, _)| pending == &session_id)
+                                    .map(|(_, boundary)| boundary.clone())
+                            });
+                        if self.active_id.as_deref() == Some(session_id.as_str()) {
+                            self.clear_tangent_turn_anchor(&session_id);
+                            if let Some(boundary) = previous {
+                                self.truncate_tangent_blocks(&session_id, &boundary);
+                            }
+                            self.clear_tangent_sheet();
+                            self.rebuild_conversation_rows(&session_id, cx);
+                        }
+                    }
+                }
+                cx.notify();
             }
             EngineUpdate::SlashCommandFinished {
                 request_id,
@@ -3499,7 +4059,12 @@ impl VelaApp {
             .hover(|style| style.bg(Theme::default().elevated))
             .on_click(cx.listener(|app, _, _, cx| app.reload_interface(cx)))
             .child("Reload");
-        connection_recovery_element(self.connection, self.error.as_deref(), reload.into_any_element())
+        connection_recovery_element(
+            self.connection,
+            self.active_harness(),
+            self.error.as_deref(),
+            reload.into_any_element(),
+        )
     }
 
     fn bootstrap(&mut self, cx: &mut Context<Self>) {
@@ -3857,14 +4422,13 @@ impl VelaApp {
         self.panel_transcripts.insert(session, transcript_view::PanelTranscript {
             ui: std::mem::take(&mut self.transcript_ui),
             rows: self.transcript_rows.clone(),
-            blocks: self.blocks.clone(),
-            phase: self.phase,
             viewport: std::mem::take(&mut self.transcript_viewport),
             dirty: false,
         });
     }
 
     fn request_turn_anchor(&mut self, session: &str, text: &str) {
+        self.cancel_conversation_scroll_restore(session);
         let blocks = if self.active_id.as_deref() == Some(session) {
             self.blocks.clone()
         } else {
@@ -3880,38 +4444,6 @@ impl VelaApp {
             let row = format!("user:{message}");
             self.transcript_viewport.anchor_turn(&self.transcript_list, &row, px(24.));
         }
-    }
-
-    fn prepare_panel_conversation(
-        &mut self,
-        panel: &crate::panels::PanelState,
-    ) -> Arc<Vec<transcript_view::Row>> {
-        let state = self.panel_transcripts.entry(panel.session.clone()).or_default();
-        let changed = state.dirty || !Arc::ptr_eq(&state.blocks, &panel.blocks) || state.phase != panel.phase;
-        if changed {
-            state.ui.markdown.install(panel.markdown.clone());
-            state.rows = Arc::new(transcript_view::project(
-                &panel.blocks, panel.phase.is_active(), &panel.session, &state.ui,
-            ));
-            transcript_view::configure_selection_order(&mut state.ui, &state.rows);
-            state.blocks = panel.blocks.clone();
-            state.phase = panel.phase;
-            state.dirty = false;
-        }
-        let list = self.panel_tile_lists.entry(panel.session.clone())
-            .or_insert_with(|| ListState::new(0, ListAlignment::Top, px(240.)));
-        state.ui.markdown.set_viewport_width(list.viewport_bounds().size.width);
-        state.viewport.set_bottom_padding(list, px(0.));
-        if changed || list.item_count() != state.rows.len() || list.is_following_tail() != panel.stick {
-            state.viewport.sync(list,
-                state.rows.iter().map(transcript_view::Row::revision).collect(), panel.stick);
-        }
-        if panel.stick {
-            while let Some(message) = self.turn_anchors.take_match(&panel.session, &panel.blocks) {
-                state.viewport.anchor_turn(list, &format!("user:{message}"), px(24.));
-            }
-        }
-        state.rows.clone()
     }
 
     fn refresh_panel_snapshots(&mut self) {
@@ -3963,53 +4495,10 @@ impl VelaApp {
         self.open_session(session, cx);
     }
 
-    fn focus_panel(&mut self, session: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(focus) = self.panel_focuses.get(session).cloned() {
-            window.focus(&focus, cx);
-        }
-    }
-
     fn tile_text_and_caret(&self, session: &str, cx: &App) -> Option<(String, usize)> {
         let input = self.panel_inputs.get(session)?;
         let input = input.read(cx);
         Some((input.buffer.text().to_string(), input.buffer.caret()))
-    }
-
-    fn tile_slash_items(&self, session: &str) -> Vec<CommandOption> {
-        if !self.runtime_capabilities.commands {
-            return Vec::new();
-        }
-        let Some(state) = self.panel_composers.get(session) else {
-            return Vec::new();
-        };
-        if state.slash_dismissed {
-            return Vec::new();
-        }
-        let text = self
-            .panels
-            .entries()
-            .iter()
-            .find(|panel| panel.session == session)
-            .map(|panel| panel.composer.as_str())
-            .unwrap_or_default();
-        let Some(query) = text.strip_prefix('/') else {
-            return Vec::new();
-        };
-        if query.chars().any(char::is_whitespace) {
-            return Vec::new();
-        }
-        let query = query.to_lowercase();
-        self.command_catalog
-            .iter()
-            .filter(|item| {
-                item.name.to_lowercase().contains(&query)
-                    || item
-                        .description
-                        .as_deref()
-                        .is_some_and(|description| description.to_lowercase().contains(&query))
-            })
-            .cloned()
-            .collect()
     }
 
     fn update_tile_completions(&mut self, session: &str, cx: &mut Context<Self>) {
@@ -4095,749 +4584,6 @@ impl VelaApp {
         }
     }
 
-    fn attach_tile_files(
-        &mut self,
-        session: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.runtime_capabilities.attachments {
-            return;
-        }
-        let receiver = crate::platform_prompt::files(window, cx);
-        cx.spawn(async move |this, cx| {
-            let Some(paths) = receiver.await else {
-                return;
-            };
-            let _ = this.update(cx, |app, cx| {
-                if app.panels.contains(&session) {
-                    let state = app
-                        .panel_composers
-                        .entry(session)
-                        .or_default();
-                    attachments::stage(&mut state.attachments, paths);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn apply_tile_reference_selection(
-        &mut self,
-        session: &str,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some((at, rel)) = self.panel_composers.get(session).and_then(|state| {
-            let (_, at) = state.reference_pending?;
-            let rel = state.reference_files.get(index)?.clone();
-            Some((at, rel))
-        }) else {
-            return;
-        };
-        let Some((text, caret)) = self.tile_text_and_caret(session, cx) else {
-            return;
-        };
-        if at > caret || caret > text.len() {
-            return;
-        }
-        let token = format!("@{rel}");
-        let mut next = String::with_capacity(text.len() + token.len());
-        next.push_str(&text[..at]);
-        next.push_str(&token);
-        next.push_str(&text[caret..]);
-        let cursor = at + token.len();
-        let Some(input) = self.panel_inputs.get(session).cloned() else {
-            return;
-        };
-        input.update(cx, |input, cx| {
-            input.set_text(next.clone(), cx);
-            input.buffer.select(cursor, cursor);
-        });
-        let directory = self.workspace_directory();
-        let state = self
-            .panel_composers
-            .entry(session.to_owned())
-            .or_default();
-        attachments::attach_staged_reference(
-            &mut state.attachments,
-            std::path::PathBuf::from(directory).join(&rel),
-            &rel,
-            vela_opencode::PromptMention {
-                start: at,
-                end: at + token.len(),
-                text: token,
-            },
-        );
-        state.reference_files.clear();
-        state.reference_pending = None;
-        state.reference_selected = 0;
-        self.engine
-            .set_draft(session.to_owned(), next);
-        window.focus(&input.focus_handle(cx), cx);
-        cx.notify();
-    }
-
-    fn apply_tile_slash_argument(
-        &mut self,
-        session: &str,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(path) = self
-            .panel_composers
-            .get(session)
-            .and_then(|state| state.slash_arg_files.get(index).cloned())
-        else {
-            return;
-        };
-        let Some((text, caret)) = self.tile_text_and_caret(session, cx) else {
-            return;
-        };
-        let Some(trigger) = crate::slash_args::argument_at(&text, caret) else {
-            return;
-        };
-        let (next, cursor) =
-            crate::slash_args::insert_argument(&text, trigger.start, caret, &path);
-        let Some(input) = self.panel_inputs.get(session).cloned() else {
-            return;
-        };
-        input.update(cx, |input, cx| {
-            input.set_text(next.clone(), cx);
-            input.buffer.select(cursor, cursor);
-        });
-        if let Some(state) = self.panel_composers.get_mut(session) {
-            state.slash_arg_files.clear();
-            state.slash_arg_pending = None;
-            state.slash_arg_query.clear();
-            state.slash_arg_selected = 0;
-        }
-        self.engine
-            .set_draft(session.to_owned(), next);
-        window.focus(&input.focus_handle(cx), cx);
-        cx.notify();
-    }
-
-    fn apply_tile_slash_selection(
-        &mut self,
-        session: &str,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let items = self.tile_slash_items(session);
-        let Some(item) = items.get(index.min(items.len().saturating_sub(1))).cloned() else {
-            return;
-        };
-        let Some(input) = self.panel_inputs.get(session).cloned() else {
-            return;
-        };
-        let text = format!("/{}", item.name);
-        input.update(cx, |input, cx| input.set_text(text, cx));
-        self.send_tile_message(session.to_owned(), window, cx);
-    }
-
-    fn on_tile_composer_key(
-        &mut self,
-        session: &str,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(input) = self.panel_inputs.get(session).cloned() else {
-            return false;
-        };
-        if input.read(cx).buffer.marked.is_some() {
-            return false;
-        }
-        if event.keystroke.key == "escape" {
-            if self.agent_tui.menu.is_some() {
-                self.close_agent_panel_menu(cx);
-                return true;
-            }
-            if self.usage_open {
-                self.usage_open = false;
-                cx.notify();
-                return true;
-            }
-        }
-        let keystroke = &event.keystroke;
-        let plain = !keystroke.modifiers.platform
-            && !keystroke.modifiers.control
-            && !keystroke.modifiers.alt;
-        let references = self
-            .panel_composers
-            .get(session)
-            .map(|state| (state.reference_files.clone(), state.reference_selected))
-            .unwrap_or_default();
-        if !references.0.is_empty() && plain {
-            match keystroke.key.as_str() {
-                "up" => {
-                    if let Some(state) = self.panel_composers.get_mut(session) {
-                        state.reference_selected = state
-                            .reference_selected
-                            .checked_sub(1)
-                            .unwrap_or(references.0.len() - 1);
-                    }
-                    cx.notify();
-                    return true;
-                }
-                "down" => {
-                    if let Some(state) = self.panel_composers.get_mut(session) {
-                        state.reference_selected =
-                            (state.reference_selected + 1) % references.0.len();
-                    }
-                    cx.notify();
-                    return true;
-                }
-                "enter" | "tab" if !keystroke.modifiers.shift => {
-                    self.apply_tile_reference_selection(
-                        session,
-                        references.1,
-                        window,
-                        cx,
-                    );
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        let slash_items = self.tile_slash_items(session);
-        let has_arguments = self
-            .panel_composers
-            .get(session)
-            .is_some_and(|state| {
-                !state.slash_arg_files.is_empty() || state.slash_arg_pending.is_some()
-            });
-        if keystroke.key == "escape" && (!slash_items.is_empty() || has_arguments) {
-            let state = self
-                .panel_composers
-                .entry(session.to_owned())
-                .or_default();
-            state.slash_dismissed = true;
-            state.slash_arg_files.clear();
-            state.slash_arg_pending = None;
-            state.slash_arg_query.clear();
-            state.slash_arg_selected = 0;
-            cx.notify();
-            return true;
-        }
-        let arguments = self
-            .panel_composers
-            .get(session)
-            .map(|state| (state.slash_arg_files.clone(), state.slash_arg_selected))
-            .unwrap_or_default();
-        if !arguments.0.is_empty() && plain {
-            match keystroke.key.as_str() {
-                "up" => {
-                    if let Some(state) = self.panel_composers.get_mut(session) {
-                        state.slash_arg_selected = state
-                            .slash_arg_selected
-                            .checked_sub(1)
-                            .unwrap_or(arguments.0.len() - 1);
-                    }
-                    cx.notify();
-                    return true;
-                }
-                "down" => {
-                    if let Some(state) = self.panel_composers.get_mut(session) {
-                        state.slash_arg_selected =
-                            (state.slash_arg_selected + 1) % arguments.0.len();
-                    }
-                    cx.notify();
-                    return true;
-                }
-                "enter" | "tab" if !keystroke.modifiers.shift => {
-                    self.apply_tile_slash_argument(
-                        session,
-                        arguments.1,
-                        window,
-                        cx,
-                    );
-                    return true;
-                }
-                "escape" => {
-                    if let Some(state) = self.panel_composers.get_mut(session) {
-                        state.slash_arg_files.clear();
-                        state.slash_arg_pending = None;
-                        state.slash_arg_query.clear();
-                        state.slash_arg_selected = 0;
-                    }
-                    cx.notify();
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        if !slash_items.is_empty() && plain {
-            let selected = self
-                .panel_composers
-                .get(session)
-                .map(|state| state.slash_selected)
-                .unwrap_or_default();
-            match keystroke.key.as_str() {
-                "up" => {
-                    if let Some(state) = self.panel_composers.get_mut(session) {
-                        state.slash_selected =
-                            selected.checked_sub(1).unwrap_or(slash_items.len() - 1);
-                    }
-                    cx.notify();
-                    return true;
-                }
-                "down" => {
-                    if let Some(state) = self.panel_composers.get_mut(session) {
-                        state.slash_selected = (selected + 1) % slash_items.len();
-                    }
-                    cx.notify();
-                    return true;
-                }
-                "enter" | "tab" if !keystroke.modifiers.shift => {
-                    self.apply_tile_slash_selection(session, selected, window, cx);
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        if keystroke.key == "escape" {
-            let options_open = self
-                .panels
-                .entries()
-                .iter()
-                .find(|panel| panel.session == session)
-                .is_some_and(|panel| panel.composer_options_open);
-            if options_open {
-                self.panels.update(session, |panel| {
-                    panel.composer_options_open = false;
-                });
-                cx.notify();
-                return true;
-            }
-        }
-        if keystroke.key == "enter" && !keystroke.modifiers.shift {
-            self.send_tile_message(session.to_owned(), window, cx);
-            return true;
-        }
-        false
-    }
-
-    fn render_tile_composer_extras(
-        &mut self,
-        session: &str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = Theme::default();
-        let mut column = div().w_full().flex().flex_col().gap(px(3.));
-        let attachments = self
-            .panel_composers
-            .get(session)
-            .map(|state| state.attachments.clone())
-            .unwrap_or_default();
-        if !attachments.is_empty() {
-            let mut chips = div()
-                .id(SharedString::from(format!("panel-attachments-{session}")))
-                .debug_selector({
-                    let selector = format!("panel-attachments-{session}");
-                    move || selector.clone()
-                })
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .gap(px(3.));
-            for (index, attachment) in attachments.iter().enumerate() {
-                let remove_session = session.to_owned();
-                let remove_index = index;
-                chips = chips.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "panel-attachment-{session}-{index}"
-                        )))
-                        .debug_selector({
-                            let selector = format!("panel-attachment-{session}-{index}");
-                            move || selector.clone()
-                        })
-                        .max_w_full()
-                        .flex()
-                        .items_center()
-                        .gap(px(3.))
-                        .px(px(4.))
-                        .py(px(2.))
-                        .rounded(px(5.))
-                        .border_1()
-                        .border_color(theme.border_strong)
-                        .bg(theme.accent.opacity(0.07))
-                        .text_size(px(9.5))
-                        .text_color(theme.dim)
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .child(SharedString::from(attachment.name.clone())),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "panel-remove-attachment-{session}-{index}"
-                                )))
-                                .debug_selector({
-                                    let selector =
-                                        format!("panel-remove-attachment-{session}-{index}");
-                                    move || selector.clone()
-                                })
-                                .role(Role::Button)
-                                .aria_label(SharedString::from(format!(
-                                    "Remove {}",
-                                    attachment.name
-                                )))
-                                .px(px(2.))
-                                .text_size(px(12.))
-                                .text_color(theme.faint)
-                                .cursor_pointer()
-                                .hover(|style| style.text_color(theme.text))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    if let Some(state) =
-                                        app.panel_composers.get_mut(&remove_session)
-                                    {
-                                        state.attachments.remove(remove_index);
-                                    }
-                                    cx.notify();
-                                }))
-                                .child("×"),
-                        ),
-                );
-            }
-            column = column.child(chips);
-        }
-        let references = self
-            .panel_composers
-            .get(session)
-            .map(|state| (state.reference_files.clone(), state.reference_selected))
-            .unwrap_or_default();
-        if !references.0.is_empty() {
-            let selected = references.1.min(references.0.len().saturating_sub(1));
-            let mut menu = div()
-                .id(SharedString::from(format!("panel-reference-menu-{session}")))
-                .debug_selector({
-                    let selector = format!("panel-reference-menu-{session}");
-                    move || selector.clone()
-                })
-                .role(Role::Menu)
-                .aria_label("File references")
-                .w_full()
-                .max_h(px(180.))
-                .overflow_y_scroll()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(theme.border_strong)
-                .bg(theme.panel)
-                .p(px(3.))
-                .flex()
-                .flex_col()
-                .gap(px(1.));
-            for (index, path) in references.0.iter().enumerate() {
-                let path = path.clone();
-                let select_session = session.to_owned();
-                menu = menu.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "panel-reference-{session}-{index}"
-                        )))
-                        .debug_selector({
-                            let selector = format!("panel-reference-{session}-{index}");
-                            move || selector.clone()
-                        })
-                        .role(Role::MenuItem)
-                        .aria_label(SharedString::from(format!("@{path}")))
-                        .h(px(26.))
-                        .px(px(6.))
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .bg(if index == selected {
-                            theme.selected
-                        } else {
-                            theme::rgba(0, 0, 0, 0.)
-                        })
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme.inset))
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.apply_tile_reference_selection(
-                                &select_session,
-                                index,
-                                window,
-                                cx,
-                            );
-                        }))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .font_family("codicon")
-                                .text_size(px(12.))
-                                .text_color(theme.faint)
-                                .child(icon("ea7b")),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(10.5))
-                                .text_color(theme.text)
-                                .child(path),
-                        ),
-                );
-            }
-            column = column.child(menu);
-        }
-        let slash_items = self.tile_slash_items(session);
-        if !slash_items.is_empty() {
-            let selected = self
-                .panel_composers
-                .get(session)
-                .map(|state| state.slash_selected)
-                .unwrap_or_default()
-                .min(slash_items.len().saturating_sub(1));
-            let mut menu = div()
-                .id(SharedString::from(format!("panel-slash-menu-{session}")))
-                .debug_selector({
-                    let selector = format!("panel-slash-menu-{session}");
-                    move || selector.clone()
-                })
-                .role(Role::Menu)
-                .aria_label("Slash commands")
-                .w_full()
-                .max_h(px(180.))
-                .overflow_y_scroll()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(theme.border_strong)
-                .bg(theme.panel)
-                .p(px(3.))
-                .flex()
-                .flex_col()
-                .gap(px(1.));
-            for (index, item) in slash_items.iter().enumerate() {
-                let name = item.name.clone();
-                let description = item.description.clone().unwrap_or_default();
-                let select_session = session.to_owned();
-                menu = menu.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "panel-slash-{session}-{name}"
-                        )))
-                        .debug_selector({
-                            let selector = format!("panel-slash-{session}-{name}");
-                            move || selector.clone()
-                        })
-                        .role(Role::MenuItem)
-                        .aria_label(SharedString::from(format!("/{name}")))
-                        .h(px(27.))
-                        .px(px(6.))
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .bg(if index == selected {
-                            theme.selected
-                        } else {
-                            theme::rgba(0, 0, 0, 0.)
-                        })
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme.inset))
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.apply_tile_slash_selection(
-                                &select_session,
-                                index,
-                                window,
-                                cx,
-                            );
-                        }))
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.text)
-                                .child(format!("/{name}")),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(9.5))
-                                .text_color(theme.faint)
-                                .child(description),
-                        ),
-                );
-            }
-            column = column.child(menu);
-        }
-        let arguments = self
-            .panel_composers
-            .get(session)
-            .map(|state| (state.slash_arg_files.clone(), state.slash_arg_selected))
-            .unwrap_or_default();
-        if !arguments.0.is_empty() {
-            let selected = arguments.1.min(arguments.0.len().saturating_sub(1));
-            let mut menu = div()
-                .id(SharedString::from(format!(
-                    "panel-slash-arguments-{session}"
-                )))
-                .debug_selector({
-                    let selector = format!("panel-slash-arguments-{session}");
-                    move || selector.clone()
-                })
-                .role(Role::Menu)
-                .aria_label("Slash command arguments")
-                .w_full()
-                .max_h(px(180.))
-                .overflow_y_scroll()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(theme.border_strong)
-                .bg(theme.panel)
-                .p(px(3.))
-                .flex()
-                .flex_col()
-                .gap(px(1.))
-                .child(
-                    div()
-                        .px(px(6.))
-                        .py(px(2.))
-                        .text_size(px(9.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.faint)
-                        .child("FILE ARGUMENTS"),
-                );
-            for (index, path) in arguments.0.iter().enumerate() {
-                let path = path.clone();
-                let select_session = session.to_owned();
-                menu = menu.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "panel-slash-argument-{session}-{index}"
-                        )))
-                        .debug_selector({
-                            let selector = format!("panel-slash-argument-{session}-{index}");
-                            move || selector.clone()
-                        })
-                        .role(Role::MenuItem)
-                        .aria_label(path.clone())
-                        .aria_selected(index == selected)
-                        .h(px(26.))
-                        .px(px(6.))
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .bg(if index == selected {
-                            theme.selected
-                        } else {
-                            theme::rgba(0, 0, 0, 0.)
-                        })
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme.inset))
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.apply_tile_slash_argument(
-                                &select_session,
-                                index,
-                                window,
-                                cx,
-                            );
-                        }))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(10.5))
-                                .text_color(theme.text)
-                                .child(path),
-                        ),
-                );
-            }
-            column = column.child(menu);
-        }
-        column.into_any_element()
-    }
-
-    fn send_tile_message(&mut self, session: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(input) = self.panel_inputs.get(&session).cloned() else {
-            return;
-        };
-        let text = input.read(cx).buffer.text().trim().to_owned();
-        let mut state = self
-            .panel_composers
-            .remove(&session)
-            .unwrap_or_default();
-        let slash = prompt_command(&text, self.runtime_capabilities.commands);
-        let files = if slash.is_some() {
-            Vec::new()
-        } else {
-            attachments::prompt_files_from_staged(
-                &text,
-                std::mem::take(&mut state.attachments),
-            )
-        };
-        if text.is_empty() && files.is_empty() {
-            self.panel_composers.insert(session, state);
-            return;
-        }
-        let text = if text.is_empty() {
-            "Review the attached files.".to_owned()
-        } else {
-            text
-        };
-        if self.active_id.as_deref() != Some(session.as_str()) {
-            self.open_session(session.clone(), cx);
-        }
-        if let Some((name, args)) = slash {
-            self.file_request += 1;
-            let request = self.file_request;
-            self.slash_requests.insert(request, session.clone());
-            self.slash_command_names.insert(request, name.clone());
-            self.engine.run_slash_command(
-                request,
-                session.clone(),
-                name,
-                crate::slash_args::unescape_arguments(&args),
-            );
-        } else {
-            self.request_turn_anchor(&session, &text);
-            // Queue against the target panel's run, not the focused panel's:
-            // an idle inactive tile must send even while another tile works.
-            let busy = if self.active_id.as_deref() == Some(session.as_str()) {
-                self.phase.is_active()
-            } else {
-                self.panels
-                    .entries()
-                    .iter()
-                    .any(|panel| panel.session == session && panel.phase.is_active())
-            };
-            let delivery = busy.then_some(self.settings.follow_up_behavior);
-            if delivery == Some(vela_engine::message_queue::FollowUpBehavior::Queue) {
-                let preview = inbox::first_line(&text);
-                self.toasts.update(cx, |toasts, cx| {
-                    toasts.push(format!("Queued: {preview}"), false, cx)
-                });
-            }
-            self.engine
-                .prompt_with_behavior(session.clone(), text, files, delivery);
-        }
-        self.engine.set_draft(session.clone(), String::new());
-        input.update(cx, |input, cx| input.set_text(String::new(), cx));
-        self.panels.update(&session, |panel| panel.composer.clear());
-        if self.active_id.as_deref() == Some(session.as_str()) {
-            self.composer.clear();
-            self.composer_input
-                .update(cx, |input, cx| input.set_text(String::new(), cx));
-            self.stick = true;
-        }
-        window.focus(&input.focus_handle(cx), cx);
-        cx.notify();
-    }
-
     /// Source keys scroll memory by workspace, so sessions that share a
     /// directory restore the same distance-from-bottom.
     fn scroll_memory_key(&self, session: &str) -> String {
@@ -4884,6 +4630,11 @@ impl VelaApp {
             return;
         }
         let scope = self.document_scopes.get(&session).cloned();
+        // The close barrier below saves every dirty tab synchronously; drop
+        // this scope's timers so they cannot queue duplicate snapshots.
+        if let Some(scope) = &scope {
+            self.cancel_autosave_for_workspace(scope);
+        }
         let (dirty, conflict) = {
             let documents = self.documents.borrow();
             let dirty = scope
@@ -4931,27 +4682,6 @@ impl VelaApp {
         cx.notify();
     }
 
-    /// Source's `replacePanels` detaches every panel without tearing down its
-    /// backend, so old sessions remain jumpable from Recents.
-    fn dismiss_tile_composer_options(&mut self, cx: &mut Context<Self>) {
-        let sessions = self
-            .panels
-            .entries()
-            .iter()
-            .filter(|panel| panel.composer_options_open)
-            .map(|panel| panel.session.clone())
-            .collect::<Vec<_>>();
-        if sessions.is_empty() {
-            return;
-        }
-        for session in sessions {
-            self.panels.update(&session, |panel| {
-                panel.composer_options_open = false;
-            });
-        }
-        cx.notify();
-    }
-
     fn drop_hidden_agent_anchor(&mut self) {
         if let Some(anchor) = self.hidden_agent_anchor.take() {
             self.forget_panel_widgets(&anchor.session);
@@ -4978,6 +4708,7 @@ impl VelaApp {
     }
 
     fn detach_panels_for_replacement(&mut self, cx: &mut Context<Self>) {
+        self.flush_autosave(cx);
         self.save_active_panel_state(cx);
         self.drop_hidden_agent_anchor();
         let sessions = self
@@ -4995,6 +4726,7 @@ impl VelaApp {
     }
 
     fn detach_panels_except(&mut self, keep: &str, cx: &mut Context<Self>) {
+        self.flush_autosave(cx);
         self.save_active_panel_state(cx);
         self.drop_hidden_agent_anchor();
         let sessions = self
@@ -5016,6 +4748,7 @@ impl VelaApp {
     }
 
     fn finish_close_panel(&mut self, session: String, cx: &mut Context<Self>) {
+        self.flush_autosave(cx);
         self.clear_agent_menu_for(&session);
         let was_active = self.active_id.as_deref() == Some(session.as_str());
         if self.settings.compaction_baselines.remove(&session).is_some() {
@@ -5135,6 +4868,9 @@ impl VelaApp {
             self.panels.activate(&id);
             return;
         }
+        // A panel/session switch changes the active editor workspace. Write
+        // pending edits before the outgoing panel stops being current.
+        self.flush_autosave(cx);
         self.save_active_panel_state(cx);
         if !self.panels.contains(&id) {
             let state = crate::panels::PanelState::new(id.clone(), self.panel_title(&id));
@@ -5215,6 +4951,7 @@ impl VelaApp {
             self.validation_summary = None;
             self.validation_failed = false;
             self.validation_key = None;
+            self.sync_completion_paths(cx);
         }
         // Keep the last catalog and labels visible while the target session's
         // catalog reloads. Clearing them here makes the composer footer flash
@@ -5230,6 +4967,15 @@ impl VelaApp {
         self.preview_menu = None;
         self.retain_active_transcript();
         self.active_id = Some(id.clone());
+        // A boundary present when the session opens means the previous process
+        // quit mid-tangent. Show the sheet instead of silently filtering; the
+        // engine is finishing the revert in parallel and a successful
+        // `TangentChanged(None)` then closes it.
+        if self.tangent_boundaries.contains_key(&id) {
+            self.open_tangent_sheet(&id);
+        } else if self.tangent_session.as_deref() != Some(id.as_str()) {
+            self.clear_tangent_sheet();
+        }
         let retained = self.panel_transcripts.remove(&id);
         let retained_geometry = retained.is_some() && self.panel_tile_lists.contains_key(&id);
         if let Some(retained) = retained {
@@ -5303,8 +5049,11 @@ impl VelaApp {
             self.scroll_offsets.insert(id.clone(), panel.scroll);
             self.stick = panel.stick;
         }
+        let tangent_boundary = self.active_tangent_boundary_id(&id);
+        let tangent_split =
+            transcript_view::tangent_split(&self.blocks, tangent_boundary.as_deref());
         self.transcript_rows = Arc::new(transcript_view::project(
-            &self.blocks,
+            &self.blocks[..tangent_split],
             self.phase.is_active(),
             &id,
             &self.transcript_ui,
@@ -5433,8 +5182,11 @@ impl VelaApp {
             self.transcript_ui.markdown.install(presentation.markdown.clone());
             self.blocks = blocks;
             self.loading = false;
+            let tangent_boundary = self.active_tangent_boundary_id(&id);
+            let tangent_split =
+                transcript_view::tangent_split(&self.blocks, tangent_boundary.as_deref());
             self.transcript_rows = Arc::new(transcript_view::project(
-                &self.blocks,
+                &self.blocks[..tangent_split],
                 self.phase.is_active(),
                 &id,
                 &self.transcript_ui,
@@ -5994,6 +5746,29 @@ impl VelaApp {
             .unwrap_or_default()
     }
 
+    /// Move the placeholder draft's editor context onto the real session opened
+    /// for the same directory. The document scope carries every tab, group,
+    /// buffer, and autosave timer the user created before the session existed;
+    /// dropping it makes `active_document_key` fall back to `None` and collapses
+    /// the editor column into the conversation. Scope ownership follows the
+    /// context the user opened the file in, not the id of the session that
+    /// later replaces the draft.
+    fn adopt_draft_editor_scope(&mut self, draft: &str, session: &str) {
+        if draft == session {
+            return;
+        }
+        let Some(scope) = self.document_scopes.get(draft).cloned() else {
+            return;
+        };
+        self.document_scopes.insert(session.to_owned(), scope);
+        for owner in self.document_sessions.values_mut() {
+            if owner == draft {
+                *owner = session.to_owned();
+            }
+        }
+        self.document_scopes.remove(draft);
+    }
+
     fn active_document_key(&self) -> Option<DocumentKey> {
         self.documents
             .borrow()
@@ -6027,6 +5802,13 @@ impl VelaApp {
         let Some(id) = self.active_id.clone() else {
             return;
         };
+        // Opening targets only the focused group. A document a group already
+        // holds is revealed there instead of being copied into another group;
+        // only splitting deliberately displays one document twice.
+        let focused_group = self.active_editor_group(&key.workspace);
+        let holders = self.editor_group_holders(&key);
+        // Opening a tab makes it current; write the outgoing document first.
+        self.flush_autosave(cx);
         if !self.document_sessions.contains_key(&key.directory) {
             self.engine
                 .retain_editor_workspace(id.clone(), key.directory.clone());
@@ -6043,12 +5825,25 @@ impl VelaApp {
         self.file_error = None;
         self.file_request += 1;
         let request = self.file_request;
+        let protect = self.protected_group_documents(&key);
         if self
             .documents
             .borrow_mut()
-            .open(request, key.clone(), pinned)
+            .open_protecting(request, key.clone(), pinned, &protect)
         {
             self.engine.read_document(request, key.clone());
+        }
+        if let Some(owner) = holders
+            .contains(&focused_group)
+            .then_some(focused_group)
+            .or_else(|| holders.first().copied())
+        {
+            // Reveal the group that already holds the document.
+            if owner == 0 {
+                self.set_editor_group_main(&key.workspace, Some(key.clone()));
+            }
+            self.activate_editor_group(owner, Some(key), window, cx);
+            return;
         }
         let active_group = self.active_editor_group(&key.workspace);
         if active_group > 0 {
@@ -6063,21 +5858,24 @@ impl VelaApp {
                     *group = None;
                 }
             }
+            self.set_editor_group_main(&key.workspace, Some(key.clone()));
         }
-        self.editor_views.retain(|key, _| {
+        self.editor_views.retain(|view, _| {
             let documents = self.documents.borrow();
-            documents.get(key).is_some()
+            documents.get(&view.document).is_some()
                 || documents
-                    .tabs(&key.workspace)
+                    .tabs(&view.document.workspace)
                     .iter()
-                    .any(|tab| tab.key == *key)
+                    .any(|tab| tab.key == view.document)
         });
-        let editor = self.editor_view(key, cx);
-        window.focus(&editor.focus_handle(cx), cx);
+        self.focus_editor_view(active_group, key, window, cx);
         cx.notify();
     }
 
     fn dispatch_save(&self, request: FileRequest) {
+        #[cfg(test)]
+        self.save_dispatches
+            .set(self.save_dispatches.get().saturating_add(1));
         self.engine.write_document(request);
     }
 
@@ -6094,13 +5892,83 @@ impl VelaApp {
         }
     }
 
-    fn close_document(&mut self, key: DocumentKey, window: &mut Window, cx: &mut Context<Self>) {
+    /// Pick where focus goes after `group` lost its document: that group's
+    /// remaining selection, then the neighbouring group.
+    fn editor_group_close_fallback(
+        &self,
+        group: usize,
+        workspace: &str,
+    ) -> Option<(usize, Option<DocumentKey>)> {
+        if let Some(key) = self.editor_group_document(group, workspace) {
+            return Some((group, Some(key)));
+        }
+        let count = 1 + self.editor_group_layout(workspace).len();
+        let neighbour = if group > 0 { group - 1 } else { 1 };
+        if neighbour < count && neighbour != group {
+            return Some((neighbour, self.editor_group_document(neighbour, workspace)));
+        }
+        None
+    }
+
+    /// Close one group's copy of a document. The shared buffer (and any other
+    /// group displaying a split copy) stays open until the last copy closes.
+    fn close_document(
+        &mut self,
+        key: DocumentKey,
+        group: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self
             .documents
             .borrow()
             .get(&key)
             .is_some_and(|d| d.conflict.is_some())
         {
+            return;
+        }
+        let workspace = key.workspace.clone();
+        let holders = self.editor_group_holders(&key);
+        if !holders.contains(&group) {
+            return;
+        }
+        if holders.len() > 1 {
+            // Another group keeps the buffer alive: only this copy goes away,
+            // with its own caret/scroll/fold state.
+            self.editor_views
+                .remove(&EditorViewKey::new(group, key.clone()));
+            if group == 0 {
+                self.set_editor_group_main(&workspace, None);
+            } else if let Some(slot) = self
+                .editor_group_layout_mut(&workspace)
+                .get_mut(group.saturating_sub(1))
+            {
+                *slot = None;
+            }
+            self.retarget_editor_group_main(&workspace);
+            let target = holders
+                .iter()
+                .copied()
+                .find(|holder| *holder != group)
+                .and_then(|holder| {
+                    self.editor_group_document(holder, &workspace)
+                        .map(|key| (holder, key))
+                });
+            if group > 0 {
+                // A secondary group loses its only tab with that close, so it
+                // collapses rather than lingering empty.
+                self.remove_editor_group(group, &workspace, cx);
+            }
+            if let Some((holder, next)) = target {
+                let holder = if group > 0 && holder > group {
+                    holder - 1
+                } else {
+                    holder
+                };
+                let last = self.editor_group_layout(&workspace).len();
+                self.activate_editor_group(holder.min(last), Some(next), window, cx);
+            }
+            cx.notify();
             return;
         }
         if self.documents.borrow().get(&key).is_some_and(|d| d.dirty()) {
@@ -6112,22 +5980,44 @@ impl VelaApp {
             if key.workspace != self.document_workspace() {
                 return;
             }
+            // The immediate path below writes now; the debounced timer must
+            // not queue a second snapshot for the same buffer.
+            self.cancel_autosave(&key);
             self.close_after_save.insert(key.clone());
             let _ = self.save_document_key(key, session, cx);
         } else {
             self.documents.borrow_mut().close(&key);
-            self.editor_views.remove(&key);
+            self.remove_editor_views(&key);
             for group in self.editor_group_layout_mut(&key.workspace) {
                 if group.as_ref() == Some(&key) {
                     *group = None;
                 }
             }
+            if self
+                .editor_group_main
+                .get(&workspace)
+                .cloned()
+                .flatten()
+                .as_ref()
+                == Some(&key)
+            {
+                self.set_editor_group_main(&workspace, None);
+            }
+            self.retarget_editor_group_main(&workspace);
+            if group > 0 {
+                self.remove_editor_group(group, &workspace, cx);
+            }
             self.release_unused_document_workspaces();
-            if let Some(next) = self.active_document_key() {
-                let editor = self.editor_view(next, cx);
-                window.focus(&editor.focus_handle(cx), cx);
-            } else {
-                window.focus(&self.composer_focus, cx);
+            let active_group = self.active_editor_group(&workspace);
+            match self.editor_group_close_fallback(active_group, &workspace) {
+                Some((next_group, Some(next))) => {
+                    self.activate_editor_group(next_group, Some(next), window, cx);
+                }
+                Some((next_group, None)) => {
+                    self.set_active_editor_group(next_group, &workspace);
+                    window.focus(&self.composer_focus, cx);
+                }
+                None => window.focus(&self.composer_focus, cx),
             }
         }
         cx.notify();
@@ -6154,11 +6044,7 @@ impl VelaApp {
         } else {
             Vec::new()
         };
-        if let Some(editor) = self.editor_views.get(&key) {
-            editor.update(cx, |editor, cx| {
-                editor.set_validation_diagnostics(diagnostics, cx)
-            });
-        }
+        self.notify_validation_diagnostics(&key, diagnostics, cx);
         cx.notify();
     }
 
@@ -6201,11 +6087,7 @@ impl VelaApp {
         self.validation_markers_shown = false;
         self.validation_failed = false;
         self.validation_key = Some(key.clone());
-        if let Some(editor) = self.editor_views.get(&key) {
-            editor.update(cx, |editor, cx| {
-                editor.set_validation_diagnostics(Vec::new(), cx)
-            });
-        }
+        self.notify_validation_diagnostics(&key, Vec::new(), cx);
         match target {
             ValidationTarget::W3c => {
                 self.engine
@@ -6232,14 +6114,157 @@ impl VelaApp {
         cx.notify();
     }
 
-    fn save_editor(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.active_id.clone() else {
+    /// Resolve the session that owns a document's editor workspace. Saves stay
+    /// bound to the workspace lease even when another panel is focused.
+    fn autosave_session(&self, key: &DocumentKey) -> Option<String> {
+        self.document_sessions
+            .get(&key.directory)
+            .cloned()
+            .or_else(|| self.active_id.clone())
+    }
+
+    /// Arm the quiet-period timer for a newly edited document. A newer edit
+    /// replaces (and therefore cancels) the previous timer, so rapid typing
+    /// coalesces into a single write. Conflicts and clean buffers never arm.
+    fn schedule_autosave(&mut self, key: DocumentKey, cx: &mut Context<Self>) {
+        let Some(session) = self.autosave_session(&key) else {
             return;
         };
-        let Some(key) = self.active_document_key() else {
+        self.arm_autosave(key, session, cx);
+    }
+
+    fn arm_autosave(&mut self, key: DocumentKey, session: String, cx: &mut Context<Self>) {
+        let eligible = self
+            .documents
+            .borrow()
+            .get(&key)
+            .is_some_and(|document| document.dirty() && document.conflict.is_none());
+        if !eligible {
+            self.autosave.remove(&key);
+            return;
+        }
+        self.autosave_generation = self.autosave_generation.wrapping_add(1);
+        let generation = self.autosave_generation;
+        let scheduled = key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AUTOSAVE_IDLE).await;
+            let _ = this.update(cx, |app, cx| app.autosave_due(&scheduled, generation, cx));
+        });
+        let previous = self.autosave.insert(
+            key,
+            AutosaveTimer {
+                generation,
+                session,
+                task,
+            },
+        );
+        if let Some(previous) = previous {
+            drop(previous.task);
+        }
+    }
+
+    /// A timer woke up: ignore it if a newer edit replaced it or the document
+    /// became clean/conflicted meanwhile, otherwise write the current buffer.
+    fn autosave_due(&mut self, key: &DocumentKey, generation: u64, cx: &mut Context<Self>) {
+        let Some(slot) = self.autosave.get(key) else {
             return;
         };
-        let _ = self.save_document_key(key, id, cx);
+        if slot.generation != generation {
+            return;
+        }
+        let session = slot.session.clone();
+        self.autosave.remove(key);
+        self.autosave_document(key.clone(), session, cx);
+    }
+
+    /// Save one document if it still needs it. A write already in flight keeps
+    /// the edit pending (another quiet period later) instead of queueing a
+    /// duplicate snapshot behind it.
+    fn autosave_document(
+        &mut self,
+        key: DocumentKey,
+        session: String,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self
+            .documents
+            .borrow()
+            .get(&key)
+            .map(|document| (document.dirty(), document.conflict.is_some()));
+        let Some((dirty, conflict)) = state else {
+            return;
+        };
+        if !dirty || conflict {
+            return;
+        }
+        if self.documents.borrow().is_saving(&key)
+            || self.documents.borrow().relocation_contains(&key)
+        {
+            self.arm_autosave(key, session, cx);
+            return;
+        }
+        let _ = self.save_document_key(key, session, cx);
+    }
+
+    /// Write every pending edit now. Navigation and quit call this before the
+    /// active document, session, panel or workspace changes so a timer never
+    /// gets a chance to lose an edit.
+    fn flush_autosave(&mut self, cx: &mut Context<Self>) {
+        if self.autosave.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.autosave);
+        for (key, slot) in pending {
+            drop(slot.task);
+            self.autosave_document(key, slot.session, cx);
+        }
+    }
+
+    fn cancel_autosave(&mut self, key: &DocumentKey) {
+        self.autosave.remove(key);
+    }
+
+    /// Panel/workspace closes save their dirty tabs through the existing
+    /// immediate path; drop their timers so a later wakeup cannot queue a
+    /// second write for the same buffer.
+    fn cancel_autosave_for_workspace(&mut self, workspace: &str) {
+        self.autosave.retain(|key, _| key.workspace != workspace);
+    }
+
+    /// Flatten the explorer entries the app already knows into workspace-relative
+    /// paths for editor completion. Directories keep their `is_dir` flag.
+    fn explorer_workspace_paths(&self) -> Vec<crate::completion::WorkspacePath> {
+        let mut paths = Vec::new();
+        let mut pending: Vec<&[vela_engine::files::FileEntry]> = vec![&self.files];
+        while let Some(entries) = pending.pop() {
+            for entry in entries {
+                paths.push(crate::completion::WorkspacePath::new(
+                    entry.rel.clone(),
+                    entry.is_dir,
+                ));
+                if entry.is_dir
+                    && let Some(children) = self.children.get(&entry.rel)
+                {
+                    pending.push(children);
+                }
+            }
+        }
+        paths
+    }
+
+    fn sync_completion_paths(&mut self, cx: &mut Context<Self>) {
+        let workspace = self.document_workspace();
+        let paths = self.explorer_workspace_paths();
+        let editors = self
+            .editor_views
+            .iter()
+            .filter(|(view, _)| view.document.workspace == workspace)
+            .map(|(_, editor)| editor.clone())
+            .collect::<Vec<_>>();
+        for editor in editors {
+            let paths = paths.clone();
+            editor.update(cx, |editor, cx| editor.set_workspace_paths(paths, cx));
+        }
     }
 
     fn new_editor_view(
@@ -6249,9 +6274,15 @@ impl VelaApp {
     ) -> gpui::Entity<CodeEditor> {
         let documents = self.documents.clone();
         let view_key = key.clone();
+        let paths = self.explorer_workspace_paths();
         let editor = cx.new(|cx| CodeEditor::new(view_key, documents, cx));
-        cx.subscribe(&editor, |_, _, _: &Edited, cx| cx.notify())
-            .detach();
+        editor.update(cx, |editor, cx| editor.set_workspace_paths(paths, cx));
+        cx.subscribe(&editor, |this, editor, _: &Edited, cx| {
+            let key = editor.read(cx).key.clone();
+            this.schedule_autosave(key, cx);
+            cx.notify();
+        })
+        .detach();
         cx.subscribe(&editor, |this, editor, _: &SaveRequested, cx| {
             let key = editor.read(cx).key.clone();
             if key.workspace != this.document_workspace() {
@@ -6288,23 +6319,155 @@ impl VelaApp {
             return;
         }
         self.open_document_tab(key.clone(), false, window, cx);
-        if let Some(editor) = self.editor_views.get(&key) {
-            editor.update(cx, |editor, cx| editor.select_offset(offset, cx));
-            window.focus(&editor.focus_handle(cx), cx);
-        }
+        let group = self.editor_view_group(&key);
+        let editor = self.focus_editor_view(group, key, window, cx);
+        editor.update(cx, |editor, cx| editor.select_offset(offset, cx));
         cx.notify();
+    }
+
+    /// Registry key for one group's view of a document.
+    fn editor_view_key(&self, group: usize, key: DocumentKey) -> EditorViewKey {
+        EditorViewKey::new(group, key)
+    }
+
+    /// Every group's view of `key`. Closing or invalidating a document must
+    /// reach all of them, not just the active pane's.
+    fn editor_views_for(&self, key: &DocumentKey) -> Vec<gpui::Entity<CodeEditor>> {
+        self.editor_views
+            .iter()
+            .filter(|(view, _)| view.document == *key)
+            .map(|(_, editor)| editor.clone())
+            .collect()
+    }
+
+    fn notify_editor_views(&self, key: &DocumentKey, cx: &mut Context<Self>) {
+        for editor in self.editor_views_for(key) {
+            editor.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    fn notify_validation_diagnostics(
+        &self,
+        key: &DocumentKey,
+        diagnostics: Vec<crate::diagnostics::Diagnostic>,
+        cx: &mut Context<Self>,
+    ) {
+        for editor in self.editor_views_for(key) {
+            editor.update(cx, |editor, cx| {
+                editor.set_validation_diagnostics(diagnostics.clone(), cx)
+            });
+        }
+    }
+
+    fn remove_editor_views(&mut self, key: &DocumentKey) {
+        self.editor_views
+            .retain(|view, _| view.document != *key);
+    }
+
+    /// A document rename/relocation must keep every group's view attached to
+    /// the same buffer, still keyed by that group.
+    fn remap_editor_views(
+        &mut self,
+        old: &DocumentKey,
+        new: &DocumentKey,
+        cx: &mut Context<Self>,
+    ) {
+        let views = self
+            .editor_views
+            .iter()
+            .filter(|(view, _)| view.document == *old)
+            .map(|(view, editor)| (view.group, editor.clone()))
+            .collect::<Vec<_>>();
+        for (group, editor) in views {
+            self.editor_views.remove(&EditorViewKey::new(group, old.clone()));
+            editor.update(cx, |editor, cx| {
+                editor.key = new.clone();
+                cx.notify();
+            });
+            self.editor_views
+                .insert(EditorViewKey::new(group, new.clone()), editor);
+        }
+        if let Some((pending, offset)) = self.pending_editor_jump.as_mut()
+            && pending == old
+        {
+            *pending = new.clone();
+            let _ = offset;
+        }
+    }
+
+    /// Removing a secondary group shifts every later group down one slot.
+    /// Move their view entities with the layout so closing a group cannot
+    /// throw away a surviving pane's scroll, folds, or caret.
+    fn shift_editor_group_views(
+        &mut self,
+        workspace: &str,
+        removed_group: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let mut moved = Vec::new();
+        self.editor_views.retain(|view, editor| {
+            if view.document.workspace != workspace {
+                return true;
+            }
+            if view.group == removed_group {
+                return false;
+            }
+            if view.group > removed_group {
+                moved.push((view.group, view.document.clone(), editor.clone()));
+                return false;
+            }
+            true
+        });
+        for (group, document, editor) in moved {
+            editor.update(cx, |_, cx| cx.notify());
+            self.editor_views
+                .insert(EditorViewKey::new(group - 1, document), editor);
+        }
+    }
+
+    /// The group whose view should receive document-wide actions (jump,
+    /// conflict focus, validation): the active group when it holds the
+    /// document, otherwise the first holder.
+    fn editor_view_group(&self, key: &DocumentKey) -> usize {
+        let active = self.active_editor_group(&key.workspace);
+        let holders = self.editor_group_holders(key);
+        if holders.contains(&active) {
+            active
+        } else {
+            holders.first().copied().unwrap_or(active)
+        }
+    }
+
+    fn focus_editor_view(
+        &mut self,
+        group: usize,
+        key: DocumentKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Entity<CodeEditor> {
+        let editor = self.editor_view(group, key, cx);
+        // Put this pane's caret back on the shared buffer before the OS sends
+        // it keystrokes; a different group may have painted last.
+        editor.update(cx, |editor, _| editor.restore_view_selection());
+        window.focus(&editor.focus_handle(cx), cx);
+        editor
     }
 
     fn editor_view(
         &mut self,
+        group: usize,
         key: DocumentKey,
         cx: &mut Context<Self>,
     ) -> gpui::Entity<CodeEditor> {
-        if let Some(view) = self.editor_views.get(&key) {
+        let view_key = self.editor_view_key(group, key.clone());
+        if let Some(view) = self.editor_views.get(&view_key) {
             return view.clone();
         }
-        let editor = self.new_editor_view(key.clone(), cx);
-        self.editor_views.insert(key, editor.clone());
+        let editor = self.new_editor_view(key, cx);
+        // App panes may show one document in two groups, so they always keep
+        // their caret/selection per view; the buffer still owns the text.
+        editor.update(cx, |editor, _| editor.set_per_view_selection(true));
+        self.editor_views.insert(view_key, editor.clone());
         editor
     }
 
@@ -6334,13 +6497,203 @@ impl VelaApp {
             .as_ref()
             .map(|key| key.workspace.clone())
             .unwrap_or_else(|| self.document_workspace());
+        if key
+            .as_ref()
+            .is_some_and(|key| self.active_document_key().as_ref() != Some(key))
+        {
+            // Focusing another group's document changes the current buffer.
+            self.flush_autosave(cx);
+        }
+        let previous = self.active_editor_group(&workspace);
         self.set_active_editor_group(index, &workspace);
+        if index == 0
+            && let Some(key) = key.as_ref()
+        {
+            // Clicking the primary group or one of its tabs selects that
+            // document for group 0.
+            self.set_editor_group_main(&workspace, Some(key.clone()));
+        }
+        if previous != index {
+            self.begin_focus_flash(index, &workspace, cx);
+        }
         if let Some(key) = key {
             self.documents.borrow_mut().activate(&key);
-            let editor = self.editor_view(key, cx);
-            window.focus(&editor.focus_handle(cx), cx);
+            self.focus_editor_view(index, key, window, cx);
         }
         cx.notify();
+    }
+
+    /// The document a group currently displays. Group 0 keeps its own
+    /// selection because the globally active document may belong to another
+    /// group.
+    fn editor_group_document(&self, index: usize, workspace: &str) -> Option<DocumentKey> {
+        if index == 0 {
+            self.editor_group_main_document(workspace)
+        } else {
+            self.editor_group_layout(workspace)
+                .get(index.saturating_sub(1))
+                .cloned()
+                .flatten()
+        }
+    }
+
+    /// Group 0's selection. It may also be assigned to a secondary group when
+    /// the user split that document, but otherwise it is a primary-group tab.
+    fn editor_group_main_document(&self, workspace: &str) -> Option<DocumentKey> {
+        let assigned = self.assigned_editor_group_tabs(workspace);
+        let documents = self.documents.borrow();
+        let is_open = |key: &DocumentKey| {
+            documents
+                .tabs(workspace)
+                .iter()
+                .any(|tab| tab.key == *key)
+        };
+        if let Some(key) = self
+            .editor_group_main
+            .get(workspace)
+            .cloned()
+            .flatten()
+            && is_open(&key)
+        {
+            return Some(key);
+        }
+        if let Some(active) = documents.active_key(workspace).cloned()
+            && !assigned.contains(&active)
+        {
+            return Some(active);
+        }
+        documents
+            .tabs(workspace)
+            .iter()
+            .map(|tab| tab.key.clone())
+            .find(|key| !assigned.contains(key))
+    }
+
+    fn set_editor_group_main(&mut self, workspace: &str, key: Option<DocumentKey>) {
+        self.editor_group_main
+            .insert(workspace.to_owned(), key);
+    }
+
+    /// Replace group 0's selection after its document moved away, closed, or
+    /// became stale. A document assigned to another group is never selected
+    /// unless it is an intentional split copy.
+    fn retarget_editor_group_main(&mut self, workspace: &str) {
+        let assigned = self.assigned_editor_group_tabs(workspace);
+        let open = self
+            .documents
+            .borrow()
+            .tabs(workspace)
+            .iter()
+            .map(|tab| tab.key.clone())
+            .collect::<Vec<_>>();
+        let current = self.editor_group_main.get(workspace).cloned().flatten();
+        if let Some(current) = current.as_ref()
+            && open.contains(current)
+        {
+            return;
+        }
+        let fallback = open
+            .iter()
+            .find(|key| !assigned.contains(*key))
+            .cloned();
+        self.set_editor_group_main(workspace, fallback);
+    }
+
+    /// Documents displayed by a group other than the focused one. A preview
+    /// opened in the focused group must never evict one of these: that removed
+    /// the file from the other pane entirely.
+    fn protected_group_documents(&self, key: &DocumentKey) -> Vec<DocumentKey> {
+        let focused = self.active_editor_group(&key.workspace);
+        let count = 1 + self.editor_group_layout(&key.workspace).len();
+        (0..count)
+            .filter(|group| *group != focused)
+            .filter_map(|group| self.editor_group_document(group, &key.workspace))
+            .filter(|held| held != key)
+            .collect()
+    }
+
+    /// Every group that currently holds `key`. A split copy means a document
+    /// can be held by more than one group.
+    fn editor_group_holders(&self, key: &DocumentKey) -> Vec<usize> {
+        let mut holders = Vec::new();
+        if self
+            .editor_group_main_document(&key.workspace)
+            .as_ref()
+            == Some(key)
+        {
+            holders.push(0);
+        }
+        for (index, group) in self.editor_group_layout(&key.workspace).iter().enumerate() {
+            if group.as_ref() == Some(key) {
+                holders.push(index + 1);
+            }
+        }
+        holders
+    }
+
+    fn begin_focus_flash(&mut self, index: usize, workspace: &str, cx: &mut Context<Self>) {
+        if cx.reduce_motion() {
+            self.focus_flash.remove(workspace);
+            return;
+        }
+        self.focus_flash_generation = self.focus_flash_generation.wrapping_add(1);
+        let generation = self.focus_flash_generation;
+        let started = cx.background_executor().now();
+        self.focus_flash.insert(
+            workspace.to_owned(),
+            FocusFlash {
+                index,
+                started,
+                generation,
+            },
+        );
+        let flash_workspace = workspace.to_owned();
+        self.focus_flash_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(FOCUS_FLASH_FRAME).await;
+                let keep_running = this
+                    .update(cx, |app, cx| {
+                        let Some(flash) = app.focus_flash.get(&flash_workspace).copied() else {
+                            return false;
+                        };
+                        if flash.generation != generation {
+                            return false;
+                        }
+                        let elapsed = cx
+                            .background_executor()
+                            .now()
+                            .saturating_duration_since(flash.started);
+                        if crate::editor_groups::focus_flash_opacity(elapsed).is_none() {
+                            app.focus_flash.remove(&flash_workspace);
+                            cx.notify();
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn editor_group_focus_flash(&self, index: usize, workspace: &str, cx: &Context<Self>) -> f32 {
+        if cx.reduce_motion() {
+            return 0.;
+        }
+        let Some(flash) = self.focus_flash.get(workspace) else {
+            return 0.;
+        };
+        if flash.index != index {
+            return 0.;
+        }
+        let elapsed = cx
+            .background_executor()
+            .now()
+            .saturating_duration_since(flash.started);
+        crate::editor_groups::focus_flash_opacity(elapsed).unwrap_or(0.)
     }
 
     fn editor_group_layout(&self, workspace: &str) -> &[Option<DocumentKey>] {
@@ -6362,8 +6715,9 @@ impl VelaApp {
             .collect()
     }
 
-    /// Add a group after the active pane, targeting the next tab that is not
-    /// already visible. The group may start empty when every tab is displayed.
+    /// Split the focused group. The new group shows a copy of the document the
+    /// user is looking at, so both panes stay in sync through the shared
+    /// buffer. Splitting an empty group leaves the new group empty.
     fn add_editor_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.document_workspace();
         if 1 + self.editor_group_layout(&workspace).len()
@@ -6371,24 +6725,13 @@ impl VelaApp {
         {
             return;
         }
-        let tabs = self
-            .documents
-            .borrow()
-            .tabs(&workspace)
-            .iter()
-            .map(|tab| tab.key.clone())
-            .collect::<Vec<_>>();
-        let active = self.active_document_key();
-        let assigned = self.assigned_editor_group_tabs(&workspace);
-        let next = crate::editor_groups::next_group_document(active.as_ref(), &tabs, &assigned);
-        if let Some(key) = next.clone() {
-            let editor = self.editor_view(key, cx);
-            window.focus(&editor.focus_handle(cx), cx);
-        }
-        self.editor_group_layout_mut(&workspace).push(next);
-        let index = 1 + self.editor_group_layout(&workspace).len() - 1;
-        self.set_active_editor_group(index, &workspace);
-        cx.notify();
+        self.flush_autosave(cx);
+        let active = self.active_editor_group(&workspace);
+        let focused = self.editor_group_document(active, &workspace);
+        self.editor_group_layout_mut(&workspace)
+            .push(focused.clone());
+        let index = self.editor_group_layout(&workspace).len();
+        self.activate_editor_group(index, focused, window, cx);
     }
 
     fn move_document_to_editor_group(
@@ -6412,6 +6755,8 @@ impl VelaApp {
         if !tabs.contains(&key) {
             return;
         }
+        // Moving a tab can change which document the pane shows.
+        self.flush_autosave(cx);
         if index > 0 {
             let Some(target) = index.checked_sub(1) else {
                 return;
@@ -6420,64 +6765,114 @@ impl VelaApp {
             if target >= layout.len() || layout[target].as_ref() == Some(&key) {
                 return;
             }
-            if self.active_document_key().as_ref() == Some(&key) {
-                let assigned = self.assigned_editor_group_tabs(&workspace);
-                let Some(next) = tabs
-                    .iter()
-                    .find(|tab| **tab != key && !assigned.contains(*tab))
-                    .or_else(|| tabs.iter().find(|tab| **tab != key))
-                    .cloned()
-                else {
-                    return;
-                };
-                self.documents.borrow_mut().activate(&next);
-            }
+        }
+        // Dragging is a move, not a split: group 0's selection leaves with the
+        // document, and another primary tab takes its place.
+        if self
+            .editor_group_main
+            .get(&workspace)
+            .cloned()
+            .flatten()
+            .as_ref()
+            == Some(&key)
+        {
+            self.set_editor_group_main(&workspace, None);
         }
         if !assign_editor_group_tab(self.editor_group_layout_mut(&workspace), &key, index) {
             return;
         }
         if index == 0 {
-            self.documents.borrow_mut().activate(&key);
+            self.set_editor_group_main(&workspace, Some(key.clone()));
         }
-        let editor = self.editor_view(key, cx);
-        window.focus(&editor.focus_handle(cx), cx);
+        self.retarget_editor_group_main(&workspace);
+        self.activate_editor_group(index, Some(key), window, cx);
+    }
+
+    /// Remove a secondary group (collapsing it) without touching the shared
+    /// document buffers.
+    fn remove_editor_group(&mut self, group: usize, workspace: &str, cx: &mut Context<Self>) {
+        if group == 0 || group > self.editor_group_layout(workspace).len() {
+            return;
+        }
+        let removed = self
+            .editor_group_layout_mut(workspace)
+            .remove(group - 1);
+        self.shift_editor_group_views(workspace, group, cx);
+        let active = self.active_editor_group(workspace);
+        let next = if active == group {
+            group - 1
+        } else if active > group {
+            active - 1
+        } else {
+            active
+        };
+        self.editor_tab_drag_target = None;
+        if let Some(key) = removed
+            && self.editor_group_main_document(workspace).is_none()
+        {
+            self.set_editor_group_main(workspace, Some(key));
+        }
+        self.retarget_editor_group_main(workspace);
+        self.set_active_editor_group(next, workspace);
+    }
+
+    fn close_editor_group(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_autosave(cx);
+        let workspace = self.document_workspace();
+        if index >= self.editor_group_layout(&workspace).len() {
+            return;
+        }
+        let removed = self.editor_group_layout_mut(&workspace).remove(index);
+        let group = index + 1;
+        self.shift_editor_group_views(&workspace, group, cx);
+        let active = self.active_editor_group(&workspace);
+        let next = if active == group {
+            0
+        } else if active > group {
+            active - 1
+        } else {
+            active
+        };
+        self.editor_group_drag = None;
+        self.editor_tab_drag_target = None;
+        // A document that only this group held returns to group 0's strip.
+        if let Some(key) = removed
+            && self.editor_group_main_document(&workspace).is_none()
+        {
+            self.set_editor_group_main(&workspace, Some(key));
+        }
+        self.retarget_editor_group_main(&workspace);
+        self.set_active_editor_group(next, &workspace);
+        if let Some(key) = self.editor_group_document(next, &workspace) {
+            self.documents.borrow_mut().activate(&key);
+            // The removed group's entity kept keyboard focus; send it to the
+            // surviving pane so typing cannot edit a hidden buffer.
+            self.focus_editor_view(next, key, window, cx);
+        } else {
+            window.focus(&self.composer_focus, cx);
+        }
+        if next != active {
+            self.begin_focus_flash(next, &workspace, cx);
+        }
         cx.notify();
     }
 
-    fn close_editor_group(&mut self, index: usize, cx: &mut Context<Self>) {
-        let workspace = self.document_workspace();
-        let groups = self.editor_group_layout_mut(&workspace);
-        if index < groups.len() {
-            groups.remove(index);
-            let group = index + 1;
-            let active = self.active_editor_group(&workspace);
-            let next = if active == group {
-                0
-            } else if active > group {
-                active - 1
-            } else {
-                active
-            };
-            self.set_active_editor_group(next, &workspace);
-            self.editor_group_drag = None;
-            cx.notify();
-        }
-    }
-
     fn close_last_editor_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_autosave(cx);
         let workspace = self.document_workspace();
-        if self
-            .editor_group_layout_mut(&workspace)
-            .pop()
-            .is_some()
-        {
-            self.set_active_editor_group(0, &workspace);
+        let removed_group = 1 + self.editor_group_layout(&workspace).len();
+        if let Some(removed) = self.editor_group_layout_mut(&workspace).pop() {
+            self.shift_editor_group_views(&workspace, removed_group, cx);
             self.editor_group_drag = None;
-            if let Some(key) = self.active_document_key() {
-                let editor = self.editor_view(key, cx);
-                window.focus(&editor.focus_handle(cx), cx);
+            self.editor_tab_drag_target = None;
+            if let Some(key) = removed
+                && self.editor_group_main_document(&workspace).is_none()
+            {
+                self.set_editor_group_main(&workspace, Some(key));
             }
-            cx.notify();
+            self.retarget_editor_group_main(&workspace);
+            let key = self.editor_group_main_document(&workspace);
+            self.activate_editor_group(0, key, window, cx);
         }
     }
 
@@ -6485,9 +6880,6 @@ impl VelaApp {
     /// limit. Empty groups remain so group identity and layout stay stable.
     fn reconcile_editor_groups(&mut self) {
         let workspace = self.document_workspace();
-        if self.editor_group_layout(&workspace).is_empty() {
-            return;
-        }
         let open = self
             .documents
             .borrow()
@@ -6496,6 +6888,8 @@ impl VelaApp {
             .map(|tab| tab.key.clone())
             .collect::<Vec<_>>();
         let groups = self.editor_group_layout_mut(&workspace);
+        let had_groups = !groups.is_empty();
+        let before_count = groups.len();
         for group in groups.iter_mut() {
             if let Some(key) = group
                 && !open.iter().any(|open| open == key)
@@ -6504,7 +6898,27 @@ impl VelaApp {
             }
         }
         groups.truncate(crate::editor_groups::MAX_EDITOR_GROUPS - 1);
-        let empty = groups.is_empty();
+        let after_count = groups.len();
+        if after_count < before_count {
+            // The truncated groups (after_count + 1 and up) no longer exist.
+            self.editor_views.retain(|view, _| {
+                view.document.workspace != workspace || view.group <= after_count
+            });
+        }
+        if had_groups {
+            // A split copy may stay assigned while group 0 still selects it;
+            // otherwise fall back to a primary tab.
+            let main_open = self
+                .editor_group_main
+                .get(&workspace)
+                .cloned()
+                .flatten()
+                .is_some_and(|key| open.contains(&key));
+            if !main_open {
+                self.retarget_editor_group_main(&workspace);
+            }
+        }
+        let empty = self.editor_group_layout(&workspace).is_empty();
         if self.editor_group_drag.is_some() && empty {
             self.editor_group_drag = None;
         }
@@ -7322,6 +7736,7 @@ impl VelaApp {
         let downloads_focus = self.browser_downloads_focus.clone();
         let downloads_panel = downloads_visible.then(|| self.render_browser_downloads(cx));
         div()
+            .debug_selector(|| "browser-surface".into())
             .flex_1()
             .min_h_0()
             .w_full()
@@ -7822,10 +8237,72 @@ impl VelaApp {
         self.settings.shell = match shell {
             UiShell::Default => "default",
             UiShell::Classic => "classic",
+            UiShell::Aurora => "aurora",
         }
         .into();
+        theme::set_shell(theme_shell(shell));
+        if shell == UiShell::Aurora {
+            self.session_projects_open = true;
+        }
         self.persist_preferences(cx);
         cx.notify();
+    }
+
+    fn is_aurora_shell(&self) -> bool {
+        self.ui_shell == UiShell::Aurora
+    }
+
+    /// Aurora is edge-to-edge with no titlebar. While the sidebar covers the
+    /// window's top-left, its header reserves the native traffic lights; once
+    /// it is hidden the main surface reaches the corner and owes the same
+    /// inset so the controls never sit on the editor's breadcrumb or tabs.
+    fn aurora_main_left_inset(&self) -> f32 {
+        if self.is_aurora_shell() && !self.sidebar_open && !self.settings_open {
+            AURORA_TRAFFIC_LIGHT_INSET
+        } else {
+            0.
+        }
+    }
+
+    /// The dock buttons swap the left panel's view; they are not open/close
+    /// toggles. The separate left toggle still owns panel visibility and
+    /// reopening preserves the last selected view.
+    fn aurora_toggle_dock(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        self.sidebar_open = true;
+        if self.sidebar_tab == tab {
+            self.sidebar_tab = SidebarTab::Sessions;
+        } else {
+            self.sidebar_tab = tab;
+            if tab == SidebarTab::Files {
+                self.refresh_files(cx);
+            } else if tab == SidebarTab::Changes {
+                self.refresh_changes(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Apply a color theme without touching the selected interface.
+    fn apply_appearance(&mut self, appearance_id: &str, cx: &mut Context<Self>) {
+        let profile = vela_core::appearance::profile(appearance_id);
+        self.settings.appearance = profile.id.clone();
+        theme::set_appearance(&profile.id);
+        crate::platform_menu::sync_appearance(Theme::default().dark);
+        self.persist_preferences(cx);
+        cx.notify();
+    }
+
+    /// Native traffic lights follow the active shell. GPUI exposes the setter
+    /// only on the window, so this is idempotent and runs once per shell swap.
+    fn sync_window_traffic_lights(&mut self, window: &mut Window) {
+        if self.traffic_shell == Some(self.ui_shell) {
+            return;
+        }
+        // The window is edge-to-edge, so the native controls keep the Codex
+        // titlebar position and the sidebar header reserves room for them.
+        window.set_traffic_light_position(point(px(16.), px(15.)));
+        self.traffic_shell = Some(self.ui_shell);
     }
 
     fn toggle_changes(&mut self, cx: &mut Context<Self>) {
@@ -7863,6 +8340,7 @@ impl VelaApp {
         self.ensure_changes_view(cx);
         if let Some(review) = self.change_reviews.get(&self.document_workspace()) {
             return div()
+                .debug_selector(|| "changes-page".into())
                 .size_full()
                 .min_h_0()
                 .min_w_0()
@@ -7871,6 +8349,7 @@ impl VelaApp {
         }
         div()
             .size_full()
+            .bg(Theme::default().editor)
             .flex()
             .items_center()
             .justify_center()
@@ -7987,6 +8466,7 @@ impl VelaApp {
 
     fn render_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
         match self.picker {
+            Some(PickerKind::Root) => self.render_root_picker(cx),
             Some(PickerKind::Strength) => self.render_strength_picker(cx),
             Some(PickerKind::Agent) => self.render_agent_picker(cx),
             Some(PickerKind::Model) => self.render_model_picker(cx),
@@ -7994,12 +8474,248 @@ impl VelaApp {
         }
     }
 
-    fn restore_hidden_agent_anchor(&mut self) {
+    /// Open the combined model/effort popover on its root page. Both composer
+    /// toolbar buttons route here; `origin` is the button focus returns to.
+    fn open_root_picker(&mut self, origin: PickerKind, cx: &mut Context<Self>) {
+        self.picker = Some(PickerKind::Root);
+        self.picker_origin = origin.toolbar_anchor();
+        self.picker_cursor = None;
+        self.picker_focus_search = false;
+        self.picker_reveal_cursor = false;
+        self.picker_anchors.pending = Some(PickerKind::Root);
+        self.ensure_catalog();
+        cx.notify();
+    }
+
+    fn toggle_root_picker(&mut self, origin: PickerKind, cx: &mut Context<Self>) {
+        let origin = origin.toolbar_anchor();
+        if self.picker.is_some() && self.picker_origin == origin {
+            self.dismiss_picker(cx);
+        } else {
+            self.open_root_picker(origin, cx);
+        }
+    }
+
+    /// Close the popover and hand focus back to the surviving toolbar control.
+    fn dismiss_picker(&mut self, cx: &mut Context<Self>) {
+        self.picker = None;
+        self.picker_cursor = None;
+        self.picker_focus_search = false;
+        self.picker_reveal_cursor = false;
+        self.picker_anchors.pending = Some(self.picker_origin.toolbar_anchor());
+        cx.notify();
+    }
+
+    /// Escape: subpages return to the root menu, root (and the standalone agent
+    /// page) close.
+    fn picker_escape(&mut self, cx: &mut Context<Self>) {
+        match self.picker {
+            Some(kind) if kind.is_subpage() => {
+                self.picker = Some(PickerKind::Root);
+                self.picker_cursor = None;
+                self.picker_focus_search = false;
+                self.picker_reveal_cursor = false;
+                self.picker_anchors.pending = Some(PickerKind::Root);
+                cx.notify();
+            }
+            Some(_) => self.dismiss_picker(cx),
+            None => {}
+        }
+    }
+
+    fn open_model_page(&mut self, cx: &mut Context<Self>) {
+        self.picker = Some(PickerKind::Model);
+        self.picker_cursor = None;
+        self.picker_focus_search = true;
+        self.picker_reveal_cursor = false;
+        self.model_menu_settings = false;
+        self.picker_anchors.pending = Some(PickerKind::Model);
+        self.model_picker_scroll
+            .native_handle()
+            .set_offset(point(px(0.), px(0.)));
+        self.ensure_catalog();
+        cx.notify();
+    }
+
+    fn open_effort_page(&mut self, cx: &mut Context<Self>) {
+        let has_variants = self
+            .selected_model
+            .as_ref()
+            .is_some_and(|model| !model.variants.is_empty());
+        if !has_variants {
+            // Nothing to list: keep the root page rather than unmounting the
+            // focused page and leaving focus on a removed control.
+            cx.notify();
+            return;
+        }
+        self.picker = Some(PickerKind::Strength);
+        self.picker_cursor = None;
+        self.picker_focus_search = false;
+        self.picker_reveal_cursor = false;
+        self.picker_anchors.pending = Some(PickerKind::Strength);
+        self.strength_scroll
+            .native_handle()
+            .set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    /// Selecting a model in the popover returns to the root menu so effort can
+    /// be adjusted without reopening the popover.
+    fn choose_model_from_picker(&mut self, model: ModelInfo, cx: &mut Context<Self>) {
+        self.choose_model(model, cx);
+        self.picker = Some(PickerKind::Root);
+        self.picker_cursor = None;
+        self.picker_focus_search = false;
+        self.picker_reveal_cursor = false;
+        self.picker_anchors.pending = Some(PickerKind::Root);
+        cx.notify();
+    }
+
+    /// Rows the keyboard cursor can land on for the open page.
+    fn picker_row_count(&self) -> usize {
+        match self.picker {
+            Some(PickerKind::Root) => 2,
+            Some(PickerKind::Model) => self.model_page_rows().len(),
+            Some(PickerKind::Strength) => self
+                .selected_model
+                .as_ref()
+                .filter(|model| !model.variants.is_empty())
+                .map_or(0, |model| 1 + model.variants.len()),
+            _ => 0,
+        }
+    }
+
+    fn picker_selected_row(&self) -> Option<usize> {
+        match self.picker {
+            Some(PickerKind::Root) => Some(0),
+            Some(PickerKind::Model) => {
+                let selected = self.selected_model.as_ref()?;
+                self.model_page_rows().iter().position(|model| {
+                    model.id == selected.id && model.provider_id == selected.provider_id
+                })
+            }
+            Some(PickerKind::Strength) => {
+                let model = self.selected_model.as_ref()?;
+                Some(
+                    model
+                        .variant
+                        .as_ref()
+                        .and_then(|variant| model.variants.iter().position(|item| item == variant))
+                        .map_or(0, |index| index + 1),
+                )
+            }
+            _ => None,
+        }
+    }
+
+    fn activate_picker_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        match self.picker {
+            Some(PickerKind::Root) => {
+                if row == 0 {
+                    self.open_model_page(cx);
+                } else {
+                    self.open_effort_page(cx);
+                }
+            }
+            Some(PickerKind::Model) => {
+                if let Some(model) = self.model_page_rows().get(row).cloned() {
+                    self.choose_model_from_picker(model, cx);
+                }
+            }
+            Some(PickerKind::Strength) => {
+                let Some(mut model) = self
+                    .selected_model
+                    .clone()
+                    .filter(|model| !model.variants.is_empty())
+                else {
+                    return;
+                };
+                let variant = if row == 0 {
+                    None
+                } else {
+                    match model.variants.get(row - 1).cloned() {
+                        Some(variant) => Some(variant),
+                        None => return,
+                    }
+                };
+                model.variant = variant;
+                self.choose_strength(model, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// Committed arrow/Enter handling for the popover pages. Runs in the capture
+    /// phase so a focused search field cannot swallow navigation keys.
+    fn navigate_picker(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let key = event.keystroke.key.as_str();
+        if !matches!(key, "up" | "down" | "enter") {
+            return false;
+        }
+        if event.keystroke.modifiers.platform
+            || event.keystroke.modifiers.control
+            || event.keystroke.modifiers.alt
+        {
+            return false;
+        }
+        if !matches!(
+            self.picker,
+            Some(PickerKind::Root) | Some(PickerKind::Model) | Some(PickerKind::Strength)
+        ) {
+            return false;
+        }
+        let count = self.picker_row_count();
+        if key == "enter" {
+            let row = self.picker_cursor.or_else(|| self.picker_selected_row());
+            if let Some(row) = row.filter(|row| *row < count) {
+                self.activate_picker_row(row, cx);
+            }
+            return true;
+        }
+        if count == 0 {
+            return true;
+        }
+        let current = self
+            .picker_cursor
+            .or_else(|| self.picker_selected_row())
+            .unwrap_or(0)
+            .min(count - 1);
+        let next = if key == "down" {
+            (current + 1).min(count - 1)
+        } else {
+            current.saturating_sub(1)
+        };
+        self.picker_cursor = Some(next);
+        self.picker_reveal_cursor = true;
+        cx.notify();
+        true
+    }
+
+    /// Request the catalog the first time a page that lists models opens.
+    fn ensure_catalog(&mut self) {
+        if !self.models.is_empty() {
+            return;
+        }
+        if let Some(session) = self.active_id.clone() {
+            self.engine.load_catalog(session);
+        } else {
+            let directory = std::env::current_dir()
+                .ok()
+                .map(|directory| directory.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !directory.is_empty() {
+                self.engine.load_catalog_for_directory(directory);
+            }
+        }
+    }
+
+    fn restore_hidden_agent_anchor(&mut self, cx: &mut Context<Self>) {
         let Some(state) = self.hidden_agent_anchor.take() else {
             return;
         };
         let session = state.session.clone();
         if !self.panels.contains(&session) && self.panels.open(state).is_ok() {
+            self.flush_autosave(cx);
             self.panels.activate(&session);
             self.active_id = Some(session);
         }
@@ -8007,6 +8723,7 @@ impl VelaApp {
     }
 
     fn toggle_agent_panel(&mut self, cx: &mut Context<Self>) {
+        self.flush_autosave(cx);
         if !self.agent_mode {
             self.agent_panel_open = !self.agent_panel_open;
             cx.notify();
@@ -8035,15 +8752,14 @@ impl VelaApp {
             }
         } else {
             self.agent_panel_open = true;
-            self.restore_hidden_agent_anchor();
-            self.panels.even_widths();
-        }
+            self.restore_hidden_agent_anchor(cx);
+            }
         cx.notify();
     }
 
     fn toggle_agent_mode(&mut self, cx: &mut Context<Self>) {
         if self.agent_mode {
-            self.restore_hidden_agent_anchor();
+            self.restore_hidden_agent_anchor(cx);
         }
         let keep = self
             .active_id
@@ -8057,8 +8773,7 @@ impl VelaApp {
             if let Some(keep) = keep {
                 self.detach_panels_except(&keep, cx);
             }
-            self.panels.even_widths();
-        } else {
+            } else {
             self.sidebar_before_agent_mode = Some(self.sidebar_open);
             self.agent_mode = true;
             self.agent_panel_open = true;
@@ -8066,8 +8781,7 @@ impl VelaApp {
             if let Some(keep) = keep {
                 self.detach_panels_except(&keep, cx);
             }
-            self.panels.even_widths();
-        }
+            }
         cx.notify();
     }
 
@@ -8081,36 +8795,8 @@ impl VelaApp {
         cx.notify();
     }
 
-    fn leave_agent_mode_for_manual_adjustment(&mut self, cx: &mut Context<Self>) {
-        if !self.agent_mode {
-            return;
-        }
-        self.agent_mode = false;
-        self.sidebar_before_agent_mode = None;
-        let keep = self
-            .active_id
-            .clone()
-            .or_else(|| self.panels.active().map(|panel| panel.session.clone()));
-        if let Some(keep) = keep {
-            self.detach_panels_except(&keep, cx);
-        }
-        cx.notify();
-    }
-
     fn choose_workspace(&mut self, cx: &mut Context<Self>) {
         self.workspace_open_adds = false;
-        self.choose_workspace_dialog(false, cx);
-    }
-
-    fn occupied_panel_slots(&self) -> usize {
-        self.panels.len() + usize::from(self.hidden_agent_anchor.is_some())
-    }
-
-    fn add_workspace_panel(&mut self, cx: &mut Context<Self>) {
-        if self.occupied_panel_slots() >= 8 {
-            return;
-        }
-        self.workspace_open_adds = true;
         self.choose_workspace_dialog(false, cx);
     }
 
@@ -8326,7 +9012,14 @@ impl VelaApp {
         if text.is_empty() {
             text = "Review the attached files.".into();
         }
-        if let Some((name, args)) = prompt_command(&text, self.runtime_capabilities.commands) {
+        let known = prompt_command(&text, self.runtime_capabilities.commands).filter(|(name, _)| {
+            // A pasted absolute path also starts with `/`. Only route names the
+            // runtime actually advertises; anything else is prompt text, not a
+            // command the runtime will 404 on.
+            self.command_catalog.is_empty()
+                || vela_opencode::commands::contains_command(&self.command_catalog, name)
+        });
+        if let Some((name, args)) = known {
             self.file_request += 1;
             let request = self.file_request;
             self.slash_requests.insert(request, id.clone());
@@ -8571,6 +9264,7 @@ impl VelaApp {
         let terminal_active = self.tray.open;
         let mut rail = div()
             .id("activity-rail")
+            .debug_selector(|| "activity-rail".into())
             .role(Role::Navigation)
             .aria_label("Workspace views")
             .w(px(if self.is_default_shell() { RAIL_WIDTH } else { 44.2 }))
@@ -8655,6 +9349,879 @@ impl VelaApp {
         .into_any_element()
     }
 
+    /// The aurora shell: an edge-to-edge window split into the independently
+    /// painted 226px sidebar and a conversation column whose composer is the
+    /// only dock. It composes the retained session/composer logic instead of
+    /// forking the application.
+    fn render_aurora_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        #[cfg(test)]
+        self.aurora_cluster_renders.set(0);
+        let theme = Theme::default();
+        let settings_open = self.settings_open;
+        let sidebar = if settings_open {
+            div()
+                .debug_selector(|| "aurora-settings-sidebar".into())
+                .w(px(AURORA_SIDEBAR_WIDTH))
+                .h_full()
+                .flex_shrink_0()
+                .bg(theme.aurora.sidebar)
+                .overflow_hidden()
+                .child(self.render_settings_nav(cx))
+                .into_any_element()
+        } else if self.sidebar_open {
+            self.render_aurora_sidebar(cx)
+        } else {
+            div().into_any_element()
+        };
+        let main = if settings_open {
+            self.render_settings(window, cx)
+        } else {
+            self.render_aurora_main(window, cx)
+        };
+        // Edge-to-edge: the window is the panel. No backdrop, inset, outer
+        // radius or border remains in this shell.
+        let panel = div()
+            .debug_selector(|| "aurora-panel".into())
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(theme.aurora.panel)
+            .overflow_hidden()
+            .flex()
+            // The Codex shell drags the window from its titlebar layer. Aurora
+            // has no titlebar, so this full-width strip under both headers is
+            // the equivalent drag surface; every control paints above it.
+            .child(
+                div()
+                    .id("aurora-drag-region")
+                    .debug_selector(|| "aurora-drag-region".into())
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .w_full()
+                    .h(px(AURORA_HEADER_HEIGHT))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|app, _, window, cx| {
+                            let _ = &app;
+                            #[cfg(test)]
+                            app.aurora_drag_begins
+                                .set(app.aurora_drag_begins.get() + 1);
+                            window.start_window_move();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    // AppKit's performWindowDragWithEvent: moves but does not
+                    // zoom on double-click, so mirror a titlebar double-click.
+                    .on_click(|event, window, _| {
+                        if event.click_count() >= 2 {
+                            window.zoom_window();
+                        }
+                    }),
+            )
+            .child(sidebar)
+            .child(main)
+            .child(
+                div()
+                    .absolute()
+                    .top(px(AURORA_HEADER_HEIGHT))
+                    .left(px(AURORA_SIDEBAR_WIDTH))
+                    .right(px(0.))
+                    .child(self.render_connection_recovery(cx)),
+            )
+            .when(!settings_open, |panel| {
+                panel.child(
+                    div()
+                        .debug_selector(|| "aurora-left-controls".into())
+                        .absolute()
+                        .top(px(0.))
+                        .left(px(0.))
+                        .h(px(AURORA_HEADER_HEIGHT))
+                        .pl(px(AURORA_TRAFFIC_LIGHT_INSET))
+                        .flex()
+                        .items_center()
+                        .gap(px(AURORA_TOP_RIGHT_GAP))
+                        .child(
+                            div()
+                                .id("aurora-sidebar-toggle")
+                                .debug_selector(|| "aurora-sidebar-toggle".into())
+                                .role(Role::Button)
+                                .aria_label(if self.sidebar_open {
+                                    "Hide left panel"
+                                } else {
+                                    "Show left panel"
+                                })
+                                .size(px(AURORA_TOP_RIGHT_ICON))
+                                .flex_shrink_0()
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_color(theme.dim)
+                                .hover(|style| style.bg(theme.aurora.hover).text_color(theme.text))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_sidebar_from_titlebar(cx)
+                                }))
+                                .child(
+                                    div()
+                                        .debug_selector(|| "aurora-sidebar-toggle-glyph".into())
+                                        .w(px(14.))
+                                        .h(px(14.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(crate::icons::inherited_glyph(
+                                            if self.sidebar_open {
+                                                "panel-left"
+                                            } else {
+                                                "panel-left-dashed"
+                                            },
+                                            14.,
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("aurora-files")
+                                .debug_selector(|| "aurora-files".into())
+                                .role(Role::Button)
+                                .aria_label(if self.sidebar_tab == SidebarTab::Files {
+                                    "Show sessions"
+                                } else {
+                                    "Show files"
+                                })
+                                .aria_toggled(if self.sidebar_tab == SidebarTab::Files {
+                                    gpui::Toggled::True
+                                } else {
+                                    gpui::Toggled::False
+                                })
+                                .size(px(AURORA_TOP_RIGHT_ICON))
+                                .flex_shrink_0()
+                                .rounded(px(4.))
+                                .when(self.sidebar_tab == SidebarTab::Files, |button| {
+                                    button.bg(theme.aurora.hover)
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_color(if self.sidebar_tab == SidebarTab::Files {
+                                    theme.accent
+                                } else {
+                                    theme.dim
+                                })
+                                .hover(|style| style.bg(theme.aurora.hover).text_color(theme.text))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.aurora_toggle_dock(SidebarTab::Files, cx)
+                                }))
+                                .child(
+                                    div()
+                                        .debug_selector(|| "aurora-files-glyph".into())
+                                        .w(px(14.))
+                                        .h(px(14.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(crate::icons::inherited_glyph("file", 14.)),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .when(!settings_open, |panel| {
+                panel.child(self.render_aurora_top_right(cx))
+            });
+        panel.into_any_element()
+    }
+
+    fn render_aurora_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::default();
+        let session_list = self.render_session_rows(
+            self.filtered_sessions.clone(),
+            self.session_list.clone(),
+            session_sidebar::SessionBulkScope::Recents,
+            cx,
+        );
+        let projects = self.render_workspaces(cx);
+        let connection_state = (!self.connection.eq(&ConnectionState::Ready))
+            .then(|| self.render_session_connection_state(cx));
+        let runtime = match self.active_harness() {
+            Harness::OpenCode => "OpenCode",
+            Harness::DeepSeek => "DeepSeek",
+        };
+        let sidebar = div()
+            .debug_selector(|| "aurora-sidebar".into())
+            .w(px(AURORA_SIDEBAR_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .bg(theme.aurora.sidebar)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            // The native traffic lights sit above this strip at the standard
+            // titlebar inset; the header reserves their row.
+            .child(
+                div()
+                    .debug_selector(|| "aurora-sidebar-header".into())
+                    .h(px(AURORA_HEADER_HEIGHT))
+                    .flex_shrink_0()
+                    .pr(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(
+                        div()
+                            .id("aurora-new-session")
+                            .debug_selector(|| "aurora-new-session".into())
+                            .role(Role::Button)
+                            .aria_label("New thread")
+                            .size(px(AURORA_TOP_RIGHT_ICON))
+                            .flex_shrink_0()
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(14.))
+                            .line_height(px(16.))
+                            .text_color(theme.faint)
+                            .hover(|style| style.bg(theme.aurora.hover).text_color(theme.text))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.choose_workspace(cx)))
+                            .child("+"),
+                    ),
+            )
+            .child(match self.sidebar_tab {
+                SidebarTab::Sessions => div()
+                    .debug_selector(|| "aurora-sessions-view".into())
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_aurora_search(cx))
+                    .child(self.render_aurora_nav(cx))
+                    .child(
+                        div()
+                            .mt(px(11.))
+                            .flex_shrink_0()
+                            .when(self.session_projects_open, |section| section.child(projects))
+                            .into_any_element(),
+                    )
+                    .child(
+                        div()
+                            .mt(px(14.))
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .debug_selector(|| "aurora-recents-header".into())
+                                    .pl(px(16.))
+                                    .pr(px(8.))
+                                    .pb(px(4.))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.faint)
+                                    .child("Recent"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .px(px(8.))
+                                    .flex()
+                                    .flex_col()
+                                    .when(
+                                        self.session_recents_open
+                                            && !self.filtered_sessions.is_empty(),
+                                        |body| body.child(session_list),
+                                    ),
+                            ),
+                    )
+                    .into_any_element(),
+                SidebarTab::Files => div()
+                    .debug_selector(|| "aurora-files-view".into())
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .debug_selector(|| "aurora-files-header".into())
+                            .h(px(30.))
+                            .mx(px(8.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.faint)
+                            .child("Files")
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .id("aurora-back-to-sessions")
+                                    .debug_selector(|| "aurora-back-to-sessions".into())
+                                    .role(Role::Button)
+                                    .aria_label("Show sessions")
+                                    .size(px(AURORA_TOP_RIGHT_ICON))
+                                    .flex_shrink_0()
+                                    .rounded(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .font_family("codicon")
+                                    .text_size(px(13.))
+                                    .text_color(theme.faint)
+                                    .hover(|style| {
+                                        style.bg(theme.aurora.hover).text_color(theme.text)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sidebar_tab = SidebarTab::Sessions;
+                                        cx.notify();
+                                    }))
+                                    .child(icon("eac7")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .px(px(2.))
+                            .child(self.render_files_body(cx)),
+                    )
+                    .into_any_element(),
+                SidebarTab::Changes => div()
+                    .debug_selector(|| "aurora-changes-view".into())
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(30.))
+                            .mx(px(8.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.faint)
+                            .child("Changes"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .px(px(2.))
+                            .child(self.render_changes_body(cx)),
+                    )
+                    .into_any_element(),
+            })
+            .when_some(connection_state, |sidebar, state| sidebar.child(state))
+            .child(
+                div()
+                    .debug_selector(|| "aurora-sidebar-footer".into())
+                    .h(px(37.))
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(theme.aurora.edge)
+                    .pl(px(9.))
+                    .pr(px(11.))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .child(
+                        div()
+                            .size(px(18.))
+                            .flex_shrink_0()
+                            .rounded(px(99.))
+                            .border_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(9.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.dim)
+                            .child("V"),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "aurora-brand-runtime".into())
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .child(SharedString::from(format!("Vela · {runtime}"))),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("aurora-settings")
+                            .debug_selector(|| "aurora-settings".into())
+                            .role(Role::Button)
+                            .aria_label("Appearance and settings")
+                            .size(px(18.))
+                            .flex_shrink_0()
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(13.))
+                            .text_color(theme.faint)
+                            .hover(|style| style.bg(theme.aurora.hover).text_color(theme.text))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_section = SettingsSection::Appearance;
+                                this.settings_scroll = crate::scroll::AutoScrollHandle::default();
+                                this.settings_open = true;
+                                cx.notify();
+                            }))
+                            .child("✦"),
+                    ),
+            );
+        sidebar.into_any_element()
+    }
+
+    fn render_aurora_search(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::default();
+        self.session_search_input.update(cx, |input, _| {
+            input.set_placeholder("Search");
+        });
+        div()
+            .debug_selector(|| "aurora-search".into())
+            .mx(px(8.))
+            .h(px(AURORA_SEARCH_HEIGHT))
+            .flex_shrink_0()
+            .rounded(px(7.))
+            .bg(theme.aurora.search)
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .pl(px(8.))
+            .pr(px(8.))
+            .cursor_text()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                window.focus(&this.session_search_input.focus_handle(cx), cx);
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family("codicon")
+                    .text_size(px(12.))
+                    .text_color(theme.faint)
+                    .child(icon("ea6d")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(12.))
+                    .text_color(theme.text)
+                    .child(self.session_search_input.clone()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(9.5))
+                    .text_color(theme.faint)
+                    .child("⌘K"),
+            )
+            .into_any_element()
+    }
+
+    fn render_aurora_nav(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::default();
+        let row = |id: &'static str,
+                   debug: &'static str,
+                   glyph: &'static str,
+                   label: &'static str,
+                   action: fn(&mut Self, &mut Context<Self>)| {
+            div()
+                .id(id)
+                .debug_selector(move || debug.to_owned())
+                .role(Role::Button)
+                .aria_label(label)
+                .h(px(AURORA_NAV_ROW_HEIGHT))
+                .flex_shrink_0()
+                .mx(px(8.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .cursor_pointer()
+                .text_size(px(13.))
+                .text_color(theme.dim)
+                .hover(|style| style.bg(theme.aurora.hover).text_color(theme.text))
+                .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family("codicon")
+                        .text_size(px(13.))
+                        .text_color(theme.faint)
+                        .child(icon(glyph)),
+                )
+                .child(label)
+                .into_any_element()
+        };
+        div()
+            .debug_selector(|| "aurora-nav".into())
+            .mt(px(10.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .child(row(
+                "aurora-new-thread",
+                "aurora-new-thread",
+                "ec84",
+                "New thread",
+                |app, cx| app.choose_workspace(cx),
+            ))
+            .child(row(
+                "aurora-active-agents",
+                "aurora-active-agents",
+                "eac7",
+                "Active agents",
+                |app, cx| {
+                    app.settings_open = false;
+                    app.sidebar_open = true;
+                    app.switch_sidebar(SidebarTab::Sessions, cx);
+                },
+            ))
+            .child(row(
+                "aurora-pull-requests",
+                "aurora-pull-requests",
+                "eae1",
+                "Pull requests",
+                |app, cx| app.aurora_toggle_dock(SidebarTab::Changes, cx),
+            ))
+            .into_any_element()
+    }
+
+    fn render_aurora_top_right(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        #[cfg(test)]
+        self.aurora_cluster_renders
+            .set(self.aurora_cluster_renders.get() + 1);
+        let theme = Theme::default();
+        let button = |id: &'static str,
+                      label: &'static str,
+                      active: bool,
+                      child: AnyElement,
+                      action: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            div()
+                .id(id)
+                .debug_selector(move || id.to_owned())
+                .role(Role::Button)
+                .aria_label(label)
+                .aria_toggled(if active {
+                    gpui::Toggled::True
+                } else {
+                    gpui::Toggled::False
+                })
+                .size(px(AURORA_TOP_RIGHT_ICON))
+                .flex_shrink_0()
+                .rounded(px(4.))
+                .when(active, |button| button.bg(theme.aurora.hover))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(if active { theme.text } else { theme.faint })
+                .hover(|style| style.bg(theme.aurora.hover).text_color(theme.text))
+                // The header drag layer sits behind this pill; a click belongs
+                // to the control, not a window move (the Codex tabs do the
+                // same).
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
+                .child(child)
+                .into_any_element()
+        };
+        let glyph = |selector: &'static str, code: &'static str| {
+            aurora_cluster_glyph(
+                selector,
+                div()
+                    .font_family("codicon")
+                    .text_size(px(AURORA_TOP_RIGHT_GLYPH))
+                    .line_height(px(AURORA_TOP_RIGHT_GLYPH))
+                    .child(icon(code))
+                    .into_any_element(),
+            )
+        };
+        // One coherent cluster, left to right: changes, terminal, browser,
+        // settings, agent panel. 20px hit areas, 12px glyphs, a 4px gap
+        // between pills (24px pitch), 8px inset from the window's right edge.
+        div()
+            .debug_selector(|| "aurora-top-right".into())
+            .absolute()
+            .top(px(AURORA_TOP_RIGHT_TOP))
+            .right(px(AURORA_TOP_RIGHT_INSET))
+            .flex()
+            .items_center()
+            .gap(px(AURORA_TOP_RIGHT_GAP))
+            .child(button(
+                "aurora-changes",
+                if self.sidebar_tab == SidebarTab::Changes {
+                    "Show chats"
+                } else {
+                    "Show changes"
+                },
+                self.sidebar_tab == SidebarTab::Changes,
+                glyph("aurora-changes-glyph", "eae1"),
+                |app, _, cx| app.aurora_toggle_dock(SidebarTab::Changes, cx),
+            ))
+            .child(button(
+                "aurora-terminal",
+                "Terminal",
+                self.tray.open,
+                glyph("aurora-terminal-glyph", "ea85"),
+                |app, window, cx| app.toggle_terminal(window, cx),
+            ))
+            .child(button(
+                "aurora-browser",
+                "Browser",
+                self.browser_open,
+                glyph("aurora-browser-glyph", "eb01"),
+                |app, window, cx| app.new_browser_tab(window, cx),
+            ))
+            .child(button(
+                "aurora-settings-button",
+                "Settings",
+                false,
+                glyph("aurora-settings-glyph", "eb51"),
+                |app, _, cx| {
+                    app.settings_section = SettingsSection::Appearance;
+                    app.settings_scroll = crate::scroll::AutoScrollHandle::default();
+                    app.settings_open = true;
+                    cx.notify();
+                },
+            ))
+            .child(button(
+                "aurora-agent-panel",
+                if self.agent_panel_open {
+                    "Hide agent panel"
+                } else {
+                    "Show agent panel"
+                },
+                self.agent_panel_open,
+                aurora_cluster_glyph(
+                    "aurora-agent-panel-glyph",
+                    crate::icons::inherited_glyph(
+                        if self.agent_panel_open {
+                            "panel-right"
+                        } else {
+                            "panel-right-dashed"
+                        },
+                        AURORA_TOP_RIGHT_GLYPH,
+                    ),
+                ),
+                |app, _, cx| app.toggle_agent_panel(cx),
+            ))
+            .into_any_element()
+    }
+
+    fn render_aurora_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::default();
+        // Every workspace owner renders through the same stack: the surface
+        // (conversation, editor, browser, changes or empty) first, then the
+        // terminal tray when it is open. This mirrors the Codex shell and keeps
+        // the dock alive outside the editor-only path.
+        let content = if self.editor_owns_workspace() {
+            let surface = self.render_editor_surface(window, cx);
+            let editor = div()
+                .debug_selector(|| "aurora-editor".into())
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(div().flex_1().min_h_0().w_full().child(surface))
+                .into_any_element();
+            // The agent panel is reachable beside an open editor through the
+            // same `panel-right` toggle the Codex titlebar uses.
+            if self.agent_panel_open && !self.agent_mode {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .flex()
+                    .child(editor)
+                    .child(self.render_agent_panel(window, cx))
+                    .into_any_element()
+            } else {
+                editor
+            }
+        } else if self.active_id.is_some() || self.agent_panel_open {
+            // The conversation column is the main workspace; hiding the agent
+            // panel must not blank a selected session's conversation.
+            self.render_aurora_conversation(window, cx)
+        } else {
+            div().flex_1().min_h_0().w_full().into_any_element()
+        };
+        let terminal = if self.tray.open {
+            self.render_terminal(window, cx)
+        } else {
+            div().into_any_element()
+        };
+        div()
+            .debug_selector(|| "aurora-main".into())
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .bg(theme.aurora.panel)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .child(content),
+            )
+            .child(terminal)
+            .child(self.render_picker(cx))
+            .into_any_element()
+    }
+
+    fn render_aurora_conversation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // The greeting is the empty-conversation state even when a session is
+        // selected or still loading; only real transcript work replaces it.
+        let has_timeline = !self.blocks.is_empty() || self.phase.is_active();
+        let body = if has_timeline {
+            div()
+                .debug_selector(|| "aurora-conversation".into())
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(self.render_transcript(window, cx))
+                .into_any_element()
+        } else {
+            self.render_aurora_empty_state()
+        };
+        div()
+            .debug_selector(|| "aurora-conversation-column".into())
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(body)
+            .child(self.render_aurora_composer_slot(window, cx))
+            .into_any_element()
+    }
+
+    fn render_aurora_empty_state(&self) -> AnyElement {
+        let theme = Theme::default();
+        div()
+            .debug_selector(|| "aurora-conversation".into())
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            // The reference's greeting block sits a touch above the centre of
+            // the whole panel, which is the centre of the composer-less area
+            // plus this optical offset.
+            .pt(px(46.))
+            .child(
+                div()
+                    .debug_selector(|| "aurora-empty-state".into())
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(21.))
+                            .line_height(px(26.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .child(aurora_greeting()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .line_height(px(18.))
+                            .text_color(theme.dim)
+                            .child("Point me at a file, a bug, or an idea."),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_aurora_composer_slot(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let measured = cx.weak_entity();
+        let slot_measurement = gpui::canvas(
+            move |bounds, _, cx| {
+                let _ = measured.update(cx, |app, cx| {
+                    if app.composer_slot_bounds != Some(bounds) {
+                        app.composer_slot_bounds = Some(bounds);
+                        cx.notify();
+                    }
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        div()
+            .debug_selector(|| "aurora-composer-slot".into())
+            .relative()
+            .w_full()
+            .pb(px(20.))
+            .flex()
+            .justify_center()
+            .child(slot_measurement)
+            .child(
+                div()
+                    .w(px(AURORA_COMPOSER_WIDTH))
+                    .max_w_full()
+                    .min_w_0()
+                    .child(self.render_aurora_composer(window, cx)),
+            )
+            .into_any_element()
+    }
+
     fn render_default_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::default();
         let rail = self.render_rail(cx);
@@ -8725,9 +10292,10 @@ impl VelaApp {
                 .into_any_element();
         }
         let default_shell = self.is_default_shell();
-        // Default is conversation-first: when no document/browser/diff/terminal
-        // owns the workspace, the conversation fills the space beside the rail
-        // and sidebar instead of leaving an empty editor column.
+        // Default is conversation-first: when no document/browser/diff owns the
+        // workspace, the conversation fills the space beside the rail and
+        // sidebar instead of leaving an empty editor column. The terminal
+        // stacks below it rather than taking over a part of the row.
         if self.conversation_fills_workspace() {
             let was_agent_mode = self.agent_mode;
             self.agent_mode = true;
@@ -8741,15 +10309,33 @@ impl VelaApp {
                     .into_any_element()
             };
             self.agent_mode = was_agent_mode;
+            // The conversation row is present whether or not the tray is open.
+            // The terminal is appended below it, so toggling the tray never
+            // re-parents the agent panel into the editor column.
+            let conversation = div()
+                .debug_selector(|| "default-conversation-row".into())
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .w_full()
+                .flex()
+                .child(body);
+            let terminal = self.tray.open.then(|| self.render_terminal(window, cx));
             return div()
                 .debug_selector(|| "default-conversation-root".into())
                 .flex_1()
                 .min_w_0()
                 .h_full()
                 .flex()
-                .child(body)
+                .flex_col()
+                .child(conversation)
+                .when_some(terminal, |root, terminal| root.child(terminal))
                 .into_any_element();
         }
+        // Source gives the Changes view the agent column's width plus 10px of
+        // right margin, so the shell's top-surface gutter separates the review
+        // from the agent card. The editor and tray keep their flush edge.
+        let changes_agent_gutter = default_shell && self.changes_open && self.agent_panel_open;
         let surface = self.render_editor_surface(window, cx);
         let terminal = if self.tray.open {
             self.render_terminal(window, cx)
@@ -8761,7 +10347,10 @@ impl VelaApp {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .bg(theme.editor)
+                // The review paints its own editor surface, so the gutter state
+                // can drop the wrapper fill and let the shell card show through.
+                .when(!changes_agent_gutter, |surface| surface.bg(theme.editor))
+                .when(changes_agent_gutter, |surface| surface.pr(px(10.)))
                 .flex()
                 .flex_col()
                 .on_drop(cx.listener(|app, paths: &gpui::ExternalPaths, _, cx| {
@@ -8789,6 +10378,7 @@ impl VelaApp {
                 .into_any_element()
         };
         let editor_column = div()
+            .debug_selector(|| "workspace-editor-column".into())
             .flex_1()
             .min_w_0()
             .h_full()
@@ -8832,6 +10422,7 @@ impl VelaApp {
             "Open a workspace from the explorer to get started."
         };
         div()
+            .debug_selector(|| "editor-empty-state".into())
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -9145,23 +10736,85 @@ impl VelaApp {
                     ),
             );
         if let Some(usage) = usage {
+            let generated = usage_generated(&usage);
+            let context = usage_context_re_read(&usage);
+            let generated_selector = format!(
+                "usage-popup-generated-value-{}",
+                usage_settings::format_tokens(generated)
+            );
+            let context_selector = format!(
+                "usage-popup-context-value-{}",
+                usage_settings::format_tokens(context)
+            );
+            let cache_summary = usage_cache_summary(&usage);
+            let cache_selector = format!("usage-popup-cache-{cache_summary}");
             content = content
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(theme.dim)
-                                .child("Total cost"),
-                        )
+                        .child(usage_popup_label("Total cost", &theme))
                         .child(
                             div()
                                 .text_size(px(12.))
                                 .text_color(theme.text)
-                                .child(usage_cost(usage.cost)),
+                                .child(usage_popup_cost(usage.cost)),
+                        ),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "usage-popup-figures".into())
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_end()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(usage_popup_label("Generated", &theme))
+                                .child(
+                                    div()
+                                        .debug_selector(move || generated_selector.clone())
+                                        .text_size(px(22.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .line_height(relative(1.05))
+                                        .text_color(theme.text)
+                                        .child(usage_settings::format_tokens(generated)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(theme.faint)
+                                .child("The text you got (output + reasoning)."),
+                        )
+                        .child(
+                            div()
+                                .mt(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(usage_popup_label("Context re-read", &theme))
+                                .child(
+                                    div()
+                                        .debug_selector(move || context_selector.clone())
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.dim)
+                                        .child(usage_settings::format_tokens(context)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .line_height(relative(1.35))
+                                .text_color(theme.dim)
+                                .whitespace_normal()
+                                .child("Not generated: every step re-sends the whole conversation."),
                         ),
                 )
                 .when_some(limit, |content, limit| {
@@ -9230,42 +10883,48 @@ impl VelaApp {
                             ),
                     )
                 });
-            let total = usage.total_tokens();
-            if total > 0 {
-                let share = |count: u64| gpui::relative((count as f64 / total as f64) as f32);
+            if context > 0 {
+                let share =
+                    |count: u64| gpui::relative((count as f64 / context as f64) as f32);
                 content = content.child(
                     div()
-                        .debug_selector(|| "usage-share-bar".into())
                         .mb(px(8.))
-                        .h(px(5.))
-                        .w_full()
                         .flex()
-                        .gap(px(1.))
-                        .rounded(px(999.))
-                        .overflow_hidden()
+                        .flex_col()
+                        .gap(px(3.))
                         .child(
                             div()
-                                .h_full()
-                                .w(share(usage.input_tokens))
-                                .bg(theme.accent),
+                                .text_size(px(9.5))
+                                .text_color(theme.faint)
+                                .child("Context re-read share"),
                         )
                         .child(
                             div()
-                                .h_full()
-                                .w(share(usage.output_tokens))
-                                .bg(theme.text.opacity(0.62)),
-                        )
-                        .child(
-                            div()
-                                .h_full()
-                                .w(share(usage.reasoning_tokens))
-                                .bg(theme::rgba(0xb4, 0x8e, 0xf0, 1.)),
-                        )
-                        .child(
-                            div()
-                                .h_full()
-                                .w(share(usage.cache_read_tokens))
-                                .bg(theme.green),
+                                .debug_selector(|| "usage-context-share-bar".into())
+                                .h(px(5.))
+                                .w_full()
+                                .flex()
+                                .gap(px(1.))
+                                .rounded(px(999.))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(share(usage.input_tokens))
+                                        .bg(theme.accent),
+                                )
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(share(usage.cache_read_tokens))
+                                        .bg(theme.green),
+                                )
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(share(usage.cache_write_tokens))
+                                        .bg(theme::rgba(0xb4, 0x8e, 0xf0, 1.)),
+                                ),
                         ),
                 );
             }
@@ -9277,21 +10936,8 @@ impl VelaApp {
                 ("Cache read", usage.cache_read_tokens),
                 ("Cache write", usage.cache_write_tokens),
             ] {
-                rows_section = rows_section.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_size(px(12.5))
-                        .text_color(theme.dim)
-                        .child(label)
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(theme.text)
-                                .child(usage_count(count)),
-                        ),
-                );
+                rows_section =
+                    rows_section.child(usage_popup_component(label, count, &theme));
             }
             rows_section = rows_section.child(
                 div()
@@ -9302,39 +10948,22 @@ impl VelaApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .text_size(px(12.5))
-                    .text_color(theme.dim)
-                    .child("Cache")
+                    .gap(px(8.))
+                    .child(usage_popup_label("Cache", &theme))
                     .child(
                         div()
+                            .debug_selector(move || cache_selector.clone())
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.green)
-                            .child(usage_cache_summary(&usage)),
+                            .text_right()
+                            .whitespace_normal()
+                            .child(cache_summary),
                     ),
             );
             content = content.child(rows_section);
-            content = content.child(
-                div()
-                    .pt(px(7.))
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(12.))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.faint)
-                            .child("Total tokens"),
-                    )
-                    .child(
-                        div()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme.text)
-                            .child(usage_count(usage.total_tokens())),
-                    ),
-            );
         } else {
             content = content.child(
                 div()
@@ -9429,92 +11058,6 @@ impl VelaApp {
             .into_any_element()
     }
 
-    fn render_panel_tabs(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let entries = self.panels.entries().to_vec();
-        if self.panels.len() < 2 {
-            return div().into_any_element();
-        }
-        let theme = Theme::default();
-        let active = self.active_id.clone();
-        let mut strip = div()
-            .id("agent-panel-tabs")
-            .role(Role::TabList)
-            .aria_label("Open agent panels")
-            .h(px(30.))
-            .flex_shrink_0()
-            .w_full()
-            .px(px(6.))
-            .flex()
-            .items_center()
-            .gap(px(3.))
-            .overflow_x_scroll()
-            .border_b_1()
-            .border_color(theme.border);
-        for panel in entries {
-            let selected = active.as_deref() == Some(panel.session.as_str());
-            let session = panel.session.clone();
-            let close_session = panel.session.clone();
-            let title = panel.title.clone();
-            strip = strip.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "agent-panel-tab-{}",
-                        panel.session
-                    )))
-                    .role(Role::Tab)
-                    .aria_label(title.clone())
-                    .aria_selected(selected)
-                    .h(px(23.))
-                    .max_w(px(180.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .pl(px(7.))
-                    .pr(px(4.))
-                    .rounded(px(6.))
-                    .bg(if selected {
-                        theme.selected
-                    } else {
-                        theme::rgba(0, 0, 0, 0.)
-                    })
-                    .text_size(px(10.5))
-                    .text_color(if selected { theme.text } else { theme.dim })
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme.inset))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        if app.active_id.as_deref() != Some(session.as_str()) {
-                            app.open_session(session.clone(), cx);
-                        }
-                    }))
-                    .child(div().min_w_0().truncate().child(SharedString::from(title)))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "agent-panel-close-{}",
-                                close_session
-                            )))
-                            .role(Role::Button)
-                            .aria_label("Close agent panel")
-                            .size(px(16.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(4.))
-                            .text_size(px(11.))
-                            .text_color(theme.faint)
-                            .cursor_pointer()
-                            .hover(|style| style.bg(theme.inset).text_color(theme.text))
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                cx.stop_propagation();
-                                app.close_panel(close_session.clone(), cx);
-                            }))
-                            .child("×"),
-                    ),
-            );
-        }
-        strip.into_any_element()
-    }
 
     /// Pointer capture for the tiled-panel splitters. Registered globally so a
     /// drag keeps resizing when the pointer leaves the narrow handle.
@@ -9559,34 +11102,7 @@ impl VelaApp {
                                 cx.notify();
                                 return true;
                             }
-                            if let Some((session, last)) = app.free_drag.clone() {
-                                if event.pressed_button != Some(MouseButton::Left) {
-                                    app.free_drag = None;
-                                    cx.notify();
-                                    return false;
-                                }
-                                let total = app.tiled_panel_width(viewport);
-                                let dx = f32::from(event.position.x) - last;
-                                app.slide_free_panel(&session, dx, total);
-                                app.free_drag =
-                                    Some((session, f32::from(event.position.x)));
-                                cx.notify();
-                                return true;
-                            }
-                            let Some((boundary, last)) = app.panel_resize else {
-                                return false;
-                            };
-                            if event.pressed_button != Some(MouseButton::Left) {
-                                app.panel_resize = None;
-                                cx.notify();
-                                return false;
-                            }
-                            let total = app.tiled_panel_width(viewport);
-                            let dx = f32::from(event.position.x) - last;
-                            app.panels.resize_boundary(boundary, dx / total.max(1.));
-                            app.panel_resize = Some((boundary, f32::from(event.position.x)));
-                            cx.notify();
-                            true
+                            false
                         })
                         .unwrap_or(false);
                     if active {
@@ -9600,11 +11116,9 @@ impl VelaApp {
                     }
                     let active = release
                         .update(cx, |app, cx| {
-                            let free = app.free_drag.take().is_some();
-                            let resized = app.panel_resize.take().is_some();
                             let sidebar = app.sidebar_drag.take().is_some();
                             let agent = app.agent_drag.take().is_some();
-                            if free || resized || sidebar || agent {
+                            if sidebar || agent {
                                 cx.notify();
                                 true
                             } else {
@@ -9623,1129 +11137,19 @@ impl VelaApp {
         .into_any_element()
     }
 
-    fn render_panel_tile(
-        &mut self,
-        panel: &crate::panels::PanelState,
-        active: bool,
-        width: f32,
-        resizable: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = Theme::default();
-        let session = panel.session.clone();
-        let title = panel.title.clone();
-        let preview = if active {
-            self.panel_tile_lists.insert(session.clone(), self.transcript_list.clone());
-            self.transcript_rows.clone()
-        } else {
-            self.prepare_panel_conversation(panel)
-        };
-        let phase = panel.phase;
-        let input = self.panel_inputs.get(&session).cloned();
-        let panel_permissions = (!active && !panel.permissions.is_empty()).then(|| {
-            self.render_permission_dock(
-                &panel.permissions,
-                &panel.session,
-                &format!("panel-permission-{}", panel.session),
-                cx,
-            )
-        });
-        let rich = active.then(|| {
-            (
-                self.render_transcript(window, cx),
-                self.render_composer(window, cx),
-                self.forms.clone().into_any_element(),
-            )
-        });
-        let model = panel
-            .selected_model
-            .as_ref()
-            .map(|model| {
-                if model.name.is_empty() {
-                    model.id.clone()
-                } else {
-                    model.name.clone()
-                }
-            })
-            .unwrap_or_else(|| "Model".into());
-        let tile_back = self.session_parent(&session).map(|(parent, parent_title)| {
-            self.render_session_back(
-                parent,
-                parent_title,
-                format!("panel-session-back-{session}"),
-                true,
-                Some(session.clone()),
-                cx,
-            )
-        });
-        let activate = session.clone();
-        let focus = session.clone();
-        let mut header = div()
-            .id(SharedString::from(format!("panel-tile-header-{session}")))
-            .debug_selector({
-                let selector = format!("panel-tile-header-{session}");
-                move || selector.clone()
-            })
-            .role(Role::Tab)
-            .aria_label(title.clone())
-            .aria_selected(active)
-            .h(px(30.))
-            .flex_shrink_0()
-            .w_full()
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .border_b_1()
-            .border_color(theme.border)
-            .when(active, |header| header.bg(theme.inset))
-            .cursor_pointer()
-            .on_click(cx.listener(move |app, _, window, cx| {
-                if app.agent_tui.menu.as_deref() == Some(activate.as_str()) {
-                    app.close_agent_panel_menu(cx);
-                    return;
-                }
-                app.activate_panel(activate.clone(), cx);
-                app.focus_panel(&focus, window, cx);
-                cx.notify();
-            }))
-            .when_some(tile_back, |header, back| header.child(back));
-        if phase.is_active()
-            && let Some(started) = turn_started_at_blocks(&panel.blocks)
-        {
-            header = header.child(turn_timer_element(
-                started,
-                format!("panel-turn-timer-{session}"),
-                &theme,
-                false,
-            ));
-        }
-        let free_session = session.clone();
-        let boundary = self
-            .panels
-            .entries()
-            .iter()
-            .position(|panel| panel.session == session)
-            .filter(|_| self.panels.len() > 1)
-            .map(|index| index.min(self.panels.len().saturating_sub(2)));
-        let mut spacer = div()
-            .id(SharedString::from(format!("panel-tile-drag-{session}")))
-            .debug_selector({
-                let selector = format!("panel-tile-drag-{session}");
-                move || selector.clone()
-            })
-            .flex_1()
-            .h_full();
-        if let Some(boundary) = boundary {
-            spacer = spacer.cursor(CursorStyle::ResizeColumn).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |app, event: &MouseDownEvent, _, cx| {
-                    if app.agent_mode {
-                        app.seed_free_slots();
-                        app.free_drag =
-                            Some((free_session.clone(), f32::from(event.position.x)));
-                    } else {
-                        app.panel_resize =
-                            Some((boundary, f32::from(event.position.x)));
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            );
-        }
-        header = header
-            .child(spacer)
-            .child(self.render_agent_panel_options(&session, cx));
 
-        let activate_preview = session.clone();
-        let focus_preview = session.clone();
-        let mut transcript = div()
-            .id(SharedString::from(format!(
-                "panel-tile-transcript-{session}"
-            )))
-            .role(Role::List)
-            .aria_label(format!("{} transcript", panel.title))
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_col()
-            .cursor_pointer()
-            .on_click(cx.listener(move |app, _, window, cx| {
-                app.activate_panel(activate_preview.clone(), cx);
-                app.focus_panel(&focus_preview, window, cx);
-                cx.notify();
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|app, _, _, cx| app.dismiss_tile_composer_options(cx)),
-            );
-        let mut column = div()
-            .id(SharedString::from(format!("panel-column-{session}")))
-            .debug_selector({
-                let selector = format!("panel-column-{session}");
-                move || selector.clone()
-            })
-            .w_full()
-            .max_w(px(768.))
-            .mx_auto()
-            .px(px(16.))
-            .py(px(32.))
-            .flex()
-            .flex_col()
-            .gap(px(16.));
-        if preview.is_empty() {
-            let mut empty = div()
-                .id(SharedString::from(format!("panel-empty-{session}")))
-                .debug_selector({
-                    let selector = format!("panel-empty-{session}");
-                    move || selector.clone()
-                })
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(4.));
-            if self.settings.experimental_art && !phase.is_active() {
-                empty = empty.child(
-                    div()
-                        .flex_shrink_0()
-                        .mb(px(10.))
-                        .child(crate::pixel_art::station(110.)),
-                );
-            }
-            empty = empty.child(
-                div()
-                    .text_size(px(13.))
-                    .line_height(px(19.5))
-                    .text_color(theme.text)
-                    .child(if phase.is_active() {
-                        "Working…"
-                    } else {
-                        "Tell the agent what to work on."
-                    }),
-            );
-            column = column.child(empty);
-        }
-
-        if preview.is_empty() {
-            transcript = transcript.child(column);
-        } else {
-            let list_state = self
-                .panel_tile_lists
-                .get(&session)
-                .cloned()
-                .expect("tile list state");
-            let wheel_input = self.observe_conversation_wheel(&list_state, session.clone(), cx);
-            self.restore_measured_conversation_scroll(&session, &list_state);
-            let natural_tail = if active {
-                self.transcript_viewport.requires_natural_tail()
-            } else {
-                self.panel_transcripts.get(&session).is_some_and(|panel| panel.viewport.requires_natural_tail())
-            };
-            self.row_cache.capture_measurements(&session, &list_state, &preview, window);
-            let owner = cx.weak_entity();
-            let rows_preview = preview.clone();
-            let rows_session = session.clone();
-            let rows = gpui::list(list_state.clone(), move |index, window, cx| {
-                let Some(row) = rows_preview.get(index) else {
-                    return div().into_any_element();
-                };
-                owner
-                    .update(cx, |app, cx| {
-                        if row.cacheable() {
-                            app.row_cache.element(cx.weak_entity(), &rows_session, row, index,
-                                natural_tail && index + 1 == rows_preview.len(), cx)
-                        } else {
-                            app.render_panel_transcript_row(&rows_session, row, window, cx)
-                        }
-                    })
-                    .unwrap_or_else(|_| div().into_any_element())
-            })
-            .flex_1()
-            .min_h_0()
-            .w_full();
-            transcript = transcript.child(
-                div()
-                    .id(SharedString::from(format!("panel-column-{session}")))
-                    .debug_selector({
-                        let selector = format!("panel-column-{session}");
-                        move || selector.clone()
-                    })
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .max_w(px(768.))
-                    .mx_auto()
-                    .px(px(16.))
-                    .py(px(32.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .child(wheel_input.wrap(list_state, rows.into_any_element())),
-            );
-        }
-
-        let send_session = session.clone();
-        let composer_shell = div()
-            .w_full()
-            .flex_shrink_0()
-            .p(px(8.))
-            .border_t_1()
-            .border_color(theme.border)
-            .on_key_down(cx.listener(move |app, event: &KeyDownEvent, window, cx| {
-                if app.on_tile_composer_key(&send_session, event, window, cx) {
-                    cx.stop_propagation();
-                }
-            }));
-        let mut composer = div()
-            .w_full()
-            .max_w(px(AGENT_COMPOSER_MAX_WIDTH))
-            .mx_auto()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(3.));
-        if let Some(input) = input {
-            let send = session.clone();
-            let attach = session.clone();
-            let compact = self.agent_mode && self.occupied_panel_slots() >= 3;
-            let options_open = panel.composer_options_open;
-            let mut row = div().flex().items_end().gap(px(4.)).child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(if active {
-                        theme.border_strong
-                    } else {
-                        theme.border
-                    })
-                    .bg(theme.elevated)
-                    .px(px(6.))
-                    .py(px(4.))
-                    .text_size(px(11.5))
-                    .line_height(px(17.))
-                    .text_color(theme.text)
-                    .child(input),
-            );
-            if self.runtime_capabilities.attachments && (!compact || options_open) {
-                row = row.child(
-                    div()
-                        .id(SharedString::from(format!("panel-tile-attach-{session}")))
-                        .debug_selector({
-                            let selector = format!("panel-tile-attach-{session}");
-                            move || selector.clone()
-                        })
-                        .role(Role::Button)
-                        .aria_label("Attach files")
-                        .size(px(26.))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(7.))
-                        .border_1()
-                        .border_color(theme.border)
-                        .text_size(px(14.))
-                        .text_color(theme.dim)
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme.inset))
-                        .font_family("codicon")
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.attach_tile_files(attach.clone(), window, cx);
-                        }))
-                        .child(icon("ea60")),
-                );
-            }
-            let busy = panel.phase.is_active();
-            let can_send = busy
-                || !panel.composer.trim().is_empty()
-                || self
-                    .panel_composers
-                    .get(&session)
-                    .is_some_and(|composer| !composer.attachments.is_empty());
-            let send_selector = if busy {
-                format!("panel-tile-stop-{session}")
-            } else {
-                format!("panel-tile-send-{session}")
-            };
-            row = row.child(
-                div()
-                    .debug_selector(move || send_selector.clone())
-                    .id(SharedString::from(format!("panel-tile-action-{session}")))
-                    .role(Role::Button)
-                    .aria_label(if busy {
-                        "Stop the agent".to_string()
-                    } else {
-                        "Send prompt".to_string()
-                    })
-                    .size(px(26.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(7.))
-                    .bg(if busy {
-                        theme.selected
-                    } else if active {
-                        theme.accent
-                    } else {
-                        theme.inset
-                    })
-                    .text_size(px(12.))
-                    .text_color(if busy {
-                        theme.red
-                    } else if active {
-                        theme.editor
-                    } else {
-                        theme.dim
-                    })
-                    .opacity(if can_send { 1. } else { 0.45 })
-                    .when(can_send, |button| {
-                        button
-                            .cursor_pointer()
-                            .hover(|style| style.bg(theme.accent))
-                    })
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        if busy {
-                            app.engine.interrupt(send.clone());
-                            cx.notify();
-                        } else {
-                            app.send_tile_message(send.clone(), window, cx);
-                        }
-                    }))
-                    .child(if busy {
-                        crate::icons::glyph("stop", 11., theme.red).into_any_element()
-                    } else {
-                        div().child("↑").into_any_element()
-                    }),
-            );
-            if compact {
-                let options_session = session.clone();
-                row = row.child(
-                    div()
-                        .id(SharedString::from(format!("panel-tile-options-{session}")))
-                        .debug_selector({
-                            let selector = format!("panel-tile-options-{session}");
-                            move || selector.clone()
-                        })
-                        .role(Role::Button)
-                        .aria_label("Prompt options")
-                        .aria_expanded(options_open)
-                        .size(px(26.))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(7.))
-                        .text_size(px(13.))
-                        .text_color(theme.dim)
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme.inset))
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.panels.update(&options_session, |panel| {
-                                panel.composer_options_open = !panel.composer_options_open;
-                            });
-                            cx.notify();
-                        }))
-                        .child("⋮"),
-                );
-            }
-            composer = composer.child(self.render_tile_composer_extras(&session, cx));
-            composer = composer.child(row);
-            if !compact || options_open {
-                let agent = panel
-                    .selected_agent
-                    .clone()
-                    .unwrap_or_else(|| "Agent".into());
-                let strength = panel
-                    .selected_model
-                    .as_ref()
-                    .filter(|model| !model.variants.is_empty())
-                    .map(|model| source_variant_label(model.variant.as_deref()));
-                let model_session = session.clone();
-                let agent_session = session.clone();
-                composer = composer.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_size(px(9.))
-                        .text_color(theme.faint)
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("panel-tile-model-{session}")))
-                                .debug_selector({
-                                    let selector = format!("panel-tile-model-{session}");
-                                    move || selector.clone()
-                                })
-                                .role(Role::Button)
-                                .aria_label(SharedString::from(format!("Model: {model}")))
-                                .rounded(px(4.))
-                                .px(px(2.))
-                                .cursor_pointer()
-                                .hover(|style| style.bg(theme.inset).text_color(theme.text))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.activate_panel(model_session.clone(), cx);
-                                    app.open_model_picker(cx);
-                                }))
-                                .child(SharedString::from(model.clone())),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("panel-tile-agent-{session}")))
-                                .debug_selector({
-                                    let selector = format!("panel-tile-agent-{session}");
-                                    move || selector.clone()
-                                })
-                                .role(Role::Button)
-                                .aria_label(SharedString::from(format!("Agent: {agent}")))
-                                .rounded(px(4.))
-                                .px(px(2.))
-                                .cursor_pointer()
-                                .hover(|style| style.bg(theme.inset).text_color(theme.text))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.activate_panel(agent_session.clone(), cx);
-                                    app.toggle_agent_picker(cx);
-                                }))
-                                .child(SharedString::from(agent)),
-                        )
-                        .when_some(strength, |row, strength| {
-                            let strength_session = session.clone();
-                            row.child(
-                                div()
-                                    .id(SharedString::from(format!("panel-tile-strength-{session}")))
-                                    .debug_selector({
-                                        let selector = format!("panel-tile-strength-{session}");
-                                        move || selector.clone()
-                                    })
-                                    .role(Role::Button)
-                                    .aria_label(SharedString::from(format!(
-                                        "Response strength: {strength}"
-                                    )))
-                                    .rounded(px(4.))
-                                    .px(px(2.))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(theme.inset).text_color(theme.text))
-                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                        app.activate_panel(strength_session.clone(), cx);
-                                        app.picker = Some(PickerKind::Strength);
-                                        app.picker_anchors.pending = Some(PickerKind::Strength);
-                                        cx.notify();
-                                    }))
-                                    .child(SharedString::from(strength)),
-                            )
-                        })
-                        .child(SharedString::from("· Enter sends")),
-                );
-            }
-        }
-
-        let composer = composer_shell.child(composer);
-
-        let tile_forms = (!panel.forms.is_empty()).then(|| {
-            let dock = self.tile_form_dock(&session, cx);
-            div()
-                .id(SharedString::from(format!("panel-form-dock-{session}")))
-                .debug_selector({
-                    let selector = format!("panel-form-dock-{session}");
-                    move || selector.clone()
-                })
-                .px(px(8.))
-                .pb(px(4.))
-                .child(dock)
-                .into_any_element()
-        });
-        let tile_revert = self
-            .staged_reverts
-            .contains(&session)
-            .then(|| self.render_tile_revert_dock(&session, cx));
-        let activate_permission = session.clone();
-        let tui_mode = self.agent_panel_mode(&session) == AgentPanelMode::Tui;
-        let body = if tui_mode {
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_col()
-                .child(self.render_agent_tui(&session, window, cx))
-                .into_any_element()
-        } else {
-            match rich {
-            Some((rich_transcript, rich_composer, forms)) => div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_col()
-                .child(rich_transcript)
-                .child(forms)
-                .child(composer_column(rich_composer))
-                .into_any_element(),
-            None => div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_col()
-                .child({
-                    let jump_session = session.clone();
-                    let jump_selector = format!("panel-to-bottom-{session}");
-                    let mut area = div()
-                        .relative()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .child(transcript);
-                    if !panel.stick {
-                        area = area.child(
-                            div()
-                                .id(SharedString::from(jump_selector.clone()))
-                                .debug_selector(move || jump_selector.clone())
-                                .absolute()
-                                .bottom(px(10.))
-                                .right(px(10.))
-                                .size(px(26.))
-                                .rounded(px(999.))
-                                .border_1()
-                                .border_color(theme.border)
-                                .bg(theme.elevated)
-                                .text_color(theme.dim)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|style| style.bg(theme.inset).text_color(theme.text))
-                                .child(glyph("chevron-down", 14., theme.dim))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    cx.stop_propagation();
-                                    app.cancel_conversation_scroll_restore(&jump_session);
-                                    app.panels.update(&jump_session, |panel| panel.stick = true);
-                                    app.turn_anchors.cancel(&jump_session);
-                                    if let Some(list) = app.panel_tile_lists.get(&jump_session) {
-                                        if let Some(state) = app.panel_transcripts.get_mut(&jump_session) {
-                                            state.viewport.release_turn_anchor(list);
-                                        }
-                                        list.set_follow_mode(gpui::FollowMode::Tail);
-                                        list.scroll_to_end();
-                                    }
-                                    cx.notify();
-                                })),
-                        );
-                    }
-                    area
-                })
-                .when_some(panel_permissions, |tile, permissions| {
-                    tile.child(
-                        div()
-                            .px(px(8.))
-                            .pb(px(6.))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |app, _, _, cx| {
-                                    app.activate_panel(activate_permission.clone(), cx);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(permissions),
-                    )
-                })
-                .when_some(tile_forms, |tile, forms| tile.child(forms))
-                .when_some(tile_revert, |tile, revert| {
-                    tile.child(div().px(px(8.)).pb(px(6.)).child(revert))
-                })
-                .when(!panel.todos.is_empty(), |tile| {
-                    let todos = panel.todos.clone();
-                    let todos_session = session.clone();
-                    tile.child(div().px(px(8.)).pb(px(4.)).child(
-                        self.render_todo_dock(Some(todos_session), todos, cx),
-                    ))
-                })
-                .child(composer)
-                .into_any_element(),
-            }
-        };
-        let tile_selector = format!("panel-tile-{session}");
-        let mut tile = div()
-            .id(SharedString::from(format!("panel-tile-{session}")))
-            .debug_selector(move || tile_selector.clone())
-            .role(Role::TabPanel)
-            .aria_label(panel.title.clone())
-            .relative()
-            .on_key_down(cx.listener(|app, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key != "escape" {
-                    return;
-                }
-                if app.agent_tui.menu.is_some() {
-                    app.close_agent_panel_menu(cx);
-                    cx.stop_propagation();
-                } else if app.usage_open {
-                    app.usage_open = false;
-                    cx.notify();
-                    cx.stop_propagation();
-                }
-            }))
-            .h_full()
-            .min_w_0()
-            .min_h_0()
-            .flex_basis(gpui::relative(width.max(0.01)))
-            .flex_shrink_1()
-            .flex_grow_0()
-            .overflow_hidden()
-            .border_1()
-            .border_color(if active {
-                theme.border_strong
-            } else {
-                theme.border
-            })
-            .bg(theme.agent)
-            .flex()
-            .flex_col()
-            .child(header)
-            .child(body);
-        if resizable {
-            let boundary_session = session.clone();
-            tile = tile.child(
-                div()
-                    .id(SharedString::from(format!("panel-tile-split-{session}")))
-                    .role(Role::Group)
-                    .aria_label("Resize agent panel")
-                    .absolute()
-                    .right_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(6.))
-                    .cursor(gpui::CursorStyle::ResizeColumn)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
-                            let Some(index) = app
-                                .panels
-                                .entries()
-                                .iter()
-                                .position(|panel| panel.session == boundary_session)
-                            else {
-                                return;
-                            };
-                            app.leave_agent_mode_for_manual_adjustment(cx);
-                            app.panel_resize = Some((index, f32::from(event.position.x)));
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    ),
-            );
-        }
-        tile.into_any_element()
-    }
-
-
-    fn tile_form_dock(
-        &mut self,
-        session: &str,
-        cx: &mut Context<Self>,
-    ) -> gpui::Entity<forms::FormDock> {
-        if let Some(dock) = self.panel_form_docks.get(session) {
-            return dock.clone();
-        }
-        let dock = cx.new(forms::FormDock::new);
-        let owner = session.to_owned();
-        cx.subscribe(&dock, move |app, _, event: &forms::Event, cx| match event {
-            forms::Event::Submit {
-                form_id,
-                session_id,
-                answers,
-            } => {
-                if app.active_id.as_deref() != Some(owner.as_str()) {
-                    app.open_session(owner.clone(), cx);
-                }
-                app.file_request += 1;
-                let request = app.file_request;
-                app.form_requests
-                    .insert(request, (owner.clone(), form_id.clone()));
-                app.engine.reply_form(
-                    request,
-                    owner.clone(),
-                    session_id.clone(),
-                    form_id.clone(),
-                    answers.clone(),
-                );
-                cx.notify();
-            }
-            forms::Event::Dismiss {
-                form_id,
-                session_id,
-            } => {
-                if app.active_id.as_deref() != Some(owner.as_str()) {
-                    app.open_session(owner.clone(), cx);
-                }
-                app.file_request += 1;
-                let request = app.file_request;
-                app.form_requests
-                    .insert(request, (owner.clone(), form_id.clone()));
-                app.engine.cancel_form(
-                    request,
-                    owner.clone(),
-                    session_id.clone(),
-                    form_id.clone(),
-                );
-                cx.notify();
-            }
-            forms::Event::OpenExternal(url) => cx.open_url(url),
-        })
-        .detach();
-        let forms = self
-            .panels
-            .entries()
-            .iter()
-            .find(|panel| panel.session == session)
-            .map(|panel| panel.forms.clone())
-            .unwrap_or_else(|| self.engine.forms(session));
-        if !forms.is_empty() {
-            dock.update(cx, |dock, cx| dock.set_forms(forms, cx));
-        }
-        self.panel_form_docks
-            .insert(session.to_owned(), dock.clone());
-        dock
-    }
-
-    fn commit_tile_revert(&mut self, session: String, cx: &mut Context<Self>) {
-        if !self.staged_reverts.contains(&session) || self.revert_in_flight(&session) {
-            return;
-        }
-        self.file_request += 1;
-        let request = self.file_request;
-        self.commit_revert_requests
-            .insert(request, session.clone());
-        self.engine.commit_revert(request, session);
-        cx.notify();
-    }
-
-    fn discard_tile_revert(&mut self, session: String, cx: &mut Context<Self>) {
-        if !self.staged_reverts.contains(&session) || self.revert_in_flight(&session) {
-            return;
-        }
-        self.file_request += 1;
-        let request = self.file_request;
-        self.clear_revert_requests
-            .insert(request, session.clone());
-        self.engine.clear_revert(request, session);
-        cx.notify();
-    }
-
-    fn render_tile_revert_dock(
-        &mut self,
-        session: &str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = Theme::default();
-        let label = |id: String, text: &'static str, danger: bool| {
-            let selector = id.clone();
-            div()
-                .id(SharedString::from(id))
-                .debug_selector(move || selector.clone())
-                .role(Role::Button)
-                .aria_label(text)
-                .focusable()
-                .tab_stop(true)
-                .h(px(24.))
-                .px(px(8.))
-                .rounded(px(6.))
-                .bg(if danger {
-                    theme.red.opacity(0.16)
-                } else {
-                    theme.elevated
-                })
-                .text_color(if danger { theme.red } else { theme.text })
-                .text_size(px(10.))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .child(text)
-        };
-        let busy = self.revert_in_flight(session);
-        let commit_session = session.to_owned();
-        let mut commit = label(
-            format!("panel-revert-commit-{session}"),
-            "Commit undo",
-            true,
-        );
-        let discard_session = session.to_owned();
-        let mut discard = label(
-            format!("panel-revert-discard-{session}"),
-            "Discard",
-            false,
-        );
-        if busy {
-            commit = commit.opacity(0.45);
-            discard = discard.opacity(0.45);
-        } else {
-            commit = commit.on_click(cx.listener(move |app, _, _, cx| {
-                cx.stop_propagation();
-                app.commit_tile_revert(commit_session.clone(), cx);
-            }));
-            discard = discard.on_click(cx.listener(move |app, _, _, cx| {
-                cx.stop_propagation();
-                app.discard_tile_revert(discard_session.clone(), cx);
-            }));
-        }
-        div()
-            .id(SharedString::from(format!("panel-revert-dock-{session}")))
-            .debug_selector({
-                let selector = format!("panel-revert-dock-{session}");
-                move || selector.clone()
-            })
-            .role(Role::Region)
-            .aria_label("Undo staged")
-            .w_full()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(theme.red.opacity(0.55))
-            .bg(theme.inset)
-            .p(px(7.))
-            .flex()
-            .flex_col()
-            .gap(px(5.))
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.red)
-                    .child("Undo staged"),
-            )
-            .child(
-                div()
-                    .text_size(px(10.))
-                    .line_height(px(14.))
-                    .text_color(theme.dim)
-                    .whitespace_normal()
-                    .child("Messages and file changes after this point will be removed."),
-            )
-            .child(div().flex().gap(px(5.)).child(commit).child(discard))
-            .into_any_element()
-    }
-
-
-    #[allow(clippy::too_many_arguments)]
-    fn sync_tile_compact(&mut self) {
-        let compact = self.agent_mode && self.occupied_panel_slots() >= 3;
-        if self.tile_compact == compact {
-            return;
-        }
-        self.tile_compact = compact;
-        let sessions = self
-            .panels
-            .entries()
-            .iter()
-            .map(|panel| panel.session.clone())
-            .collect::<Vec<_>>();
-        for session in sessions {
-            self.panels.update(&session, |panel| {
-                panel.composer_options_open = false;
-            });
-        }
-    }
-
-    fn seed_free_slots(&mut self) {
-        let rows = self.panels.rows();
-        let len = self.panels.len();
-        let mut top = 0.;
-        for row in rows {
-            let height = row
-                .first()
-                .and_then(|(index, _)| crate::panel_layout::panel_slot(len, *index))
-                .map(|slot| slot.height)
-                .unwrap_or(100.);
-            let mut left = 0.;
-            for (index, width) in row {
-                let Some(panel) = self.panels.entries().get(index) else {
-                    continue;
-                };
-                let session = panel.session.clone();
-                let slot = crate::panels::PanelFreeSlot {
-                    left,
-                    top,
-                    width: width * 100.,
-                    height,
-                };
-                self.panels.update(&session, |panel| panel.free_slot = Some(slot));
-                left += width * 100.;
-            }
-            top += height;
-        }
-    }
-
-    fn slide_free_panel(&mut self, session: &str, dx: f32, total_width: f32) {
-        let Some(panel) = self
-            .panels
-            .entries()
-            .iter()
-            .find(|panel| panel.session == session)
-        else {
-            return;
-        };
-        let Some(mut slot) = panel.free_slot else {
-            return;
-        };
-        if total_width <= 0. {
-            return;
-        }
-        slot.left = (slot.left + dx / total_width * 100.)
-            .clamp(0., (100. - slot.width).max(0.));
-        self.panels
-            .update(session, |panel| panel.free_slot = Some(slot));
+    /// True when an editor-owned surface (document, browser, diff, or changes
+    /// page) owns the workspace. The terminal tray is not one of these: it
+    /// stacks below whichever surface owns the workspace.
+    fn editor_owns_workspace(&self) -> bool {
+        self.active_document_key().is_some()
+            || self.browser_open
+            || self.diff.is_some()
+            || self.changes_open
     }
 
     fn conversation_fills_workspace(&self) -> bool {
-        self.is_default_shell()
-            && self.active_document_key().is_none()
-            && !self.browser_open
-            && self.diff.is_none()
-            && !self.changes_open
-            && !self.tray.open
-    }
-
-    fn tiled_panel_width(&self, viewport: f32) -> f32 {
-        if self.agent_mode {
-            let rail = if self.is_default_shell() { RAIL_WIDTH } else { 44.2 };
-            (viewport - rail).max(0.)
-        } else if self.conversation_fills_workspace() {
-            let sidebar = if self.sidebar_open { self.sidebar_width } else { 0. };
-            (viewport - RAIL_WIDTH - sidebar).max(0.)
-        } else {
-            (viewport * TILED_PANEL_FRACTION).max(AGENT_WIDTH)
-        }
-    }
-
-    fn render_free_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::default();
-        let active = self.active_id.clone();
-        let entries = self.panels.entries().to_vec();
-        let total_width = self.tiled_panel_width(f32::from(window.viewport_size().width));
-        let mut column = div()
-            .id("tiled-agent-panels")
-            .role(Role::Group)
-            .aria_label("Simultaneous agent panels")
-            .relative()
-            .h_full()
-            .when(self.agent_mode, |column| column.flex_1().min_w_0())
-            .when(!self.agent_mode, |column| column.w(px(total_width)).flex_shrink_0())
-            .overflow_hidden()
-            .bg(theme.agent)
-            .flex()
-            .flex_col()
-            .child(self.render_panel_tabs(cx));
-        let mut layer = div()
-            .id("tiled-agent-free-layer")
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .w_full();
-        for panel in entries {
-            let slot = panel.free_slot.unwrap_or(crate::panels::PanelFreeSlot {
-                left: 0.,
-                top: 0.,
-                width: 100.,
-                height: 100.,
-            });
-            let is_active = active.as_deref() == Some(panel.session.as_str());
-            layer = layer.child(
-                div()
-                    .absolute()
-                    .left(gpui::relative(slot.left / 100.))
-                    .top(gpui::relative(slot.top / 100.))
-                    .w(gpui::relative(slot.width / 100.))
-                    .h(gpui::relative(slot.height / 100.))
-                    .child(self.render_panel_tile(
-                        &panel,
-                        is_active,
-                        slot.width / 100.,
-                        false,
-                        window,
-                        cx,
-                    )),
-            );
-        }
-        column = column.child(layer);
-        if self.usage_open {
-            column = column.child(self.render_usage_popup(cx));
-        }
-        if self.picker.is_some() {
-            column = column.child(self.render_picker(cx));
-        }
-        column.into_any_element()
-    }
-
-    fn render_tiled_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        self.sync_tile_compact();
-        let theme = Theme::default();
-        let free = self
-            .panels
-            .entries()
-            .iter()
-            .any(|panel| panel.free_slot.is_some());
-        if free {
-            return self.render_free_panels(window, cx);
-        }
-        let rows = self.panels.rows();
-        let entries = self.panels.entries().to_vec();
-        let active = self.active_id.clone();
-        let total_width = self.tiled_panel_width(f32::from(window.viewport_size().width));
-        let theme_border = theme.border;
-        let mut column = div()
-            .id("tiled-agent-panels")
-            .role(Role::Group)
-            .aria_label("Simultaneous agent panels")
-            .relative()
-            .h_full()
-            .when(self.agent_mode, |column| column.flex_1().min_w_0())
-            .when(!self.agent_mode, |column| column.w(px(total_width)).flex_shrink_0())
-            .overflow_hidden()
-            .bg(theme.agent)
-            .flex()
-            .flex_col()
-            .child(self.render_panel_tabs(cx));
-        let mut grid = div().flex_1().min_h_0().w_full().flex().flex_col();
-        for row in rows {
-            let last_index = row.last().map(|(index, _)| *index);
-            let height = row
-                .first()
-                .and_then(|(index, _)| crate::panel_layout::panel_slot(entries.len(), *index))
-                .map(|slot| slot.height / 100.)
-                .unwrap_or(1.);
-            let mut row_div = div()
-                .h(gpui::relative(height))
-                .flex_shrink_0()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_row()
-                .overflow_hidden()
-                .border_b_1()
-                .border_color(theme_border);
-            for (index, width) in row {
-                let Some(panel) = entries.get(index) else {
-                    continue;
-                };
-                let is_active = active.as_deref() == Some(panel.session.as_str());
-                let resizable = last_index != Some(index);
-                row_div = row_div
-                    .child(self.render_panel_tile(panel, is_active, width, resizable, window, cx));
-            }
-            grid = grid.child(row_div);
-        }
-        column = column.child(grid);
-        if self.usage_open {
-            column = column.child(self.render_usage_popup(cx));
-        }
-        if self.picker.is_some() {
-            column = column.child(self.render_picker(cx));
-        }
-        column.into_any_element()
+        self.is_default_shell() && !self.editor_owns_workspace()
     }
 
     /// Reference-shaped child-session back control. Root sessions render none.
@@ -10813,9 +11217,6 @@ impl VelaApp {
 
     fn render_agent_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.ensure_agent_tui_views(cx);
-        if self.panels.len() > 1 {
-            return self.render_tiled_panels(window, cx);
-        }
         let theme = Theme::default();
         let active_session = self.active_id.clone();
         // Source swaps the whole panel body for the embedded TUI and keeps the
@@ -10900,6 +11301,7 @@ impl VelaApp {
                         .child(message)
                         .into_any_element()
                 });
+            let composer_measurement = cx.weak_entity();
             div()
                 .relative()
                 .flex_1()
@@ -10907,12 +11309,21 @@ impl VelaApp {
                 .w_full()
                 .flex()
                 .flex_col()
+                // The header paints last so its menu stays above the list.
+                // Keep its space outside the scroll range, including when
+                // the first visible row is midway through a wrapped prompt.
+                .when(timer.is_some() || options.is_some(), |body| body.pt(px(34.)))
                 .when_some(notice, |body, notice| body.child(notice))
                 .child(self.render_transcript(window, cx))
                 .child(self.forms.clone())
-                .child(composer_column(self.render_composer(window, cx)))
+                .child(composer_column(
+                    self.render_composer(window, cx),
+                    composer_measurement,
+                ))
                 .child(self.render_picker(cx))
-                .when(!self.is_default_shell() && (timer.is_some() || options.is_some()), |body| {
+                // Source keeps the agent header visible in both shell layouts:
+                // its options menu is part of the panel, not the window chrome.
+                .when(timer.is_some() || options.is_some(), |body| {
                     let mut row = div()
                         .absolute()
                         .top_0()
@@ -10931,6 +11342,7 @@ impl VelaApp {
                     }
                     body.child(row)
                 })
+                .child(self.render_tangent_sheet(window, cx))
                 .into_any_element()
         };
         let usage_popup = self.usage_open.then(|| self.render_usage_popup(cx));
@@ -10949,6 +11361,7 @@ impl VelaApp {
                 )
             });
         let mut panel = div()
+            .debug_selector(|| "agent-panel-root".into())
             .relative()
             .on_key_down(cx.listener(|app, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key != "escape" {
@@ -11012,7 +11425,6 @@ impl VelaApp {
             .h_full()
             .flex()
             .flex_col()
-            .child(self.render_panel_tabs(cx))
             .when_some(back, |content, back| content.child(back))
             .child(body)
             .when_some(usage_popup, |content, popup| content.child(popup))
@@ -11057,13 +11469,15 @@ impl VelaApp {
             .id("settings-nav")
             .w(px(if self.is_default_shell() {
                 self.sidebar_width - 1.
+            } else if self.is_aurora_shell() {
+                AURORA_SIDEBAR_WIDTH
             } else {
                 self.sidebar_width
             }))
             .h_full()
             .flex_shrink_0()
             .when(self.is_default_shell(), |nav| nav.border_r_1())
-            .when(!self.is_default_shell(), |nav| {
+            .when(!self.is_default_shell() && !self.is_aurora_shell(), |nav| {
                 nav.border_1().rounded(px(PANEL_RADIUS))
             })
             .border_color(theme.border)
@@ -11076,7 +11490,9 @@ impl VelaApp {
             .child(
                 div()
                     .px(px(18.0))
-                    .pt(px(20.0))
+                    // Aurora has no titlebar row: the native window controls sit
+                    // over the sidebar, so the header starts below their strip.
+                    .pt(px(if self.is_aurora_shell() { 44.0 } else { 20.0 }))
                     .pb(px(16.0))
                     .mb(px(9.0))
                     .border_b_1()
@@ -11084,7 +11500,11 @@ impl VelaApp {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .child(tracked_label("PREFERENCES", 9., 0.15, theme.accent))
+                    .child(
+                        div()
+                            .debug_selector(|| "settings-nav-kicker".into())
+                            .child(tracked_label("PREFERENCES", 9., 0.15, theme.accent)),
+                    )
                     .child(
                         div()
                             .text_size(px(18.0))
@@ -11098,6 +11518,8 @@ impl VelaApp {
             (SettingsSection::Providers, "Providers", "cloud-download"),
             (SettingsSection::Voice, "Voice", "mic"),
             (SettingsSection::Model, "Model", "robot"),
+            (SettingsSection::Harnesses, "Harnesses", "agent-mode"),
+            (SettingsSection::Usage, "Usage", "dashboard"),
             (SettingsSection::Servers, "Servers", "server"),
             (SettingsSection::Mobile, "Mobile Setup", "dashboard"),
             (SettingsSection::About, "About", "dashboard"),
@@ -11106,6 +11528,7 @@ impl VelaApp {
             nav = nav.child(
                 div()
                     .id(SharedString::from(format!("settings-nav-{label}")))
+                    .debug_selector(move || format!("settings-nav-{label}"))
                     .role(gpui::Role::Button)
                     .aria_label(label)
                     .aria_selected(active)
@@ -11235,21 +11658,7 @@ impl VelaApp {
             .cursor_pointer()
             .when(agent_mode_active, |button| button.bg(theme.selected))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_agent_mode(cx)))
-            .child(crate::icons::inherited_glyph("agent-mode", 20.));
-        let can_add = self.occupied_panel_slots() < 8;
-        let add = control("titlebar-add")
-            .role(gpui::Role::Button)
-            .focusable()
-            .tab_stop(true)
-            .aria_label(if can_add {
-                "Add model panel"
-            } else {
-                "Agent panel limit reached"
-            })
-            .when(can_add, |button| button.cursor_pointer())
-            .opacity(if can_add { 1. } else { 0.45 })
-            .on_click(cx.listener(|this, _, _, cx| this.add_workspace_panel(cx)))
-            .child(crate::icons::inherited_glyph("square-plus", 20.));
+            .child(crate::icons::inherited_glyph("agent-mode-sparkle", 20.));
         let agent = control("titlebar-agent")
             .role(gpui::Role::Button)
             .focusable()
@@ -11271,6 +11680,7 @@ impl VelaApp {
             ));
         div()
             .id("titlebar")
+            .debug_selector(|| "titlebar".into())
             .relative()
             .h(px(TITLEBAR_HEIGHT))
             .w_full()
@@ -11328,7 +11738,6 @@ impl VelaApp {
                         cx.stop_propagation();
                     })
                     .child(agent_mode)
-                    .child(add)
                     .child(agent),
             )
             .when(self.is_default_shell(), |bar| {
@@ -11351,6 +11760,10 @@ impl VelaApp {
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::default();
+        // Aurora's search field says "Search"; restore the Codex field label
+        // when a Codex palette is active again.
+        self.session_search_input
+            .update(cx, |input, _| input.set_placeholder("Filter sessions…"));
         let session_list = self.render_session_rows(
             self.filtered_sessions.clone(),
             self.session_list.clone(),
@@ -11416,40 +11829,143 @@ impl VelaApp {
                             .text_size(px(18.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme.text)
-                            .child("Vela"),
+                            .when(self.sidebar_tab == SidebarTab::Sessions, |brand| {
+                                let expanded = self.harness_menu.is_some();
+                                let reveal = expanded || self.harness_brand_hovered;
+                                brand.child(
+                                    div()
+                                        .id("sidebar-brand-harness")
+                                        .debug_selector(|| "sidebar-brand-harness".into())
+                                        .role(Role::Button)
+                                        .aria_label("Switch harness")
+                                        .aria_expanded(expanded)
+                                        .relative()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(
+                                            |this, event: &gpui::ClickEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                // Anchor the menu directly under
+                                                // the brand; it clamps itself to
+                                                // the viewport when it renders.
+                                                let anchor = this
+                                                    .harness_brand_bounds
+                                                    .get()
+                                                    .map_or_else(
+                                                        || {
+                                                            point(
+                                                                event.position().x,
+                                                                event.position().y,
+                                                            )
+                                                        },
+                                                        |bounds| {
+                                                            point(
+                                                                bounds.left(),
+                                                                bounds.bottom(),
+                                                            )
+                                                        },
+                                                    );
+                                                this.toggle_harness_menu(anchor, cx);
+                                            },
+                                        ))
+                                        .on_hover(cx.listener(
+                                            |this, hovered: &bool, _, cx| {
+                                                if this.harness_brand_hovered != *hovered {
+                                                    this.harness_brand_hovered = *hovered;
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .debug_selector(|| {
+                                                    "sidebar-brand-title".into()
+                                                })
+                                                .child("Vela"),
+                                        )
+                                        .child(
+                                            div()
+                                                .debug_selector(move || {
+                                                    if reveal {
+                                                        "sidebar-brand-harness-chevron".into()
+                                                    } else {
+                                                        "sidebar-brand-harness-chevron-slot"
+                                                            .into()
+                                                    }
+                                                })
+                                                // Reserve the chevron's space so
+                                                // hover never reflows "Vela".
+                                                .w(px(12.))
+                                                .h(px(12.))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(9.))
+                                                .line_height(px(12.))
+                                                .text_color(theme.faint)
+                                                .opacity(if reveal { 1. } else { 0. })
+                                                .child("⌄"),
+                                        )
+                                        .child(
+                                            gpui::canvas(
+                                                {
+                                                    let bounds =
+                                                        self.harness_brand_bounds.clone();
+                                                    move |rect, _, _| {
+                                                        bounds.set(Some(rect))
+                                                    }
+                                                },
+                                                |_, _, _, _| {},
+                                            )
+                                            .absolute()
+                                            .size_full(),
+                                        ),
+                                )
+                            })
+                            .when(self.sidebar_tab != SidebarTab::Sessions, |brand| {
+                                brand.child("Vela")
+                            }),
                     )
                     .when(self.sidebar_tab == SidebarTab::Sessions, |header| {
                         header.child(
-                            div()
-                                .id("session-filter-toggle")
-                                .role(Role::Button)
-                                .aria_label(if self.session_search_open {
-                                    "Close session filter"
-                                } else {
-                                    "Filter sessions"
-                                })
-                                .track_focus(&self.session_filter_focus)
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.session_search_open = !this.session_search_open;
-                                    if this.session_search_open {
-                                        window
-                                            .focus(&this.session_search_input.focus_handle(cx), cx);
+                                div()
+                                    .id("session-filter-toggle")
+                                    .role(Role::Button)
+                                    .aria_label(if self.session_search_open {
+                                        "Close session filter"
                                     } else {
-                                        window.focus(&this.session_filter_focus, cx);
-                                        this.session_filter.clear();
-                                        this.session_search_input.update(cx, |input, cx| {
-                                            input.set_text(String::new(), cx)
-                                        });
-                                        this.refresh_session_filter();
-                                    }
-                                    cx.notify();
-                                }))
-                                .text_size(px(14.0))
-                                .font_family("codicon")
-                                .text_color(theme.faint)
-                                .child(icon("ea6d")),
-                        )
+                                        "Filter sessions"
+                                    })
+                                    .track_focus(&self.session_filter_focus)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.session_search_open = !this.session_search_open;
+                                        if this.session_search_open {
+                                            window.focus(
+                                                &this.session_search_input.focus_handle(cx),
+                                                cx,
+                                            );
+                                        } else {
+                                            window.focus(&this.session_filter_focus, cx);
+                                            this.session_filter.clear();
+                                            this.session_search_input.update(cx, |input, cx| {
+                                                input.set_text(String::new(), cx)
+                                            });
+                                            this.refresh_session_filter();
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .text_size(px(14.0))
+                                    .font_family("codicon")
+                                    .text_color(theme.faint)
+                                    .child(icon("ea6d")),
+                            )
                     }),
             )
             .child(body)
@@ -11547,6 +12063,12 @@ impl VelaApp {
                     ),
             ),
         );
+        if self.connection != ConnectionState::Ready {
+            // The session list belongs to whichever runtime is connected. While
+            // a harness switch is connecting (or after it failed), say so here
+            // instead of leaving an empty list as the only feedback.
+            body = body.child(self.render_session_connection_state(cx));
+        }
         if self.session_bulk_selection.is_some() {
             body = body.child(self.render_session_bulk_bar(cx));
         }
@@ -11732,6 +12254,7 @@ impl VelaApp {
         let weak = cx.weak_entity();
         let mut list = div()
             .id("changes-list")
+            .debug_selector(|| "changes-list".into())
             .flex_1()
             .min_h_0()
             .w_full()
@@ -12153,6 +12676,787 @@ impl VelaApp {
         let mut out = Vec::new();
         walk(&self.files, 0, &self.expanded, &self.children, &mut out);
         out
+    }
+
+    /// The tangent boundary currently filtering `session`, including a Begin
+    /// whose acknowledgement has not arrived yet.
+    fn active_tangent_boundary_id(&self, session: &str) -> Option<String> {
+        self.tangent_boundaries
+            .get(session)
+            .map(|boundary| boundary.boundary_message_id.clone())
+            .or_else(|| {
+                self.tangent_pending
+                    .as_ref()
+                    .filter(|(pending, _)| pending == session)
+                    .map(|(_, boundary)| boundary.clone())
+            })
+    }
+
+    /// The boundary for a tangent opened from `clicked`: the last completed
+    /// assistant message at or before it. The engine transcript is authoritative;
+    /// the current block projection is the fallback for a session whose view is
+    /// still loading.
+    fn tangent_boundary_candidate(
+        &self,
+        session: &str,
+        clicked: &str,
+    ) -> Result<String, &'static str> {
+        if let Some(view) = self.engine.view(session) {
+            let from_messages = view.with_transcript(|transcript| {
+                boundary_in_messages(transcript.messages(), clicked)
+            });
+            if from_messages.is_ok() {
+                return from_messages;
+            }
+        }
+        boundary_in_blocks(&self.blocks, clicked)
+    }
+
+    fn open_message_menu(
+        &mut self,
+        session: &str,
+        message_id: &str,
+        answer_key: Option<&str>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (boundary, reason) = match self.tangent_boundary_candidate(session, message_id) {
+            Ok(boundary) => (Some(boundary), None),
+            Err(reason) => (None, Some(reason)),
+        };
+        self.message_menu = Some(MessageMenu {
+            session: session.to_owned(),
+            message_id: message_id.to_owned(),
+            answer_key: answer_key.map(str::to_owned),
+            text: text.to_owned(),
+            position: self
+                .composer_bounds
+                .map(|bounds| bounds.origin)
+                .unwrap_or_else(|| point(px(24.), px(24.))),
+            boundary,
+            reason,
+        });
+        let origin = window.mouse_position();
+        if let Some(menu) = self.message_menu.as_mut() {
+            menu.position = origin;
+        }
+        window.focus(&self.message_menu_focus[0], cx);
+        cx.notify();
+    }
+
+    fn close_message_menu(&mut self, cx: &mut Context<Self>) {
+        if self.message_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn message_menu_text(&self, menu: &MessageMenu) -> String {
+        menu.answer_key
+            .as_deref()
+            .and_then(|key| self.answer_markdown(&menu.session, key))
+            .unwrap_or_else(|| menu.text.clone())
+    }
+
+    fn answer_markdown(&self, session: &str, key: &str) -> Option<String> {
+        self.engine.view(session)?.with_transcript(|transcript| {
+            transcript.message(key).map(transcript_view::answer_text)
+        })
+    }
+
+    fn copy_message_menu(&mut self, cx: &mut Context<Self>) {
+        let Some(menu) = self.message_menu.take() else {
+            return;
+        };
+        let text = self.message_menu_text(&menu);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        cx.notify();
+    }
+
+    fn save_message_menu(&mut self, cx: &mut Context<Self>) {
+        let Some(menu) = self.message_menu.take() else {
+            return;
+        };
+        let text = self.message_menu_text(&menu);
+        let name = message_export_name(&menu.message_id);
+        let workspace = self.workspace_directory();
+        let directory = if workspace.is_empty() {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        } else {
+            PathBuf::from(workspace)
+        };
+        let receiver = cx.prompt_for_new_path(&directory, Some(&name));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = receiver.await else {
+                return;
+            };
+            let content = text;
+            let write_path = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { std::fs::write(&write_path, content) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let (message, failed) = match result {
+                    Ok(()) => (format!("Saved message to {}", path.display()), false),
+                    Err(error) => (format!("Could not save message: {error}"), true),
+                };
+                app.toasts.update(cx, |toasts, cx| toasts.push(message, failed, cx));
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn begin_tangent_at(
+        &mut self,
+        session: &str,
+        boundary: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_request += 1;
+        let request = self.file_request;
+        self.tangent_begin_requests
+            .insert(request, (session.to_owned(), boundary.to_owned()));
+        self.tangent_pending = Some((session.to_owned(), boundary.to_owned()));
+        self.tangent_error = None;
+        self.engine
+            .begin_tangent(request, session.to_owned(), boundary.to_owned());
+        self.clear_tangent_turn_anchor(session);
+        self.open_tangent_sheet(session);
+        self.rebuild_conversation_rows(session, cx);
+        window.focus(&self.tangent_focus, cx);
+        cx.notify();
+    }
+
+    /// A filtered view has no row for a prompt after the boundary, so any
+    /// pending turn anchor must be released instead of dangling in the list.
+    fn clear_tangent_turn_anchor(&mut self, session: &str) {
+        if self.active_id.as_deref() == Some(session) {
+            self.transcript_viewport.release_turn_anchor(&self.transcript_list);
+        }
+        self.turn_anchors.cancel(session);
+    }
+
+    fn open_tangent_sheet(&mut self, session: &str) {
+        if self.tangent_session.as_deref() != Some(session) {
+            self.tangent_composer.clear();
+            self.tangent_error = None;
+        }
+        self.tangent_session = Some(session.to_owned());
+        self.tangent_open = true;
+        self.tangent_list.set_follow_mode(gpui::FollowMode::Tail);
+    }
+
+    /// On a completed End the runtime has reverted to the boundary. Trim the
+    /// local projection immediately so the main transcript never paints the
+    /// side conversation while the engine re-opens and re-reads the session.
+    fn truncate_tangent_blocks(&mut self, session: &str, boundary: &str) {
+        if self.active_id.as_deref() != Some(session) {
+            return;
+        }
+        let split = transcript_view::tangent_split(&self.blocks, Some(boundary));
+        if split < self.blocks.len() {
+            self.blocks = Arc::new(self.blocks[..split].to_vec());
+        }
+    }
+
+    fn clear_tangent_sheet(&mut self) {
+        self.tangent_open = false;
+        self.tangent_session = None;
+        self.tangent_pending = None;
+        self.tangent_error = None;
+        self.tangent_rows = Arc::new(Vec::new());
+        self.tangent_list.reset(0);
+    }
+
+    /// Back and End share the same action while idle. While a turn runs, Back
+    /// only reveals the filtered conversation; End is disabled because the
+    /// engine would reject a revert mid-stream.
+    fn back_to_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.active_id.clone() else {
+            return;
+        };
+        if self.phase.is_active() {
+            self.tangent_open = false;
+            cx.notify();
+            return;
+        }
+        self.end_tangent(&session, window, cx);
+    }
+
+    fn end_tangent(&mut self, session: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.phase.is_active() {
+            return;
+        }
+        if self.active_tangent_boundary_id(session).is_none() {
+            self.clear_tangent_sheet();
+            cx.notify();
+            return;
+        }
+        self.file_request += 1;
+        let request = self.file_request;
+        self.tangent_end_requests
+            .insert(request, session.to_owned());
+        self.tangent_error = None;
+        #[cfg(test)]
+        self.tangent_end_calls.push((session.to_owned(), false));
+        self.engine.end_tangent(request, session.to_owned(), false);
+        window.focus(&self.composer_focus, cx);
+        cx.notify();
+    }
+
+    fn send_tangent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.active_id.clone() else {
+            return;
+        };
+        let text = self.tangent_composer.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        self.engine
+            .prompt_with_behavior(session.clone(), text.clone(), Vec::new(), None);
+        #[cfg(test)]
+        self.tangent_sent.push((session.clone(), text));
+        self.tangent_composer.clear();
+        self.tangent_input
+            .update(cx, |input, cx| input.set_text(String::new(), cx));
+        self.tangent_list.set_follow_mode(gpui::FollowMode::Tail);
+        self.tangent_list.scroll_to_end();
+        window.focus(&self.tangent_focus, cx);
+        cx.notify();
+    }
+
+    fn tangent_excerpt(&self, boundary: &str) -> String {
+        let text = self
+            .blocks
+            .iter()
+            .rev()
+            .find(|block| block.message_id.as_ref() == boundary && block.kind == BlockKind::Assistant)
+            .map(|block| block.text.to_string())
+            .unwrap_or_else(|| "the selected message".to_owned());
+        let first = text.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
+        let mut excerpt: String = first.trim().chars().take(90).collect();
+        if first.trim().chars().count() > 90 {
+            excerpt.push('…');
+        }
+        excerpt
+    }
+
+    fn render_message_menu(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(menu) = &self.message_menu else {
+            return div().into_any_element();
+        };
+        let theme = Theme::default();
+        let size = window.viewport_size();
+        let position = menu.position;
+        let width = px(210.);
+        let left = position
+            .x
+            .max(px(4.))
+            .min((size.width - width - px(4.)).max(px(4.)));
+        let top = position
+            .y
+            .max(px(4.))
+            .min((size.height - px(150.)).max(px(4.)));
+        let tangent_enabled = menu.boundary.is_some();
+        let tangent_reason = menu.reason.unwrap_or("No completed response at or before this message.");
+        let focused = |index: usize| self.message_menu_focus[index].clone();
+        let item = |index: usize,
+                    id: &'static str,
+                    selector: &'static str,
+                    label: &'static str,
+                    description: Option<&'static str>,
+                    enabled: bool| {
+            let mut item = div()
+                .id(id)
+                .debug_selector(move || selector.into())
+                .role(gpui::Role::MenuItem)
+                .aria_label(label)
+                .track_focus(&focused(index))
+                .w_full()
+                .min_h(px(28.))
+                .px(px(8.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .text_size(px(12.))
+                .text_color(if enabled { theme.text } else { theme.faint })
+                .opacity(if enabled { 1. } else { 0.5 })
+                .when_some(description, |item, description| {
+                    item.aria_description(description)
+                });
+            if enabled {
+                item = item.cursor_pointer().hover(|style| style.bg(theme.selected));
+                item.child(label)
+            } else {
+                item.flex_col()
+                    .items_start()
+                    .justify_center()
+                    .py(px(3.))
+                    .child(label)
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .line_height(px(12.))
+                            .text_color(theme.faint)
+                            .whitespace_normal()
+                            .child(description.unwrap_or_default()),
+                    )
+            }
+        };
+        let copy = item(0, "message-menu-copy", "message-menu-copy", "Copy", None, true);
+        let save = item(1, "message-menu-save", "message-menu-save", "Save", None, true);
+        let tangent = if tangent_enabled {
+            item(
+                2,
+                "message-menu-tangent",
+                "message-menu-tangent",
+                "Go off on a tangent",
+                None,
+                true,
+            )
+        } else {
+            item(
+                2,
+                "message-menu-tangent-disabled",
+                "message-menu-tangent-disabled",
+                "Go off on a tangent",
+                Some(tangent_reason),
+                false,
+            )
+        };
+        div()
+            .id("message-menu-layer")
+            .absolute()
+            .size_full()
+            .occlude()
+            .on_click(cx.listener(|app, _, _, cx| app.close_message_menu(cx)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|app, _, _, cx| app.close_message_menu(cx)),
+            )
+            .child(
+                div()
+                    .id("message-menu")
+                    .debug_selector(|| "message-menu".into())
+                    .role(gpui::Role::Menu)
+                    .aria_label("Message actions")
+                    .absolute()
+                    .left(left)
+                    .top(top)
+                    .w(width)
+                    .p(px(4.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .bg(theme.elevated)
+                    .shadow(theme.large_shadow())
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                    .on_mouse_down_out(cx.listener(|app, _, _, cx| app.close_message_menu(cx)))
+                    .on_key_down(cx.listener(|app, event: &KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "escape" {
+                            app.close_message_menu(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        copy.on_click(cx.listener(|app, _, _, cx| {
+                            cx.stop_propagation();
+                            app.copy_message_menu(cx);
+                        }))
+                        .on_key_down(cx.listener(|app, event: &KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                app.copy_message_menu(cx);
+                                cx.stop_propagation();
+                            }
+                        })),
+                    )
+                    .child(
+                        save.on_click(cx.listener(|app, _, _, cx| {
+                            cx.stop_propagation();
+                            app.save_message_menu(cx);
+                        }))
+                        .on_key_down(cx.listener(|app, event: &KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                app.save_message_menu(cx);
+                                cx.stop_propagation();
+                            }
+                        })),
+                    )
+                    .child(div().h(px(1.)).mx(px(2.)).my(px(3.)).bg(theme.border))
+                    .child(if tangent_enabled {
+                        tangent
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                cx.stop_propagation();
+                                let Some(session) = app.message_menu.as_ref().map(|menu| menu.session.clone()) else {
+                                    return;
+                                };
+                                let Some(boundary) = app
+                                    .message_menu
+                                    .as_ref()
+                                    .and_then(|menu| menu.boundary.clone())
+                                else {
+                                    return;
+                                };
+                                app.message_menu = None;
+                                app.begin_tangent_at(&session, &boundary, window, cx);
+                            }))
+                            .on_key_down(cx.listener(move |app, event: &KeyDownEvent, window, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    let Some(session) = app.message_menu.as_ref().map(|menu| menu.session.clone()) else {
+                                        return;
+                                    };
+                                    let Some(boundary) = app
+                                        .message_menu
+                                        .as_ref()
+                                        .and_then(|menu| menu.boundary.clone())
+                                    else {
+                                        return;
+                                    };
+                                    app.message_menu = None;
+                                    app.begin_tangent_at(&session, &boundary, window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                    } else {
+                        tangent
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_tangent_sheet(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(session) = self.tangent_session.clone() else {
+            return div().into_any_element();
+        };
+        if !self.tangent_open {
+            return div().into_any_element();
+        }
+        let Some(boundary) = self.active_tangent_boundary_id(&session) else {
+            return div().into_any_element();
+        };
+        let theme = Theme::default();
+        let busy = self.phase.is_active();
+        let excerpt = self.tangent_excerpt(&boundary);
+        let split = transcript_view::tangent_split(&self.blocks, Some(&boundary));
+        let tail = self.blocks[split..].to_vec();
+        self.tangent_ui.markdown.install(self.transcript_ui.markdown.snapshot());
+        self.tangent_ui.markdown.attach_session(&session);
+        let rows = Arc::new(transcript_view::project(
+            &tail,
+            busy,
+            &session,
+            &self.tangent_ui,
+        ));
+        transcript_view::configure_selection_order(&mut self.tangent_ui, &rows);
+        self.tangent_rows = rows.clone();
+        if self.tangent_list.item_count() != rows.len() {
+            self.tangent_list.reset(rows.len());
+        }
+        let list_state = self.tangent_list.clone();
+        let list_rows = rows.clone();
+        let list_session = session.clone();
+        let owner = cx.weak_entity();
+        let transcript = list(list_state, move |index, window, cx| {
+            let Some(row) = list_rows.get(index) else {
+                return div().into_any_element();
+            };
+            let key = transcript_view::tangent_row_key(row).clone();
+            let selector = format!("tangent-row:{index}:{key}");
+            let element = owner
+                .update(cx, |app, cx| {
+                    app.render_tangent_row(&list_session, row, window, cx)
+                })
+                .unwrap_or_else(|_| div().into_any_element());
+            div().debug_selector(move || selector.clone()).child(element).into_any_element()
+        });
+        let back = div()
+            .id("tangent-back")
+            .debug_selector(|| "tangent-back".into())
+            .role(Role::Button)
+            .aria_label("Back to conversation")
+            .track_focus(&self.tangent_back_focus)
+            .tab_stop(true)
+            .focusable()
+            .px(px(8.))
+            .h(px(26.))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border)
+            .text_size(px(11.5))
+            .text_color(theme.text)
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.selected))
+            .on_click(cx.listener(|app, _, window, cx| {
+                cx.stop_propagation();
+                app.back_to_conversation(window, cx);
+            }))
+            .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    app.back_to_conversation(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(glyph("chevron-left", 12., theme.text))
+            .child("Back to conversation");
+        let end = {
+            let mut end = div()
+                .id("tangent-end")
+                .debug_selector(|| "tangent-end".into())
+                .role(Role::Button)
+                .aria_label("End tangent")
+                .aria_description(if busy {
+                    "Wait for the current turn to finish before ending the tangent"
+                } else {
+                    "End the tangent and restore the main conversation"
+                })
+                .px(px(8.))
+                .h(px(26.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .text_size(px(11.5))
+                .text_color(if busy { theme.faint } else { theme.red })
+                .opacity(if busy { 0.5 } else { 1. });
+            if busy {
+                end = end.a11y_synthetic_children(|builder| {
+                    builder.parent_node().set_disabled();
+                });
+            } else {
+                end = end
+                    .track_focus(&self.tangent_end_focus)
+                    .tab_stop(true)
+                    .focusable()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.selected))
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(session) = app.active_id.clone() {
+                            app.end_tangent(&session, window, cx);
+                        }
+                    }))
+                    .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            if let Some(session) = app.active_id.clone() {
+                                app.end_tangent(&session, window, cx);
+                            }
+                            cx.stop_propagation();
+                        }
+                    }));
+            }
+            end.child("End tangent")
+        };
+        let header = div()
+            .id("tangent-header")
+            .debug_selector(|| "tangent-header".into())
+            .flex_shrink_0()
+            .px(px(16.))
+            .py(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text)
+                    .child(glyph("git-branch", 13., theme.accent))
+                    .child("Tangent"),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "tangent-excerpt".into())
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(theme.dim)
+                    .child(SharedString::from(format!("Branched from “{excerpt}”"))),
+            )
+            .child(back)
+            .child(end);
+        let error = self.tangent_error.clone().map(|error| {
+            div()
+                .debug_selector(|| "tangent-error".into())
+                .flex_shrink_0()
+                .mx(px(16.))
+                .mt(px(8.))
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .bg(theme.red.opacity(0.12))
+                .text_size(px(11.5))
+                .text_color(theme.red)
+                .child(SharedString::from(error))
+        });
+        let send_enabled = !self.tangent_composer.trim().is_empty();
+        let composer = div()
+            .flex_shrink_0()
+            .px(px(16.))
+            .py(px(12.))
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .bg(theme.compose)
+                    .px(px(12.))
+                    .py(px(8.))
+                    .flex()
+                    .items_end()
+                    .gap(px(8.))
+                    .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "enter" && !event.keystroke.modifiers.shift {
+                            app.send_tangent(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.tangent_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("tangent-send")
+                            .debug_selector(|| "tangent-send".into())
+                            .role(Role::Button)
+                            .aria_label("Send tangent prompt")
+                            .track_focus(&self.tangent_send_focus)
+                            .tab_stop(send_enabled)
+                            .focusable()
+                            .size(px(28.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(7.))
+                            .bg(if send_enabled {
+                                theme.accent
+                            } else {
+                                theme.inset
+                            })
+                            .text_color(if send_enabled {
+                                theme.compose
+                            } else {
+                                theme.faint
+                            })
+                            .when(send_enabled, |button| {
+                                button
+                                    .cursor_pointer()
+                                    .hover(|style| style.opacity(0.85))
+                            })
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                if !app.tangent_composer.trim().is_empty() {
+                                    app.send_tangent(window, cx);
+                                }
+                            }))
+                            .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                    && !app.tangent_composer.trim().is_empty()
+                                {
+                                    app.send_tangent(window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .child(glyph("arrow-up", 14., if send_enabled {
+                                theme.compose
+                            } else {
+                                theme.faint
+                            })),
+                    ),
+            );
+        div()
+            .id("tangent-sheet")
+            .debug_selector(|| "tangent-sheet".into())
+            .role(Role::Group)
+            .aria_label("Tangent conversation")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .occlude()
+            .bg(theme.agent)
+            .flex()
+            .flex_col()
+            .child(header)
+            .when_some(error, |sheet, error| sheet.child(error))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px(px(16.))
+                    .pt(px(8.))
+                    .child(div().size_full().child(transcript)),
+            )
+            .child(composer)
+            .into_any_element()
+    }
+
+    fn render_tangent_chip(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let session = self.active_id.clone()?;
+        self.active_tangent_boundary_id(&session)?;
+        let theme = Theme::default();
+        Some(
+            div()
+                .id("tangent-open-chip")
+                .debug_selector(|| "tangent-open-chip".into())
+                .role(Role::Group)
+                .aria_label("Tangent open")
+                .absolute()
+                .top(px(8.))
+                .left(px(20.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(999.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.elevated)
+                .text_size(px(11.))
+                .text_color(theme.dim)
+                .child(glyph("git-branch", 11., theme.accent))
+                .child("Tangent open")
+                .child(
+                    div()
+                        .id("tangent-chip-back")
+                        .debug_selector(|| "tangent-chip-back".into())
+                        .role(Role::Button)
+                        .aria_label("Back to conversation")
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_color(theme.text)
+                        .hover(|style| style.bg(theme.selected))
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            cx.stop_propagation();
+                            app.back_to_conversation(window, cx);
+                        }))
+                        .child("Back"),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_transcript(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -12677,6 +13981,7 @@ impl VelaApp {
             .child(body)
             .into_any_element();
         div()
+            .debug_selector(|| "workspace-terminal".into())
             .h(px(self.tray.height))
             .w_full()
             .flex_shrink_0()
@@ -13193,11 +14498,35 @@ impl VelaApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::default();
+        // Only the top-left group can sit under the native traffic lights.
+        let aurora_leading_inset = if index == 0 {
+            self.aurora_main_left_inset()
+        } else {
+            0.
+        };
         let workspace = key
             .as_ref()
             .map(|key| key.workspace.clone())
             .unwrap_or_else(|| self.document_workspace());
-        let is_active = self.active_editor_group(&workspace) == index;
+        let flash = self.editor_group_focus_flash(index, &workspace, cx);
+        let drop_target = self
+            .editor_tab_drag_target
+            .as_ref()
+            .is_some_and(|(target_workspace, target)| {
+                target_workspace == &workspace && *target == index
+            });
+        // A faint accent wash marks the group that would receive the dragged
+        // tab. Blending the token keeps the editor text readable and adds no
+        // layout.
+        let pane_bg = if drop_target {
+            theme.editor.blend(theme.accent_soft)
+        } else {
+            theme.editor
+        };
+        let header_selector = format!("editor-group-header-{index}");
+        let hint_selector = format!("editor-group-drop-hint-{index}");
+        let indicator_selector = format!("editor-group-drop-indicator-{index}");
+        let drag_workspace = workspace.clone();
         let activation_key = key.clone();
         let body = match key {
             Some(key) => {
@@ -13211,7 +14540,7 @@ impl VelaApp {
                     true,
                     &format!("editor-breadcrumb-pane-{index}"),
                 );
-                let editor = self.editor_view(key, cx);
+                let editor = self.editor_view(index, key, cx);
                 let mut actions = div().flex().items_center().gap(px(2.));
                 if index == 0 {
                     actions = actions.child(
@@ -13252,28 +14581,32 @@ impl VelaApp {
                             .text_color(theme.faint)
                             .cursor_pointer()
                             .hover(|style| style.bg(theme.selected).text_color(theme.text))
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                app.close_editor_group(index - 1, cx);
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.close_editor_group(index - 1, window, cx);
                             }))
                             .child("×"),
                     );
                 }
                 div()
                     .size_full()
-                    .bg(theme.editor)
+                    .bg(pane_bg)
                     .flex()
                     .flex_col()
                     .child(
                         div()
+                            .debug_selector(move || header_selector.clone())
                             .h(px(40.))
                             .flex_shrink_0()
-                            .px(px(10.))
+                            .pl(px(10. + aurora_leading_inset))
+                            .pr(px(10.))
                             .flex()
                             .items_center()
                             .gap(px(8.))
                             .border_b_1()
                             .border_color(theme.border)
-                            .when(is_active, |header| header.bg(theme.selected))
+                            .when(flash > 0., |header| {
+                                header.bg(theme.selected.opacity(flash))
+                            })
                             .child(path)
                             .child(div().flex_1())
                             .child(actions),
@@ -13283,13 +14616,21 @@ impl VelaApp {
             }
             None => {
                 let mut header = div()
+                    .debug_selector({
+                        let selector = header_selector.clone();
+                        move || selector.clone()
+                    })
                     .h(px(40.))
                     .flex_shrink_0()
-                    .px(px(10.))
+                    .pl(px(10. + aurora_leading_inset))
+                    .pr(px(10.))
                     .flex()
                     .items_center()
                     .border_b_1()
                     .border_color(theme.border)
+                    .when(flash > 0., |header| {
+                        header.bg(theme.selected.opacity(flash))
+                    })
                     .child(div().flex_1());
                 if index > 0 {
                     header = header.child(
@@ -13310,15 +14651,15 @@ impl VelaApp {
                             .text_color(theme.faint)
                             .cursor_pointer()
                             .hover(|style| style.bg(theme.selected).text_color(theme.text))
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                app.close_editor_group(index - 1, cx);
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.close_editor_group(index - 1, window, cx);
                             }))
                             .child("×"),
                     );
                 }
                 div()
                     .size_full()
-                    .bg(theme.editor)
+                    .bg(pane_bg)
                     .flex()
                     .flex_col()
                     .child(header)
@@ -13330,26 +14671,35 @@ impl VelaApp {
                             .items_center()
                             .justify_center()
                             .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.dim)
-                                    .child("Empty editor group"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(theme.faint)
-                                    .child("Open a file from the Explorer to show it here."),
-                            ),
+                            .when(!drop_target, |empty| {
+                                empty
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.dim)
+                                            .child("Empty editor group"),
+                                    )
+                                    .child(div().text_size(px(11.)).text_color(theme.faint).child(
+                                        "Open a file from the Explorer to show it here.",
+                                    ))
+                            })
+                            .when(drop_target, |empty| {
+                                empty.child(
+                                    div()
+                                        .debug_selector(move || hint_selector.clone())
+                                        .text_size(px(12.))
+                                        .text_color(theme.dim)
+                                        .child("Drop a tab here"),
+                                )
+                            }),
                     )
                     .into_any_element()
             }
         };
         let group_id = format!("editor-group-{index}");
         let selector = group_id.clone();
-        let pane = div()
+        let mut pane = div()
             .id(SharedString::from(group_id))
             .debug_selector(move || selector.clone())
             .role(Role::Group)
@@ -13362,41 +14712,49 @@ impl VelaApp {
             .can_drop(|value, _, _| {
                 value.downcast_ref::<tabs::DraggedEditorTab>().is_some()
             })
-            .drag_over::<tabs::DraggedEditorTab>(|style, _, _, _| {
-                style.bg(Theme::default().selected)
-            })
-            .on_drop(cx.listener(move |app, drag: &tabs::DraggedEditorTab, window, cx| {
-                app.move_document_to_editor_group(drag.key.clone(), index, window, cx);
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |app, _, window, cx| {
+            .on_drag_move::<tabs::DraggedEditorTab>(cx.listener(
+                move |app, event: &gpui::DragMoveEvent<tabs::DraggedEditorTab>, _, cx| {
+                    if !event.bounds.contains(&event.event.position) {
+                        return;
+                    }
+                    let target = (drag_workspace.clone(), index);
+                    if app.editor_tab_drag_target.as_ref() != Some(&target) {
+                        app.editor_tab_drag_target = Some(target);
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_drop(cx.listener(
+                move |app, drag: &tabs::DraggedEditorTab, window, cx| {
+                    app.editor_tab_drag_target = None;
+                    app.move_document_to_editor_group(drag.key.clone(), index, window, cx);
+                },
+            ))
+            .capture_any_mouse_down(cx.listener(
+                move |app, event: &MouseDownEvent, window, cx| {
+                    if event.button != MouseButton::Left {
+                        return;
+                    }
                     app.activate_editor_group(index, activation_key.clone(), window, cx);
-                }),
-            )
+                },
+            ))
             .child(body);
+        if drop_target {
+            // A hairline accent outline on the receiving group. It is painted
+            // as an absolute overlay so showing it cannot shift content.
+            pane = pane.child(
+                div()
+                    .debug_selector(move || indicator_selector.clone())
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .border_1()
+                    .border_color(theme.accent),
+            );
+        }
         pane.into_any_element()
     }
-
-/// Narrow editors show the last two path components; the workspace name is
-/// dropped so the file name remains readable instead of collapsing to one
-/// character.
-fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<String> {
-    if compact {
-        let mut tail = rel
-            .split('/')
-            .rev()
-            .take(2)
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        tail.reverse();
-        tail
-    } else {
-        std::iter::once(workspace_name.to_owned())
-            .chain(rel.split('/').map(str::to_owned))
-            .collect()
-    }
-}
 
     fn render_editor_path(
         &self,
@@ -13475,8 +14833,33 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
         path.into_any_element()
     }
 
+/// Narrow editors show the last two path components; the workspace name is
+/// dropped so the file name remains readable instead of collapsing to one
+/// character.
+fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<String> {
+    if compact {
+        let mut tail = rel
+            .split('/')
+            .rev()
+            .take(2)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        tail.reverse();
+        tail
+    } else {
+        std::iter::once(workspace_name.to_owned())
+            .chain(rel.split('/').map(str::to_owned))
+            .collect()
+    }
+}
+
     fn render_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.reconcile_editor_groups();
+        // A drag that ended without a drop (cancel, window loss) leaves no
+        // indicator behind.
+        if self.editor_tab_drag_target.is_some() && !cx.has_active_drag() {
+            self.editor_tab_drag_target = None;
+        }
         let theme = Theme::default();
         let workspace_name = self
             .active_id
@@ -13497,17 +14880,14 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
         let Some(editor) = documents.get(key) else {
             return div().flex_1().child("Loading file…").into_any_element();
         };
-        let dirty = editor.dirty();
         let conflict = editor.conflict.clone();
         let has_conflict = conflict.is_some();
         let deleted = editor.deleted;
         let compact = f32::from(window.viewport_size().width) < 900.;
         let path = self.render_editor_path(&workspace_name, &rel, compact, "editor-breadcrumb");
-        let can_save = dirty && conflict.is_none();
         let (cursor_line, cursor_col) = editor.line_col();
         let key = key.clone();
         drop(documents);
-        let editor = self.editor_view(key.clone(), cx);
         let conflict_banner =
             conflict.map(|change| self.render_conflict_banner(key.clone(), change, window, cx));
         let status_anchor = cx.weak_entity();
@@ -13516,7 +14896,10 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
         } else {
             None
         };
-        let group_keys = std::iter::once(Some(key.clone()))
+        // Group 0 renders its own selection; the globally active document may
+        // belong to a focused secondary group.
+        let group_zero = self.editor_group_main_document(&workspace);
+        let group_keys = std::iter::once(group_zero)
             .chain(self.editor_group_layout(&workspace).iter().cloned())
             .collect::<Vec<_>>();
         let group_count = group_keys.len();
@@ -13525,7 +14908,7 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
         let drag_axis = self.editor_group_drag.map(|drag| drag.axis);
         let group_measure = cx.weak_entity();
         let editor_pane = if group_count == 1 {
-            editor.into_any_element()
+            self.editor_view(0, key.clone(), cx).into_any_element()
         } else {
             let cells = crate::editor_groups::group_cells(group_count, fraction_x, fraction_y);
             let mut panes = Vec::new();
@@ -13632,14 +15015,14 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                     .absolute()
                     .left(relative(fraction_x))
                     .top_0()
-                    .ml(px(-2.5))
-                    .w(px(5.))
+                    .ml(px(-4.5))
+                    // A 1px rule with a 9px invisible hit area, like VS Code's
+                    // split border: thin to look at, easy to grab.
+                    .w(px(9.))
                     .h(relative(x_height))
-                    .bg(if drag_axis == Some(EditorGroupAxis::Horizontal) {
-                        theme.accent
-                    } else {
-                        theme.border
-                    })
+                    .flex()
+                    .justify_center()
+                    .bg(theme::rgba(0, 0, 0, 0.))
                     .cursor(CursorStyle::ResizeColumn)
                     .role(Role::Splitter)
                     .aria_label("Resize editor columns")
@@ -13674,6 +15057,17 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                             cx.stop_propagation();
                             cx.notify();
                         }),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "editor-group-divider-x-line".into())
+                            .w(px(1.))
+                            .h_full()
+                            .bg(if drag_axis == Some(EditorGroupAxis::Horizontal) {
+                                theme.accent
+                            } else {
+                                theme.border
+                            }),
                     ),
             );
             if group_count >= 3 {
@@ -13684,14 +15078,13 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                         .absolute()
                         .top(relative(fraction_y))
                         .left_0()
-                        .mt(px(-2.5))
+                        .mt(px(-4.5))
                         .w_full()
-                        .h(px(5.))
-                        .bg(if drag_axis == Some(EditorGroupAxis::Vertical) {
-                            theme.accent
-                        } else {
-                            theme.border
-                        })
+                        .h(px(9.))
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .bg(theme::rgba(0, 0, 0, 0.))
                         .cursor(CursorStyle::ResizeRow)
                         .role(Role::Splitter)
                         .aria_label("Resize editor rows")
@@ -13726,6 +15119,17 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                                 cx.stop_propagation();
                                 cx.notify();
                             }),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "editor-group-divider-y-line".into())
+                                .h(px(1.))
+                                .w_full()
+                                .bg(if drag_axis == Some(EditorGroupAxis::Vertical) {
+                                    theme.accent
+                                } else {
+                                    theme.border
+                                }),
                         ),
                 );
             }
@@ -13755,7 +15159,8 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                 div()
                     .h(px(52.))
                     .flex_shrink_0()
-                    .px(px(10.))
+                    .pl(px(10. + self.aurora_main_left_inset()))
+                    .pr(px(10.))
                     .pt(px(8.))
                     .pb(px(14.))
                     .flex()
@@ -13836,32 +15241,10 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                         }
                         controls
                     })
-                    .when(can_save, |bar| {
-                        bar.child(
-                            div()
-                                .id("editor-save-button")
-                                .role(gpui::Role::Button)
-                                .aria_label(SharedString::from(format!(
-                                    "Save {}",
-                                    rel.rsplit('/').next().unwrap_or(&rel)
-                                )))
-                                .h(px(24.))
-                                .px(px(12.))
-                                .rounded(px(999.))
-                                .flex()
-                                .items_center()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.dim)
-                                .cursor_pointer()
-                                .hover(|style| style.bg(theme.selected).text_color(theme.text))
-                                .on_click(cx.listener(|app, _, _, cx| app.save_editor(cx)))
-                                .child("Save"),
-                        )
-                    })
                     .child(
                         div()
                             .id("editor-status-menu")
+                            .debug_selector(|| "editor-status-menu".into())
                             .relative()
                             .role(Role::Button)
                             .aria_label("Editor status and actions")
@@ -13965,9 +15348,9 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
             }
         }
         self.file_error = None;
-        let editor = self.editor_view(key, cx);
+        let group = self.editor_view_group(&key);
+        let editor = self.focus_editor_view(group, key, window, cx);
         editor.update(cx, |_, cx| cx.notify());
-        window.focus(&editor.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -14219,7 +15602,7 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
     fn render_settings_header(
         &mut self,
         title: &'static str,
-        description: &'static str,
+        description: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::default();
@@ -14284,7 +15667,7 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                                     .mt(px(3.))
                                     .text_size(px(12.0))
                                     .text_color(theme.faint)
-                                    .child(description),
+                                    .child(description.into()),
                             ),
                     )
                     .child(
@@ -14331,7 +15714,7 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
     fn render_settings_body(
         &mut self,
         title: &'static str,
-        description: &'static str,
+        description: impl Into<SharedString>,
         body: AnyElement,
         window: &Window,
         cx: &mut Context<Self>,
@@ -14654,6 +16037,8 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
             SettingsSection::Providers => self.render_settings_providers(window, cx),
             SettingsSection::Voice => self.render_settings_voice(window, cx),
             SettingsSection::Model => self.render_settings_model(window, cx),
+            SettingsSection::Harnesses => self.render_settings_harnesses(window, cx),
+            SettingsSection::Usage => self.render_settings_usage(window, cx),
             SettingsSection::Servers => self.render_settings_servers(window, cx),
             SettingsSection::Mobile => self.render_settings_mobile(window, cx),
             SettingsSection::About => self.render_settings_about(window, cx),
@@ -14786,11 +16171,28 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
     fn render_settings_providers(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if !self.runtime_capabilities.provider_credentials {
             let theme = Theme::default();
+            let opencode =
+                self.active_harness() == vela_engine::harness::Harness::OpenCode;
+            let (title, aria, detail, description) = if opencode {
+                (
+                    "Managed by OpenCode",
+                    "Provider credentials managed by OpenCode",
+                    "This runtime does not expose provider credential editing through Vela. Configure credentials in OpenCode, then refresh its model list here.",
+                    "Connect model services supported by OpenCode.",
+                )
+            } else {
+                (
+                    "Not available on DeepSeek Harness",
+                    "Provider credential editing is not available for DeepSeek Harness",
+                    "The DeepSeek Harness runtime does not expose provider credential editing through Vela in this build.",
+                    "Model services exposed by the active runtime.",
+                )
+            };
             let body = div()
                 .id("settings-provider-managed")
                 .debug_selector(|| "settings-provider-managed".into())
                 .role(gpui::Role::Group)
-                .aria_label("Provider credentials managed by OpenCode")
+                .aria_label(aria)
                 .w_full()
                 .min_w_0()
                 .p(px(26.))
@@ -14805,19 +16207,19 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                     div()
                         .text_size(px(14.))
                         .font_weight(FontWeight::BOLD)
-                        .child("Managed by OpenCode"),
+                        .child(title),
                 )
                 .child(
                     div()
                         .whitespace_normal()
                         .text_size(px(12.))
                         .text_color(theme.dim)
-                        .child("This runtime does not expose provider credential editing through Vela. Configure credentials in the runtime, then refresh its model list here."),
+                        .child(detail),
                 )
                 .into_any_element();
             return self.render_settings_body(
                 "Providers",
-                "Connect model services supported by OpenCode.",
+                description,
                 body,
                 window,
                 cx,
@@ -15257,6 +16659,10 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                     focus.clone(),
                     div()
                         .id(SharedString::from(format!("theme-{ix}")))
+                        .debug_selector({
+                            let selector = format!("theme-{ix}");
+                            move || selector.clone()
+                        })
                         .role(gpui::Role::RadioButton)
                         .aria_label(SharedString::from(name.to_owned()))
                         .aria_toggled(if selected {
@@ -15285,11 +16691,7 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             window.focus(&click_focus, cx);
-                            this.settings.appearance = appearance_id.clone();
-                            theme::set_appearance(&appearance_id);
-                            crate::platform_menu::sync_appearance(Theme::default().dark);
-                            this.persist_preferences(cx);
-                            cx.notify();
+                            this.apply_appearance(&appearance_id, cx);
                         }))
                         .rounded(px(10.0))
                         .border_1()
@@ -15445,6 +16847,7 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
             let selected = self.ui_shell == shell;
             div()
                 .id(id)
+                .debug_selector(move || id.to_owned())
                 .role(gpui::Role::RadioButton)
                 .aria_label(label)
                 .aria_toggled(if selected {
@@ -15555,7 +16958,9 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                                             .text_size(px(12.))
                                             .text_color(theme.dim)
                                             .line_height(px(18.))
-                                            .child("Choose your workspace layout."),
+                                            .child(
+                                                "Choose your workspace layout. Aurora keeps the active color theme and replaces the shell.",
+                                            ),
                                     ),
                             )
                             .child(
@@ -15578,6 +16983,11 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                                         UiShell::Classic,
                                         "Classic",
                                         "shell-classic",
+                                    ))
+                                    .child(shell_choice(
+                                        UiShell::Aurora,
+                                        "Aurora",
+                                        "shell-aurora",
                                     )),
                             ),
                     )
@@ -15908,6 +17318,21 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
 impl Render for VelaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::startup::mark_first_render();
+        // Source's sidebar effect: the 234px launch width gives way to the
+        // 230px minimum the first time a workspace panel opens.
+        let open_workspaces = self.panels.len();
+        if open_workspaces > 0 && self.open_workspaces_seen == 0 {
+            self.sidebar_width = SIDEBAR_MIN_WIDTH;
+        }
+        self.open_workspaces_seen = open_workspaces;
+        // Settings > Usage is a snapshot page: re-read the engine ledger when
+        // the tab becomes visible or the user asks for a refresh.
+        let usage_visible =
+            self.settings_open && self.settings_section == SettingsSection::Usage;
+        if usage_visible && !self.usage_settings.visible {
+            self.refresh_usage_report();
+        }
+        self.usage_settings.visible = usage_visible;
         self.apply_pending_editor_jump(window, cx);
         self.advance_workspace_closes(cx);
         self.synchronize_terminal_workspace(cx);
@@ -15920,8 +17345,8 @@ impl Render for VelaApp {
         if self.editor_focus_pending {
             self.editor_focus_pending = false;
             if let Some(key) = self.active_document_key() {
-                let editor = self.editor_view(key, cx);
-                window.focus(&editor.focus_handle(cx), cx);
+                let group = self.editor_view_group(&key);
+                self.focus_editor_view(group, key, window, cx);
             } else {
                 window.focus(&self.composer_focus, cx);
             }
@@ -15979,6 +17404,15 @@ impl Render for VelaApp {
                 window.focus(&anchor, cx);
             }
         }
+        // The model page owns a live search field: a click that only moved
+        // focus to the page container would make "type to filter" dead.
+        if std::mem::take(&mut self.picker_focus_search)
+            && self.picker == Some(PickerKind::Model)
+            && !self.settings_open
+        {
+            let search = self.model_search_input.read(cx).focus_handle(cx);
+            window.focus(&search, cx);
+        }
         let theme = Theme::default();
         if !self.bootstrapped {
             self.connection = self.engine.connection();
@@ -15995,7 +17429,12 @@ impl Render for VelaApp {
         self.ensure_changes_view(cx);
         if !self.automation_done
             && let Ok(action) = std::env::var("VELA_UI_ACTION")
-            && self.active_id.is_some()
+            && (self.active_id.is_some()
+                || ((action == "aurora-capture"
+                    || action == "aurora-capture-files"
+                    || action == "aurora-capture-editor-nosidebar"
+                    || action == "aurora-capture-settings")
+                    && !self.sessions.is_empty()))
         {
             self.automation_done = true;
             if action == "terminal" {
@@ -16039,6 +17478,8 @@ impl Render for VelaApp {
                     "providers" => SettingsSection::Providers,
                     "voice" => SettingsSection::Voice,
                     "model" => SettingsSection::Model,
+                    "harnesses" => SettingsSection::Harnesses,
+                    "usage" => SettingsSection::Usage,
                     "servers" => SettingsSection::Servers,
                     "mobile" => SettingsSection::Mobile,
                     "about" => SettingsSection::About,
@@ -16048,6 +17489,71 @@ impl Render for VelaApp {
                 self.set_shell(UiShell::Classic, cx);
             } else if action == "default" {
                 self.set_shell(UiShell::Default, cx);
+            } else if let Some(id) = action.strip_prefix("appearance:") {
+                // Capture/test-only selection that follows the appearance
+                // picker's path without persisting over the launch profile.
+                let profile = vela_core::appearance::profile(id);
+                self.settings.appearance = profile.id.clone();
+                theme::set_appearance(&profile.id);
+                crate::platform_menu::sync_appearance(Theme::default().dark);
+                cx.notify();
+            } else if action == "aurora-capture"
+                || action == "aurora-capture-files"
+                || action == "aurora-capture-editor-nosidebar"
+                || action == "aurora-capture-settings"
+            {
+                // Capture-only preset: select the Aurora interface over a dark
+                // color theme, open the newest session, and (for the files
+                // capture) switch the left dock to Files and open a workspace
+                // document so the editor surface is painted.
+                self.settings.appearance = "midnight".into();
+                theme::set_appearance("midnight");
+                crate::platform_menu::sync_appearance(true);
+                self.settings.shell = "aurora".into();
+                theme::set_shell(vela_core::appearance::Shell::Aurora);
+                self.ui_shell = UiShell::Aurora;
+                self.settings_open = false;
+                self.sidebar_open = true;
+                self.session_projects_open = true;
+                let directories = self
+                    .settings
+                    .workspaces
+                    .iter()
+                    .map(|bookmark| bookmark.directory.clone())
+                    .collect::<Vec<_>>();
+                for directory in directories {
+                    self.expanded_session_projects.insert(directory);
+                }
+                let newest = self
+                    .sessions
+                    .iter()
+                    .max_by_key(|session| session.updated_at)
+                    .map(|session| session.id.clone());
+                if let Some(id) = newest {
+                    self.open_session(id, cx);
+                }
+                if action == "aurora-capture-files"
+                    || action == "aurora-capture-editor-nosidebar"
+                {
+                    self.sidebar_tab = SidebarTab::Files;
+                    self.refresh_files(cx);
+                    self.refresh_changes(cx);
+                    self.open_file("index.html".into(), window, cx);
+                    if action == "aurora-capture-editor-nosidebar" {
+                        // Capture-only: the editor reaches the window's
+                        // top-left, so the traffic-light inset and drag layer
+                        // are visible without the sidebar covering them.
+                        self.sidebar_open = false;
+                        self.agent_panel_open = false;
+                    }
+                } else if action == "aurora-capture-settings" {
+                    self.settings_section = SettingsSection::Appearance;
+                    self.settings_scroll = crate::scroll::AutoScrollHandle::default();
+                    self.settings_open = true;
+                } else {
+                    self.sidebar_tab = SidebarTab::Sessions;
+                }
+                cx.notify();
             } else if action == "picker" {
                 self.open_model_picker(cx);
             } else if action == "changes" {
@@ -16073,14 +17579,35 @@ impl Render for VelaApp {
         }
         self.runtime_probe_visible = show_runtime;
 
+        let show_harness =
+            self.settings_open && self.settings_section == SettingsSection::Harnesses;
+        if show_harness && !self.harness_probe_visible {
+            self.file_request += 1;
+            self.harness_probe = Some(self.file_request);
+            self.engine.load_harness_info(self.file_request);
+        }
+        self.harness_probe_visible = show_harness;
+
         if !self.settings_open || self.settings_section != SettingsSection::Providers {
             self.provider_catalog.clear();
             self.clear_provider_forms(cx);
         }
 
-        let rail = self.render_rail(cx);
-        let titlebar = self.render_titlebar(cx);
-        let body = if self.settings_open {
+        self.sync_window_traffic_lights(window);
+        let aurora = self.is_aurora_shell();
+        let rail = if aurora {
+            div().into_any_element()
+        } else {
+            self.render_rail(cx)
+        };
+        let titlebar = if aurora {
+            None
+        } else {
+            Some(self.render_titlebar(cx))
+        };
+        let body = if aurora {
+            self.render_aurora_shell(window, cx)
+        } else if self.settings_open {
             let settings = self.render_settings(window, cx);
             let nav = self.render_settings_nav(cx);
             crate::settings::shell(rail, nav, settings, self.is_default_shell())
@@ -16127,7 +17654,14 @@ impl Render for VelaApp {
                 .into_any_element()
         };
 
-        let connection_recovery = self.render_connection_recovery(cx);
+        // Aurora floats the recovery banner inside its panel so connection
+        // state never shifts the reference geometry; the Codex shell keeps
+        // the in-flow banner.
+        let connection_recovery = if self.is_aurora_shell() {
+            div().into_any_element()
+        } else {
+            self.render_connection_recovery(cx)
+        };
         #[cfg(feature = "transcript-bench")]
         transcript_native_bench::record_rendered_revision(self, cx);
         // ---- performance harness signpost: records the rendered revision.
@@ -16140,6 +17674,28 @@ impl Render for VelaApp {
             .bg(theme.bg)
             .text_color(theme.text)
             .font(theme::ui_font())
+            // Capture first: panes re-mark themselves while the pointer is
+            // over them, so leaving the editor area (or the window) clears the
+            // drop target immediately.
+            .on_drag_move::<tabs::DraggedEditorTab>(cx.listener(
+                |app, event: &gpui::DragMoveEvent<tabs::DraggedEditorTab>, _, cx| {
+                    let inside = app
+                        .editor_group_bounds
+                        .is_some_and(|bounds| bounds.contains(&event.event.position));
+                    if !inside && app.editor_tab_drag_target.take().is_some() {
+                        cx.notify();
+                    }
+                },
+            ))
+            // Leaving the window ends the visible affordance even if the
+            // platform never delivers another move before the drop.
+            .on_mouse_exit(cx.listener(
+                |app, _: &gpui::MouseExitEvent, _, cx| {
+                    if app.editor_tab_drag_target.take().is_some() {
+                        cx.notify();
+                    }
+                },
+            ))
             .on_action(
                 cx.listener(|this, _: &crate::input::RequestQuit, window, cx| {
                     this.quit_if_allowed(window, cx);
@@ -16181,11 +17737,43 @@ impl Render for VelaApp {
                 }
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.is_aurora_shell()
+                    && !this.settings_open
+                    && event.keystroke.modifiers.platform
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.alt
+                {
+                    match event.keystroke.key.as_str() {
+                        "\\" | "backslash" => {
+                            this.toggle_sidebar_from_titlebar(cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "b" => {
+                            this.toggle_agent_panel(cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "j" => {
+                            this.toggle_terminal(window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "d" => {
+                            this.aurora_toggle_dock(SidebarTab::Changes, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 if event.keystroke.key == "escape" && this.picker.is_some() {
-                    this.picker = None;
-                    this.picker_anchors.pending = None;
+                    this.picker_escape(cx);
                     cx.stop_propagation();
-                    cx.notify();
+                    return;
+                }
+                if this.picker.is_some() && this.navigate_picker(event, cx) {
+                    cx.stop_propagation();
                     return;
                 }
                 if this.picker_anchors.keyboard.key_down() {
@@ -16196,6 +17784,11 @@ impl Render for VelaApp {
                 }
                 if this.navigate_explorer_menu(event, window, cx) {
                     return;
+                }
+                if event.keystroke.key == "escape"
+                    && this.editor_tab_drag_target.take().is_some()
+                {
+                    cx.notify();
                 }
                 if attachments::cancel_drag(event, window, cx) {
                     this.attachment_drag_over = false;
@@ -16213,10 +17806,14 @@ impl Render for VelaApp {
                     cx.stop_propagation();
                     return;
                 }
-                if event.keystroke.key == "escape"
-                    && let Some(kind) = this.picker.take()
-                {
-                    this.picker_anchors.pending = Some(kind);
+                if event.keystroke.key == "escape" && this.picker.is_some() {
+                    this.picker_escape(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.key == "escape" && this.harness_menu.take().is_some() {
+                    // Closing the picker must not move focus: the header
+                    // selector is deliberately not a focus target.
                     cx.notify();
                     cx.stop_propagation();
                     return;
@@ -16244,6 +17841,11 @@ impl Render for VelaApp {
                     cx.stop_propagation();
                     return;
                 }
+                if event.keystroke.key == "escape" && this.message_menu.is_some() {
+                    this.close_message_menu(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if !this
                     .browser
                     .as_ref()
@@ -16254,9 +17856,9 @@ impl Render for VelaApp {
             }))
             .flex()
             .flex_col()
-            .child(titlebar)
+            .when_some(titlebar, |root, titlebar| root.child(titlebar))
             .child(connection_recovery)
-            .child(if self.is_default_shell() {
+            .child(if aurora || self.is_default_shell() {
                 div()
                     .flex_1()
                     .min_h_0()
@@ -16274,11 +17876,13 @@ impl Render for VelaApp {
                     .child(body)
                     .into_any_element()
             })
+            .child(self.render_message_menu(window, cx))
             .child(self.render_preview_menu(window, cx))
             .child(self.render_tab_overflow(window, cx))
             .child(self.render_saved_workspace_menu(window, cx))
             .child(self.render_session_context_menu(window, cx))
             .child(self.render_session_bulk_menu(window, cx))
+            .child(self.render_harness_menu(window, cx))
             .child(self.render_explorer_menu(window, cx))
             .child(self.toasts.clone())
             .child(self.render_recovery_notice(cx))
@@ -16289,6 +17893,7 @@ impl Render for VelaApp {
 
 fn connection_recovery_element(
     connection: ConnectionState,
+    runtime: vela_core::runtime::RuntimeId,
     error: Option<&str>,
     reload: AnyElement,
 ) -> AnyElement {
@@ -16296,18 +17901,28 @@ fn connection_recovery_element(
         return div().into_any_element();
     }
     let theme = Theme::default();
-    let (title, detail, color) = match connection {
-        ConnectionState::Connecting => (
-            "Reconnecting to OpenCode…",
-            "Your workspace stays open. Vela will reload it when the service returns.",
+    let (title, detail, color) = match (connection, runtime) {
+        (ConnectionState::Connecting, _) => (
+            format!("Reconnecting to {}…", runtime.label()),
+            "Your workspace stays open. Vela will reload it when the service returns."
+                .to_owned(),
             theme.yellow,
         ),
-        ConnectionState::Error | ConnectionState::Disconnected => (
-            "OpenCode connection lost",
-            error.unwrap_or("Vela is waiting for the OpenCode service to return."),
+        (ConnectionState::Error | ConnectionState::Disconnected, vela_core::runtime::RuntimeId::DeepSeek) => (
+            "DeepSeek Harness runtime is not connected".to_owned(),
+            error
+                .unwrap_or("Select OpenCode, or wait for the DeepSeek Harness runtime adapter.")
+                .to_owned(),
             theme.red,
         ),
-        ConnectionState::Ready => unreachable!(),
+        (ConnectionState::Error | ConnectionState::Disconnected, _) => (
+            "OpenCode connection lost".to_owned(),
+            error
+                .unwrap_or("Vela is waiting for the OpenCode service to return.")
+                .to_owned(),
+            theme.red,
+        ),
+        (ConnectionState::Ready, _) => unreachable!(),
     };
     div()
         .id("connection-recovery")
@@ -16346,25 +17961,58 @@ fn connection_recovery_element(
         .into_any_element()
 }
 
-/// Source's `formatTurnElapsed`: hours+minutes, minutes+seconds, else seconds.
-fn source_variant_label(variant: Option<&str>) -> String {
-    let Some(variant) = variant.filter(|value| !value.is_empty()) else {
-        return "Auto".into();
-    };
-    variant
-        .replace(['-', '_'], " ")
-        .split_whitespace()
-        .map(|word| {
-            let mut chars = word.chars();
-            chars
-                .next()
-                .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
-                .unwrap_or_default()
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+/// One 12px top-right cluster glyph inside its 20px hit area.
+fn aurora_cluster_glyph(selector: &'static str, glyph: AnyElement) -> AnyElement {
+    div()
+        .debug_selector(move || selector.to_owned())
+        .w(px(AURORA_TOP_RIGHT_GLYPH))
+        .h(px(AURORA_TOP_RIGHT_GLYPH))
+        // Codicon and the bundled SVGs carry a little more padding below
+        // their ink than above; nudge the glyph so the visible cluster centre
+        // lands on the reference's y 21.5 while the 20px hit area stays put.
+        .relative()
+        .top(px(1.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(glyph)
+        .into_any_element()
 }
 
+/// Aurora's empty-timeline greeting follows the local wall clock. macOS reads
+/// it through the same Foundation formatter the locale clock uses; the
+/// non-macOS test path falls back to chrono.
+#[cfg(target_os = "macos")]
+fn local_hour() -> u32 {
+    use objc2_foundation::{NSDate, NSDateFormatter, NSLocale, NSString, NSTimeZone};
+    let formatter = NSDateFormatter::new();
+    formatter.setLocale(Some(&NSLocale::localeWithLocaleIdentifier(
+        &NSString::from_str("en_US_POSIX"),
+    )));
+    formatter.setTimeZone(Some(&NSTimeZone::localTimeZone()));
+    formatter.setLocalizedDateFormatFromTemplate(&NSString::from_str("H"));
+    formatter
+        .stringFromDate(&NSDate::new())
+        .to_string()
+        .parse()
+        .unwrap_or(12)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn local_hour() -> u32 {
+    use chrono::Timelike;
+    chrono::Local::now().hour()
+}
+
+fn aurora_greeting() -> &'static str {
+    match local_hour() {
+        5..=11 => "Good morning",
+        12..=17 => "Good afternoon",
+        _ => "Good evening",
+    }
+}
+
+/// The composer footer's effort label: `None` is the reference's "Default".
 fn format_turn_elapsed(elapsed_ms: i64) -> String {
     let total = (elapsed_ms.max(0) / 1000) as u64;
     let hours = total / 3600;
@@ -16781,14 +18429,23 @@ fn render_terminal_row_sized(
             strikethrough: cell.strikethrough,
         };
         let selector = format!("terminal-cell-{row_index}-{column}");
+        // Snap cell edges to whole logical pixels. Placing each cell at
+        // `column * cell_width` and sizing it `width * cell_width` leaves the
+        // right edge on a fraction, so GPUI rounds neighbouring edges to
+        // different pixels and a 1px seam opens between cells — visible as
+        // vertical rules through the TUI whenever the program paints a
+        // background (the panel colour shows through).
+        let left_px = (column as f32 * cell_width).round();
+        let right_px = ((column + width) as f32 * cell_width).round();
+        let right_px = right_px.max(left_px + 1.);
         let mut cell_element = div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
             .absolute()
-            .left(px(column as f32 * cell_width))
+            .left(px(left_px))
             .top_0()
             .h(px(row_height))
-            .w(px(width as f32 * cell_width))
+            .w(px(right_px - left_px))
             .overflow_hidden()
             .when_some(background, |cell, color| cell.bg(color))
             .when_some(link.clone(), |cell, _| cell.cursor_pointer())
@@ -17065,7 +18722,7 @@ fn settings_rail_tool(
         })
         .text_size(px(20.0))
         .line_height(gpui::relative(1.))
-        .font_family("codicon")
+        .font_family(RAIL_CODICON_FAMILY)
         .text_color(if active {
             if default_shell { theme.text } else { theme.accent }
         } else {
@@ -17104,6 +18761,7 @@ fn rail_tool(
     };
     div()
         .id(SharedString::from(format!("rail-{icon_code}")))
+        .debug_selector(move || format!("rail-{icon_code}"))
         .role(gpui::Role::Button)
         .aria_label(label)
         .when(icon_code != "eb01", |tool| {
@@ -17128,7 +18786,7 @@ fn rail_tool(
         })
         .text_size(px(20.0))
         .line_height(gpui::relative(1.))
-        .font_family("codicon")
+        .font_family(RAIL_CODICON_FAMILY)
         .text_color(if active {
             if default_shell { theme.text } else { theme.accent }
         } else {
@@ -17166,6 +18824,23 @@ fn tree_status_dot(label: &'static str, color: gpui::Rgba, blur: f32) -> gpui::S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Renders only the open picker page, without the composer/shell. Picker
+    /// placement tests use it to install synthetic composer bounds while the
+    /// element still paints through a current view for hit-test state.
+    struct PickerOnlyView {
+        app: gpui::Entity<VelaApp>,
+    }
+
+    impl Render for PickerOnlyView {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> impl IntoElement {
+            self.app.update(cx, |app, cx| app.render_picker(cx))
+        }
+    }
 
     fn compaction_block(id: &str, streaming: bool) -> Block {
         Block {
@@ -17394,11 +19069,20 @@ mod tests {
         let wide = cx.debug_bounds("terminal-cell-0-1").expect("cell 界");
         let combined = cx.debug_bounds("terminal-cell-0-3").expect("cell e+mark");
         let following = cx.debug_bounds("terminal-cell-0-4").expect("cell b");
+        // Edges snap to whole pixels so neighbouring cells share a boundary;
+        // a fractional edge made GPUI round them apart and open a 1px seam.
         assert!((f32::from(a.left()) - 0.).abs() < 0.01);
-        assert!((f32::from(wide.left()) - 7.5).abs() < 0.01);
+        assert!((f32::from(wide.left()) - 8.).abs() < 0.01);
         assert!((f32::from(wide.size.width) - 15.).abs() < 0.01);
-        assert!((f32::from(combined.left()) - 22.5).abs() < 0.01);
+        assert!((f32::from(combined.left()) - 23.).abs() < 0.01);
         assert!((f32::from(following.left()) - 30.).abs() < 0.01);
+        assert_eq!(
+            a.left() + a.size.width,
+            wide.left(),
+            "cells must tile with no seam between them"
+        );
+        assert_eq!(wide.left() + wide.size.width, combined.left());
+        assert_eq!(combined.left() + combined.size.width, following.left());
     }
 
     #[gpui::test]
@@ -17417,7 +19101,8 @@ mod tests {
             })
         };
         draw(cx);
-        for (column, expected) in [(0, 0.), (1, 7.5), (2, 15.), (3, 22.5), (4, 30.)] {
+        let mut previous_right = None;
+        for (column, expected) in [(0, 0.), (1, 8.), (2, 15.), (3, 23.), (4, 30.)] {
             let id: &'static str = Box::leak(format!("terminal-cell-0-{column}").into_boxed_str());
             let bounds = cx.debug_bounds(id).expect("cell bounds");
             assert!(
@@ -17425,7 +19110,14 @@ mod tests {
                 "column {column} left {} != {expected}",
                 f32::from(bounds.left())
             );
-            assert!((f32::from(bounds.size.width) - 7.5).abs() < 0.01);
+            assert!(
+                f32::from(bounds.size.width) >= 7.,
+                "a snapped cell keeps at least a glyph cell of width"
+            );
+            if let Some(right) = previous_right {
+                assert_eq!(right, bounds.left(), "column {column} opens a seam");
+            }
+            previous_right = Some(bounds.left() + bounds.size.width);
         }
     }
 
@@ -17479,7 +19171,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn dragging_a_tab_to_an_editor_group_moves_the_active_document(
+    fn dragging_a_tab_to_an_editor_group_moves_the_document(
         cx: &mut gpui::TestAppContext,
     ) {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -17581,13 +19273,24 @@ mod tests {
                     .flatten(),
                 Some(first.clone())
             );
-            assert_eq!(app.active_document_key(), Some(third.clone()));
+            // The dragged tab is now the secondary group's document and the
+            // focus follows it; group 0 falls back to another of its tabs.
+            assert_eq!(app.active_document_key(), Some(first.clone()));
+            assert_ne!(
+                app.editor_group_main_document("workspace"),
+                Some(first.clone()),
+                "the moved document is no longer group 0's selection"
+            );
         });
     }
 
-    #[gpui::test]
-    fn inactive_tile_answer_copy_forms_and_revert_docks_are_interactive(
+    fn editor_group_test_app(
         cx: &mut gpui::TestAppContext,
+    ) -> (
+        gpui::Entity<VelaApp>,
+        &mut gpui::VisualTestContext,
+        tokio::runtime::Runtime,
+        Engine,
     ) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -17600,151 +19303,1065 @@ mod tests {
         let (app, cx) = cx.add_window_view(move |_, cx| {
             VelaApp::new(engine_for_app, settings, None, pending, cx)
         });
-        cx.simulate_resize(size(px(1400.), px(900.)));
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
-                app.clone().into_any_element()
-            });
-        };
-        runtime.block_on(engine.shutdown_and_wait());
-        draw(cx);
-        cx.run_until_parked();
+        cx.simulate_resize(size(px(1200.), px(800.)));
         app.update(cx, |app, _| {
             app.bootstrapped = true;
             app.loading = false;
             app.workspace_closed = false;
-            app.active_id = Some("ses_active".into());
-            app.panels
-                .open(crate::panels::PanelState::new(
-                    "ses_active",
-                    "Active thread",
-                ))
-                .unwrap();
-            let mut waiting =
-                crate::panels::PanelState::new("ses_waiting", "Waiting thread");
-            waiting.blocks = Arc::new(vec![Block {
-                id: "answer-1".into(),
-                message_id: "answer-message".into(),
-                part_id: "answer-1".into(),
-                kind: BlockKind::Assistant,
-                text: "done".into(),
-                detail: String::new().into(),
-                output: String::new().into(),
-                status: ToolStatus::None,
-                streaming: false,
-                agent: None,
-                model: None,
-                created_at: 0,
-                completed_at: None,
-                child_session_id: None,
-                files: Vec::new(),
-                sub_calls: Vec::new(),
-                attachments: Vec::new(),
-                progress: Arc::from(""),
-                interrupted: false,
-            }]);
-            waiting.forms = vec![vela_opencode::FormRequest {
-                id: "form-waiting".into(),
-                session_id: "ses_waiting".into(),
-                title: "Need input".into(),
-                fields: vec![vela_opencode::FormField {
-                    key: "answer".into(),
-                    title: Some("Answer".into()),
-                    description: None,
-                    required: false,
-                    kind: vela_opencode::FormKind::Text,
-                    placeholder: Some("Type here".into()),
-                    url: None,
-                    options: Vec::new(),
-                    default: None,
-                }],
-            }];
-            app.panels.open(waiting).unwrap();
-            app.panels.activate("ses_active");
-            app.staged_reverts.insert("ses_waiting".into());
+            app.active_id = Some("session".into());
+            app.document_scopes
+                .insert("session".into(), "workspace".into());
         });
-        draw(cx);
-        cx.run_until_parked();
-        let copy = cx
-            .debug_bounds("answer-copy:ses_waiting:answer-message")
-            .expect("answer copy action");
-        cx.simulate_click(copy.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert_eq!(
-            cx.read_from_clipboard()
-                .and_then(|item| item.text())
-                .as_deref(),
-            Some("done")
-        );
-        assert_eq!(
-            app.read_with(cx, |app, _| app.active_id.clone()),
-            Some("ses_active".into()),
-            "copying an answer does not steal the active panel"
-        );
-        assert!(
-            cx.debug_bounds("panel-revert-dock-ses_waiting").is_some(),
-            "inactive tile renders its own staged revert dock"
-        );
-        let commit = cx
-            .debug_bounds("panel-revert-commit-ses_waiting")
-            .expect("revert commit action");
-        cx.simulate_click(commit.center(), gpui::Modifiers::default());
-        draw(cx);
-        let commit_request = app.read_with(cx, |app, _| {
-            app.commit_revert_requests
-                .iter()
-                .find_map(|(request, session)| {
-                    (session == "ses_waiting").then_some(*request)
-                })
-                .expect("commit request targets the owning inactive panel")
+        (app, cx, runtime, engine)
+    }
+
+    /// Seed an already-loaded document and make it group 0's selection.
+    fn seed_group_document(
+        app: &gpui::Entity<VelaApp>,
+        cx: &mut gpui::VisualTestContext,
+        request: u64,
+        rel: &str,
+        text: &str,
+    ) -> DocumentKey {
+        let key = DocumentKey::in_workspace("workspace".into(), "workspace".into(), rel.into());
+        app.update(cx, |app, _| {
+            app.documents
+                .borrow_mut()
+                .open(request, key.clone(), true);
+            app.documents
+                .borrow_mut()
+                .finish_load(request, &key.rel, Some(text.into()));
+            app.documents.borrow_mut().activate(&key);
+            app.set_editor_group_main("workspace", Some(key.clone()));
         });
-        app.update(cx, |app, cx| {
-            app.on_update(
-                EngineUpdate::RevertFinished {
-                    request_id: commit_request,
-                    session_id: "ses_waiting".into(),
-                    error: None,
-                },
-                cx,
+        key
+    }
+
+    fn open_group_document(
+        app: &gpui::Entity<VelaApp>,
+        cx: &mut gpui::VisualTestContext,
+        rel: &str,
+        text: &str,
+    ) -> DocumentKey {
+        let key = DocumentKey::in_workspace("workspace".into(), "workspace".into(), rel.into());
+        let request = app.update_in(cx, |app, window, cx| {
+            app.open_document_tab(key.clone(), true, window, cx);
+            app.file_request
+        });
+        app.update(cx, |app, _| {
+            app.documents
+                .borrow_mut()
+                .finish_load(request, &key.rel, Some(text.into()));
+        });
+        key
+    }
+
+    fn split_editor_group(app: &gpui::Entity<VelaApp>, cx: &mut gpui::VisualTestContext) {
+        app.update_in(cx, |app, window, cx| {
+            app.add_editor_group(window, cx);
+        });
+    }
+
+    fn draw_group_app(app: &gpui::Entity<VelaApp>, cx: &mut gpui::VisualTestContext) {
+        cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+            app.clone().into_any_element()
+        });
+    }
+
+    /// The `CodeEditor` entity a group renders for a document.
+    fn group_editor(
+        app: &gpui::Entity<VelaApp>,
+        cx: &mut gpui::VisualTestContext,
+        group: usize,
+        key: &DocumentKey,
+    ) -> gpui::Entity<CodeEditor> {
+        app.update(cx, |app, cx| app.editor_view(group, key.clone(), cx))
+    }
+
+    /// This group's own caret and selection, read back through its view.
+    fn group_view_state(
+        app: &gpui::Entity<VelaApp>,
+        cx: &mut gpui::VisualTestContext,
+        group: usize,
+        key: &DocumentKey,
+    ) -> (usize, std::ops::Range<usize>) {
+        let editor = group_editor(app, cx, group, key);
+        editor.read_with(cx, |editor, _| editor.view_state_for_test())
+    }
+
+    /// Click inside a group's code area (below its 40px header), focusing it
+    /// and placing that pane's caret.
+    fn click_group_code(
+        app: &gpui::Entity<VelaApp>,
+        cx: &mut gpui::VisualTestContext,
+        group: usize,
+    ) {
+        draw_group_app(app, cx);
+        let selector = match group {
+            0 => "editor-group-0",
+            1 => "editor-group-1",
+            2 => "editor-group-2",
+            _ => "editor-group-3",
+        };
+        let pane = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("group {group} is rendered"));
+        let target = point(pane.left() + px(190.), pane.top() + px(140.));
+        cx.simulate_click(target, gpui::Modifiers::default());
+        draw_group_app(app, cx);
+    }
+
+    fn long_split_text(lines: usize) -> String {
+        (0..lines)
+            .map(|line| format!("line {line:03} shared payload words\n"))
+            .collect()
+    }
+
+    fn drag_group_divider(
+        app: &gpui::Entity<VelaApp>,
+        cx: &mut gpui::VisualTestContext,
+        dx: f32,
+    ) {
+        draw_group_app(app, cx);
+        let divider = cx
+            .debug_bounds("editor-group-divider-x")
+            .expect("split divider")
+            .center();
+        let end = point(divider.x + px(dx), divider.y);
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: divider,
+            button: MouseButton::Left,
+            ..Default::default()
+        });
+        cx.simulate_event(gpui::MouseMoveEvent {
+            position: end,
+            pressed_button: Some(MouseButton::Left),
+            ..Default::default()
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: end,
+            button: MouseButton::Left,
+            ..Default::default()
+        });
+        draw_group_app(app, cx);
+    }
+
+    #[gpui::test]
+    fn splitting_copies_the_focused_document_not_another_tab(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let index = seed_group_document(&app, cx, 1, "index.html", "<html>");
+        let styles = seed_group_document(&app, cx, 2, "styles.css", "body{}");
+        draw_group_app(&app, cx);
+        draw_group_app(&app, cx);
+        let split = cx
+            .debug_bounds("editor-group-split")
+            .expect("primary split control");
+        cx.simulate_click(split.center(), gpui::Modifiers::default());
+        draw_group_app(&app, cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.active_editor_group("workspace"), 1);
+            assert_eq!(
+                app.editor_group_document(0, "workspace"),
+                Some(styles.clone()),
+                "group 0 keeps the focused document"
             );
-            app.staged_reverts.insert("ses_waiting".into());
+            assert_eq!(
+                app.editor_group_document(1, "workspace"),
+                Some(styles.clone()),
+                "the split copies the focused document, not index.html"
+            );
+            assert_ne!(app.editor_group_document(1, "workspace"), Some(index.clone()));
         });
-        draw(cx);
-        let discard = cx
-            .debug_bounds("panel-revert-discard-ses_waiting")
-            .expect("revert discard action");
-        cx.simulate_click(discard.center(), gpui::Modifiers::default());
-        draw(cx);
+        draw_group_app(&app, cx);
         assert!(
-            app.read_with(cx, |app, _| {
-                app.clear_revert_requests
-                    .values()
-                    .any(|session| session == "ses_waiting")
-            }),
-            "discard targets the owning inactive panel"
+            cx.debug_bounds("editor-breadcrumb-pane-1").is_some(),
+            "the split pane renders its own breadcrumb"
         );
-        assert!(
-            cx.debug_bounds("panel-form-dock-ses_waiting").is_some(),
-            "inactive tile renders its own pending form dock"
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn opening_a_file_in_the_second_group_keeps_the_first_groups_preview(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // The user's repro: preview index.html, split, focus the right pane,
+        // then single-click styles.css. The right pane must take styles.css and
+        // the left pane must still show index.html.
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let index =
+            DocumentKey::in_workspace("workspace".into(), "workspace".into(), "index.html".into());
+        let request = app.update_in(cx, |app, window, cx| {
+            app.open_document_tab(index.clone(), false, window, cx);
+            app.file_request
+        });
+        app.update(cx, |app, _| {
+            app.documents
+                .borrow_mut()
+                .finish_load(request, &index.rel, Some("<html>\n".into()))
+                .unwrap();
+        });
+        draw_group_app(&app, cx);
+        split_editor_group(&app, cx);
+        draw_group_app(&app, cx);
+        app.update_in(cx, |app, window, cx| {
+            app.activate_editor_group(1, Some(index.clone()), window, cx);
+        });
+        draw_group_app(&app, cx);
+
+        let styles = DocumentKey::in_workspace(
+            "workspace".into(),
+            "workspace".into(),
+            "css/styles.css".into(),
         );
-        let dismiss = cx
-            .debug_bounds("form-dismiss-form-waiting")
-            .expect("form dismiss action");
-        cx.simulate_click(dismiss.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert!(
-            app.read_with(cx, |app, _| {
-                app.form_requests
-                    .values()
-                    .any(|(session, form)| session == "ses_waiting" && form == "form-waiting")
-            }),
-            "dismissing an inactive form routes to the owning session"
+        let request = app.update_in(cx, |app, window, cx| {
+            app.open_document_tab(styles.clone(), false, window, cx);
+            app.file_request
+        });
+        app.update(cx, |app, _| {
+            app.documents
+                .borrow_mut()
+                .finish_load(request, &styles.rel, Some("body {}\n".into()))
+                .unwrap();
+        });
+        draw_group_app(&app, cx);
+
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.editor_group_document(0, "workspace"),
+                Some(index.clone()),
+                "the left pane keeps the preview it was showing"
+            );
+            assert_eq!(
+                app.editor_group_document(1, "workspace"),
+                Some(styles.clone()),
+                "the right pane opened the clicked file"
+            );
+            assert!(
+                app.documents.borrow().get(&index).is_some(),
+                "the preview tab must not be evicted from the document store"
+            );
+        });
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn the_split_divider_is_a_single_pixel_rule_with_a_wide_hit_area(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        seed_group_document(&app, cx, 1, "index.html", "<html>");
+        split_editor_group(&app, cx);
+        draw_group_app(&app, cx);
+        let hit = cx
+            .debug_bounds("editor-group-divider-x")
+            .expect("divider hit area");
+        let rule = cx
+            .debug_bounds("editor-group-divider-x-line")
+            .expect("visible divider rule");
+        assert_eq!(rule.size.width, px(1.), "the visible rule is one pixel");
+        assert_eq!(
+            hit.size.width,
+            px(9.),
+            "the grab area stays generous around it"
         );
         assert_eq!(
-            app.read_with(cx, |app, _| app.active_id.clone()),
-            Some("ses_waiting".into()),
-            "interacting with an inactive form focuses its panel"
+            rule.origin.x,
+            hit.origin.x + px(4.),
+            "the rule is centred in the hit area"
         );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn opening_after_a_split_targets_only_the_focused_group(cx: &mut gpui::TestAppContext) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let first = seed_group_document(&app, cx, 1, "first.txt", "first");
+        split_editor_group(&app, cx);
+        let second = open_group_document(&app, cx, "second.txt", "second");
+        draw_group_app(&app, cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.active_editor_group("workspace"), 1);
+            assert_eq!(
+                app.editor_group_document(1, "workspace"),
+                Some(second.clone()),
+                "the new file landed in the focused group"
+            );
+            assert_eq!(
+                app.editor_group_document(0, "workspace"),
+                Some(first.clone()),
+                "group 0 kept its own document"
+            );
+            assert_eq!(app.editor_group_holders(&first), vec![0]);
+            assert_eq!(app.editor_group_holders(&second), vec![1]);
+        });
+        draw_group_app(&app, cx);
+        assert!(
+            cx.debug_bounds("titlebar-tab-0").is_some(),
+            "group 0 keeps its own tab"
+        );
+        assert!(
+            cx.debug_bounds("titlebar-tab-1").is_none(),
+            "the secondary group's document is not a group 0 tab"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn clicking_a_group_or_its_tab_redirects_the_next_open(cx: &mut gpui::TestAppContext) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let first = seed_group_document(&app, cx, 1, "a.txt", "a");
+        split_editor_group(&app, cx);
+        draw_group_app(&app, cx);
+        let primary = cx.debug_bounds("editor-group-0").expect("primary group");
+        cx.simulate_click(primary.center(), gpui::Modifiers::default());
+        draw_group_app(&app, cx);
+        let second = open_group_document(&app, cx, "b.txt", "b");
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.active_editor_group("workspace"), 0);
+            assert_eq!(
+                app.editor_group_document(0, "workspace"),
+                Some(second.clone())
+            );
+            assert_eq!(
+                app.editor_group_document(1, "workspace"),
+                Some(first.clone())
+            );
+        });
+        draw_group_app(&app, cx);
+        let secondary = cx.debug_bounds("editor-group-1").expect("secondary group");
+        cx.simulate_click(secondary.center(), gpui::Modifiers::default());
+        draw_group_app(&app, cx);
+        let third = open_group_document(&app, cx, "c.txt", "c");
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.active_editor_group("workspace"), 1);
+            assert_eq!(
+                app.editor_group_document(1, "workspace"),
+                Some(third.clone())
+            );
+        });
+        draw_group_app(&app, cx);
+        let tab = cx
+            .debug_bounds("titlebar-tab-0")
+            .expect("group 0 tab");
+        cx.simulate_click(tab.center(), gpui::Modifiers::default());
+        draw_group_app(&app, cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.active_editor_group("workspace"),
+                0,
+                "clicking a titlebar tab focuses group 0"
+            );
+        });
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn closing_one_split_copy_keeps_the_document_open(cx: &mut gpui::TestAppContext) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let key = seed_group_document(&app, cx, 1, "shared.txt", "shared");
+        split_editor_group(&app, cx);
+        app.update_in(cx, |app, window, cx| {
+            app.close_document(key.clone(), 1, window, cx);
+        });
+        draw_group_app(&app, cx);
+        app.read_with(cx, |app, _| {
+            assert!(app.editor_group_layout("workspace").is_empty());
+            assert_eq!(app.active_editor_group("workspace"), 0);
+            assert_eq!(
+                app.editor_group_document(0, "workspace"),
+                Some(key.clone())
+            );
+            assert!(
+                app.documents
+                    .borrow()
+                    .tabs("workspace")
+                    .iter()
+                    .any(|tab| tab.key == key),
+                "closing one copy leaves the document open"
+            );
+            app.documents
+                .borrow_mut()
+                .edit(&key, |buffer| buffer.insert("edited "));
+            assert!(
+                app.documents
+                    .borrow()
+                    .get(&key)
+                    .is_some_and(|document| document.buffer.text().contains("edited"))
+            );
+        });
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn closing_the_last_copy_closes_the_document(cx: &mut gpui::TestAppContext) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let key = seed_group_document(&app, cx, 1, "shared.txt", "shared");
+        split_editor_group(&app, cx);
+        // Closing group 0's copy keeps the split copy alive.
+        app.update_in(cx, |app, window, cx| {
+            app.close_document(key.clone(), 0, window, cx);
+        });
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.editor_group_holders(&key), vec![1]);
+            assert_eq!(app.active_editor_group("workspace"), 1);
+        });
+        app.update_in(cx, |app, window, cx| {
+            app.close_document(key.clone(), 1, window, cx);
+        });
+        app.read_with(cx, |app, _| {
+            assert!(app.editor_group_main_document("workspace").is_none());
+            assert!(
+                app.documents
+                    .borrow()
+                    .tabs("workspace")
+                    .is_empty(),
+                "the last copy closes the document"
+            );
+        });
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn reopening_an_assigned_document_reveals_its_group(cx: &mut gpui::TestAppContext) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let first = seed_group_document(&app, cx, 1, "a.txt", "a");
+        split_editor_group(&app, cx);
+        let assigned = open_group_document(&app, cx, "b.txt", "b");
+        draw_group_app(&app, cx);
+        let primary = cx.debug_bounds("editor-group-0").expect("primary group");
+        cx.simulate_click(primary.center(), gpui::Modifiers::default());
+        draw_group_app(&app, cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.active_editor_group("workspace")),
+            0
+        );
+        let reopened = open_group_document(&app, cx, "b.txt", "b");
+        assert_eq!(reopened, assigned);
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.active_editor_group("workspace"),
+                1,
+                "re-opening reveals the owning group"
+            );
+            assert_eq!(app.editor_group_holders(&assigned), vec![1]);
+            assert_eq!(
+                app.editor_group_document(0, "workspace"),
+                Some(first.clone()),
+                "group 0's document was not replaced by the revealed file"
+            );
+        });
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn split_without_a_document_starts_empty_and_caps_at_four(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        split_editor_group(&app, cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.editor_group_layout("workspace"), &[None]);
+            assert_eq!(app.active_editor_group("workspace"), 1);
+        });
+        split_editor_group(&app, cx);
+        split_editor_group(&app, cx);
+        split_editor_group(&app, cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.editor_group_layout("workspace"),
+                &[None, None, None],
+                "four groups is the cap"
+            );
+        });
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn editing_a_split_copy_updates_the_shared_buffer(cx: &mut gpui::TestAppContext) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let key = seed_group_document(&app, cx, 1, "shared.txt", "base");
+        split_editor_group(&app, cx);
+        draw_group_app(&app, cx);
+        app.update(cx, |app, _| {
+            app.documents
+                .borrow_mut()
+                .edit(&key, |buffer| buffer.insert("typed "));
+        });
+        draw_group_app(&app, cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.editor_group_document(0, "workspace"),
+                app.editor_group_document(1, "workspace")
+            );
+            assert_eq!(
+                app.documents
+                    .borrow()
+                    .get(&key)
+                    .map(|document| document.buffer.text().to_owned()),
+                Some("typed base".to_owned()),
+                "both panes read the same document buffer"
+            );
+        });
+        assert!(cx.debug_bounds("editor-breadcrumb-pane-0").is_some());
+        assert!(cx.debug_bounds("editor-breadcrumb-pane-1").is_some());
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn split_groups_get_distinct_views_with_independent_caret_and_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let key = seed_group_document(&app, cx, 1, "shared.txt", &long_split_text(200));
+        split_editor_group(&app, cx);
+        draw_group_app(&app, cx);
+        let group0 = group_editor(&app, cx, 0, &key);
+        let group1 = group_editor(&app, cx, 1, &key);
+        assert_ne!(
+            group0, group1,
+            "the two panes must not share one CodeEditor entity"
+        );
+        assert_eq!(
+            group_view_state(&app, cx, 0, &key),
+            (0, 0..0),
+            "group 0 starts at the top"
+        );
+
+        click_group_code(&app, cx, 1);
+
+        let (caret1, selection1) = group_view_state(&app, cx, 1, &key);
+        assert!(caret1 > 0, "clicking group 1 moved its own caret");
+        assert!(selection1.is_empty());
+        assert_eq!(
+            group_view_state(&app, cx, 0, &key),
+            (0, 0..0),
+            "group 0's caret and selection are untouched by the click"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn typing_in_one_split_updates_the_buffer_without_moving_the_other_caret(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::EntityInputHandler;
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let key = seed_group_document(&app, cx, 1, "shared.txt", &long_split_text(60));
+        split_editor_group(&app, cx);
+        click_group_code(&app, cx, 1);
+        let (caret_before, _) = group_view_state(&app, cx, 1, &key);
+        let group1 = group_editor(&app, cx, 1, &key);
+        group1.update_in(cx, |editor, window, cx| {
+            editor.replace_text_in_range(None, "Z", window, cx)
+        });
+        draw_group_app(&app, cx);
+        app.read_with(cx, |app, _| {
+            let text = app
+                .documents
+                .borrow()
+                .get(&key)
+                .map(|document| document.buffer.text().to_owned())
+                .expect("document");
+            assert_eq!(
+                text.matches('Z').count(),
+                1,
+                "the typed character reached the shared buffer"
+            );
+        });
+        assert_eq!(
+            group_view_state(&app, cx, 1, &key).0,
+            caret_before + "Z".len(),
+            "group 1's caret advanced with its typing"
+        );
+        assert_eq!(
+            group_view_state(&app, cx, 0, &key),
+            (0, 0..0),
+            "group 0 keeps reading the new text without moving its caret"
+        );
+        let group0 = group_editor(&app, cx, 0, &key);
+        group0.read_with(cx, |editor, _| {
+            assert!(
+                editor.buffer_contains_for_test("Z"),
+                "group 0 renders the buffer group 1 just edited"
+            );
+        });
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn scrolling_one_split_leaves_the_other_scroll_offset_alone(cx: &mut gpui::TestAppContext) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let key = seed_group_document(&app, cx, 1, "shared.txt", &long_split_text(400));
+        split_editor_group(&app, cx);
+        draw_group_app(&app, cx);
+        let pane = cx.debug_bounds("editor-group-1").expect("secondary group");
+        for _ in 0..8 {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: pane.center(),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-420.))),
+                ..Default::default()
+            });
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.run_until_parked();
+        }
+        draw_group_app(&app, cx);
+        let group0 = group_editor(&app, cx, 0, &key);
+        let group1 = group_editor(&app, cx, 1, &key);
+        let top0 = group0.read_with(cx, |editor, _| editor.scroll_offset_for_test());
+        let top1 = group1.read_with(cx, |editor, _| editor.scroll_offset_for_test());
+        assert_eq!(top0.item_ix, 0, "group 0 never scrolled");
+        assert!(
+            top1.item_ix > 0,
+            "group 1 scrolled its own list: {top1:?}"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn closing_the_last_copy_drops_every_groups_view(cx: &mut gpui::TestAppContext) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let key = seed_group_document(&app, cx, 1, "shared.txt", "shared");
+        split_editor_group(&app, cx);
+        draw_group_app(&app, cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.editor_views
+                    .keys()
+                    .filter(|view| view.document == key)
+                    .count(),
+                2,
+                "both groups cache a view while the document is split"
+            );
+        });
+        app.update_in(cx, |app, window, cx| {
+            app.close_document(key.clone(), 0, window, cx);
+        });
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.editor_views
+                    .keys()
+                    .filter(|view| view.document == key)
+                    .count(),
+                1,
+                "closing one copy drops only that group's view"
+            );
+            assert_eq!(app.editor_group_holders(&key), vec![1]);
+            assert_eq!(app.editor_group_document(1, "workspace"), Some(key.clone()));
+        });
+        app.update_in(cx, |app, window, cx| {
+            app.close_document(key.clone(), 1, window, cx);
+        });
+        app.read_with(cx, |app, _| {
+            assert!(
+                app.editor_views
+                    .keys()
+                    .all(|view| view.document != key),
+                "the last close removes both groups' views"
+            );
+        });
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn renaming_a_split_document_remaps_every_groups_view(cx: &mut gpui::TestAppContext) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let old = seed_group_document(&app, cx, 1, "old.txt", "text");
+        split_editor_group(&app, cx);
+        draw_group_app(&app, cx);
+        let new = DocumentKey::in_workspace(
+            old.workspace.clone(),
+            old.directory.clone(),
+            "renamed.txt".into(),
+        );
+        app.update(cx, |app, cx| {
+            assert!(app.documents.borrow_mut().relocate(&old, new.clone()));
+            app.remap_editor_views(&old, &new, cx);
+            for group in app.editor_group_layout_mut("workspace") {
+                if group.as_ref() == Some(&old) {
+                    *group = Some(new.clone());
+                }
+            }
+            if app
+                .editor_group_main
+                .get("workspace")
+                .cloned()
+                .flatten()
+                .as_ref()
+                == Some(&old)
+            {
+                app.set_editor_group_main("workspace", Some(new.clone()));
+            }
+        });
+        app.read_with(cx, |app, _| {
+            let mut groups = app
+                .editor_views
+                .keys()
+                .filter(|view| view.document == new)
+                .map(|view| view.group)
+                .collect::<Vec<_>>();
+            groups.sort_unstable();
+            assert_eq!(groups, vec![0, 1], "both groups follow the rename");
+            assert!(
+                app.editor_views
+                    .keys()
+                    .all(|view| view.document != old),
+                "no view is left behind on the old path: {:?}",
+                app.editor_views
+                    .keys()
+                    .map(|view| (view.group, view.document.rel.clone()))
+                    .collect::<Vec<_>>()
+            );
+            for editor in app.editor_views_for(&new) {
+                assert_eq!(
+                    editor.read_with(&*cx, |editor, _| editor.key.clone()),
+                    new
+                );
+            }
+        });
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn closing_the_focused_group_returns_focus_to_the_surviving_group(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let first = seed_group_document(&app, cx, 1, "a.txt", "alpha");
+        split_editor_group(&app, cx);
+        let second = open_group_document(&app, cx, "b.txt", "bravo");
+        draw_group_app(&app, cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.active_editor_group("workspace"), 1);
+            assert_eq!(app.editor_group_document(1, "workspace"), Some(second));
+        });
+        let close = cx
+            .debug_bounds("editor-group-close-1")
+            .expect("close group control");
+        cx.simulate_click(close.center(), gpui::Modifiers::default());
+        draw_group_app(&app, cx);
+        app.update_in(cx, |app, window, cx| {
+            assert_eq!(app.active_editor_group("workspace"), 0);
+            assert!(app.editor_group_layout("workspace").is_empty());
+            assert_eq!(
+                app.editor_group_document(0, "workspace"),
+                Some(first.clone())
+            );
+            let editor = app.editor_view(0, first, cx);
+            assert!(
+                editor.read(cx).focus_handle(cx).is_focused(window),
+                "typing after a group close must reach the surviving pane"
+            );
+        });
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn resizing_the_split_keeps_each_groups_document_caret_and_scroll(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let first = seed_group_document(&app, cx, 1, "a.txt", &long_split_text(120));
+        split_editor_group(&app, cx);
+        draw_group_app(&app, cx);
+        let second = open_group_document(&app, cx, "b.txt", &long_split_text(120));
+        draw_group_app(&app, cx);
+        click_group_code(&app, cx, 1);
+        let caret1 = group_view_state(&app, cx, 1, &second).0;
+        assert!(caret1 > 0);
+        drag_group_divider(&app, cx, 90.);
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.editor_group_document(0, "workspace"),
+                Some(first.clone())
+            );
+            assert_eq!(
+                app.editor_group_document(1, "workspace"),
+                Some(second.clone())
+            );
+        });
+        assert_eq!(
+            group_view_state(&app, cx, 0, &first),
+            (0, 0..0),
+            "resizing does not reset group 0's caret"
+        );
+        assert_eq!(
+            group_view_state(&app, cx, 1, &second).0,
+            caret1,
+            "resizing does not reset group 1's caret"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn unsplitting_keeps_the_document_rendered_caret_and_owner(cx: &mut gpui::TestAppContext) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let key = seed_group_document(&app, cx, 1, "shared.txt", &long_split_text(200));
+        split_editor_group(&app, cx);
+        click_group_code(&app, cx, 1);
+        let (caret1, _) = group_view_state(&app, cx, 1, &key);
+        assert!(caret1 > 0);
+        app.update_in(cx, |app, window, cx| {
+            app.close_editor_group(0, window, cx);
+        });
+        draw_group_app(&app, cx);
+        app.read_with(cx, |app, _| {
+            assert!(app.editor_group_layout("workspace").is_empty());
+            assert_eq!(app.editor_group_document(0, "workspace"), Some(key.clone()));
+            assert_eq!(app.editor_group_holders(&key), vec![0]);
+            assert_eq!(
+                app.editor_views
+                    .keys()
+                    .filter(|view| view.document == key)
+                    .map(|view| view.group)
+                    .collect::<Vec<_>>(),
+                vec![0],
+                "the collapsed group's view is dropped"
+            );
+        });
+        assert!(
+            cx.debug_bounds("editor-breadcrumb-pane-1").is_none(),
+            "the collapsed pane is gone"
+        );
+        assert_eq!(
+            group_view_state(&app, cx, 0, &key),
+            (0, 0..0),
+            "unsplitting keeps group 0's own caret"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn closing_a_middle_group_moves_later_views_with_their_document_and_caret(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let first = seed_group_document(&app, cx, 1, "a.txt", "alpha");
+        split_editor_group(&app, cx);
+        let second = open_group_document(&app, cx, "b.txt", &long_split_text(80));
+        draw_group_app(&app, cx);
+        split_editor_group(&app, cx);
+        let third = open_group_document(&app, cx, "c.txt", &long_split_text(200));
+        draw_group_app(&app, cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.editor_group_document(0, "workspace"),
+                Some(first.clone())
+            );
+            assert_eq!(
+                app.editor_group_document(1, "workspace"),
+                Some(second.clone())
+            );
+            assert_eq!(
+                app.editor_group_document(2, "workspace"),
+                Some(third.clone())
+            );
+        });
+        click_group_code(&app, cx, 2);
+        let (caret2, _) = group_view_state(&app, cx, 2, &third);
+        assert!(caret2 > 0);
+        app.update_in(cx, |app, window, cx| {
+            app.close_editor_group(0, window, cx);
+        });
+        draw_group_app(&app, cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.editor_group_document(1, "workspace"),
+                Some(third.clone()),
+                "group 2 slid into slot 1 with its document"
+            );
+            assert_eq!(
+                app.editor_views
+                    .keys()
+                    .filter(|view| view.document == third)
+                    .map(|view| view.group)
+                    .collect::<Vec<_>>(),
+                vec![1],
+                "the surviving view was rekeyed, not recreated"
+            );
+        });
+        assert_eq!(
+            group_view_state(&app, cx, 1, &third).0,
+            caret2,
+            "the shifted group kept its caret"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn clicking_the_tab_strip_focuses_group_zero_without_touching_group_one(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let first = seed_group_document(&app, cx, 1, "a.txt", "alpha");
+        split_editor_group(&app, cx);
+        let second = open_group_document(&app, cx, "b.txt", "bravo");
+        draw_group_app(&app, cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.active_editor_group("workspace"), 1);
+        });
+        let tab = cx.debug_bounds("titlebar-tab-0").expect("group 0 tab");
+        cx.simulate_click(tab.center(), gpui::Modifiers::default());
+        draw_group_app(&app, cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.active_editor_group("workspace"),
+                0,
+                "the global strip belongs to group 0"
+            );
+            assert_eq!(
+                app.editor_group_document(0, "workspace"),
+                Some(first.clone())
+            );
+            assert_eq!(
+                app.editor_group_document(1, "workspace"),
+                Some(second.clone()),
+                "clicking a group 0 tab never steals group 1's document"
+            );
+            assert_eq!(app.editor_group_holders(&second), vec![1]);
+        });
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn drop_indicator_follows_the_hovered_group_and_clears(cx: &mut gpui::TestAppContext) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        seed_group_document(&app, cx, 1, "a.txt", "a");
+        app.update(cx, |app, _| {
+            app.editor_group_layout_mut("workspace").push(None);
+            app.set_active_editor_group(1, "workspace");
+            app.tab_strip.set_width_for_test(1000.);
+        });
+        draw_group_app(&app, cx);
+        draw_group_app(&app, cx);
+        assert!(cx.debug_bounds("editor-group-drop-indicator-0").is_none());
+        assert!(cx.debug_bounds("editor-group-drop-hint-1").is_none());
+        let tab = cx.debug_bounds("titlebar-tab-0").expect("tab");
+        let start = tab.center();
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: start,
+            button: MouseButton::Left,
+            ..Default::default()
+        });
+        draw_group_app(&app, cx);
+        cx.simulate_event(gpui::MouseMoveEvent {
+            position: start + point(px(6.), px(6.)),
+            pressed_button: Some(MouseButton::Left),
+            ..Default::default()
+        });
+        draw_group_app(&app, cx);
+        let empty = cx.debug_bounds("editor-group-1").expect("empty group");
+        cx.simulate_event(gpui::MouseMoveEvent {
+            position: empty.center(),
+            pressed_button: Some(MouseButton::Left),
+            ..Default::default()
+        });
+        draw_group_app(&app, cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.editor_tab_drag_target,
+                Some(("workspace".to_owned(), 1))
+            );
+        });
+        assert!(
+            cx.debug_bounds("editor-group-drop-indicator-1").is_some(),
+            "the hovered group shows the accent outline"
+        );
+        assert!(
+            cx.debug_bounds("editor-group-drop-hint-1").is_some(),
+            "the empty hovered group shows the drop hint"
+        );
+        let primary = cx.debug_bounds("editor-group-0").expect("primary group");
+        cx.simulate_event(gpui::MouseMoveEvent {
+            position: primary.center(),
+            pressed_button: Some(MouseButton::Left),
+            ..Default::default()
+        });
+        draw_group_app(&app, cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.editor_tab_drag_target, Some(("workspace".to_owned(), 0)));
+        });
+        assert!(cx.debug_bounds("editor-group-drop-indicator-0").is_some());
+        assert!(cx.debug_bounds("editor-group-drop-indicator-1").is_none());
+        assert!(cx.debug_bounds("editor-group-drop-hint-0").is_none());
+        let outside = point(px(600.), px(20.));
+        cx.simulate_event(gpui::MouseMoveEvent {
+            position: outside,
+            pressed_button: Some(MouseButton::Left),
+            ..Default::default()
+        });
+        draw_group_app(&app, cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.editor_tab_drag_target, None);
+        });
+        assert!(cx.debug_bounds("editor-group-drop-indicator-0").is_none());
+        assert!(cx.debug_bounds("editor-group-drop-indicator-1").is_none());
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: outside,
+            button: MouseButton::Left,
+            ..Default::default()
+        });
+        draw_group_app(&app, cx);
+        assert!(cx.debug_bounds("editor-group-drop-indicator-1").is_none());
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn focus_flash_shows_then_expires_and_stops_its_timer(cx: &mut gpui::TestAppContext) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        seed_group_document(&app, cx, 1, "a.txt", "a");
+        split_editor_group(&app, cx);
+        draw_group_app(&app, cx);
+        draw_group_app(&app, cx);
+        let flashing = cx
+            .debug_bounds("editor-group-header-1")
+            .expect("focused header");
+        assert_eq!(
+            app.update(cx, |app, cx| app.editor_group_focus_flash(1, "workspace", cx)),
+            1.0,
+            "the focused group renders the transient tint"
+        );
+        assert_eq!(
+            app.update(cx, |app, cx| app.editor_group_focus_flash(0, "workspace", cx)),
+            0.0,
+            "the other group never tints"
+        );
+        cx.executor().advance_clock(Duration::from_millis(1300));
+        cx.run_until_parked();
+        draw_group_app(&app, cx);
+        assert_eq!(
+            app.update(cx, |app, cx| app.editor_group_focus_flash(1, "workspace", cx)),
+            0.0,
+            "the tint is gone after the fade"
+        );
+        app.read_with(cx, |app, _| {
+            assert!(app.focus_flash.is_empty(), "no flash state remains");
+            assert!(
+                app.focus_flash_task
+                    .as_ref()
+                    .is_none_or(|task| task.is_ready()),
+                "the fade timer stopped instead of redrawing forever"
+            );
+        });
+        let settled = cx
+            .debug_bounds("editor-group-header-1")
+            .expect("settled header");
+        assert_eq!(
+            flashing.size, settled.size,
+            "the flash never changes the header geometry"
+        );
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        app.update_in(cx, |app, window, cx| {
+            app.activate_editor_group(0, None, window, cx);
+        });
+        app.read_with(cx, |app, _| {
+            assert!(
+                app.focus_flash.is_empty(),
+                "reduced motion skips the tint entirely"
+            );
+        });
+        cx.update(|_, cx| cx.set_reduce_motion(false));
         runtime.block_on(engine.shutdown_and_wait());
     }
 
@@ -17806,8 +20423,7 @@ mod tests {
                 "ses_multi_selection",
                 &app.transcript_ui,
             );
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -17968,8 +20584,7 @@ mod tests {
                 "ses_code_selection",
                 &app.transcript_ui,
             );
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -18082,8 +20697,7 @@ mod tests {
                 "ses_answer_selection",
                 &app.transcript_ui,
             );
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -18229,8 +20843,7 @@ mod tests {
                 "ses_virtual_selection",
                 &app.transcript_ui,
             );
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -18320,8 +20933,7 @@ mod tests {
                 "ses_tab_code",
                 &app.transcript_ui,
             );
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -18431,8 +21043,7 @@ mod tests {
                 "ses_image_selection",
                 &app.transcript_ui,
             );
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -18498,348 +21109,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn inactive_tile_user_text_is_selectable_without_activating_the_panel(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
-        let settings = engine.settings();
-        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
-        let engine_for_app = engine.clone();
-        let (app, cx) = cx.add_window_view(move |_, cx| {
-            VelaApp::new(engine_for_app, settings, None, pending, cx)
-        });
-        cx.simulate_resize(size(px(1400.), px(900.)));
-        cx.update(|_, cx| crate::input::install_menu(cx));
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
-                app.clone().into_any_element()
-            });
-        };
-        runtime.block_on(engine.shutdown_and_wait());
-        draw(cx);
-        cx.run_until_parked();
-        let block = |id: &str, message_id: &str, kind, text: &str| Block {
-            id: id.into(),
-            message_id: message_id.into(),
-            part_id: id.into(),
-            kind,
-            text: text.into(),
-            detail: String::new().into(),
-            output: String::new().into(),
-            status: ToolStatus::None,
-            streaming: false,
-            agent: None,
-            model: None,
-            created_at: 0,
-            completed_at: None,
-            child_session_id: None,
-            files: Vec::new(),
-            sub_calls: Vec::new(),
-            attachments: Vec::new(),
-            progress: Arc::from(""),
-            interrupted: false,
-        };
-        app.update(cx, |app, _| {
-            app.bootstrapped = true;
-            app.loading = false;
-            app.workspace_closed = false;
-            app.active_id = Some("ses_active".into());
-            app.panels
-                .open(crate::panels::PanelState::new(
-                    "ses_active",
-                    "Active thread",
-                ))
-                .unwrap();
-            let mut waiting =
-                crate::panels::PanelState::new("ses_waiting", "Waiting thread");
-            waiting.blocks = Arc::new(vec![
-                block(
-                    "user-1",
-                    "message-1",
-                    BlockKind::User,
-                    "inactive selection text",
-                ),
-                block(
-                    "answer-1",
-                    "message-1",
-                    BlockKind::Assistant,
-                    "inactive answer text",
-                ),
-            ]);
-            app.panels.open(waiting).unwrap();
-            app.panels.activate("ses_active");
-        });
-        draw(cx);
-        cx.run_until_parked();
-        let text = cx
-            .debug_bounds("user-bubble:user-1")
-            .expect("inactive user row renders selectable Markdown");
-        let start = point(text.left() + px(16.), text.center().y);
-        let end = point(text.right() - px(16.), text.center().y);
-        cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
-        cx.simulate_mouse_move(
-            point(text.center().x, text.center().y),
-            Some(gpui::MouseButton::Left),
-            gpui::Modifiers::default(),
-        );
-        cx.simulate_mouse_move(
-            end,
-            Some(gpui::MouseButton::Left),
-            gpui::Modifiers::default(),
-        );
-        cx.simulate_mouse_up(end, gpui::MouseButton::Left, gpui::Modifiers::default());
-        draw(cx);
-        let dragged = app
-            .read_with(cx, |app, _| {
-                Some(app.selection_text_for("ses_waiting"))
-            })
-            .expect("dragging starts a selection in the inactive tile");
-        assert!(
-            !dragged.is_empty(),
-            "inactive tile drag produces selected text"
-        );
-        assert_eq!(
-            app.read_with(cx, |app, _| app.active_id.clone()),
-            Some("ses_active".into()),
-            "selecting text does not activate the inactive tile"
-        );
-        cx.simulate_keystrokes("cmd-c");
-        draw(cx);
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
-            Some(dragged),
-            "Cmd+C copies the dragged inactive-tile selection"
-        );
-
-        let answer = cx
-            .debug_bounds("label:answer-1:0")
-            .expect("inactive tile answer renders selectable Markdown");
-        let start = point(answer.left() + px(1.), answer.center().y);
-        let end = point(answer.right() - px(1.), answer.center().y);
-        cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
-        cx.simulate_mouse_move(
-            end,
-            Some(gpui::MouseButton::Left),
-            gpui::Modifiers::default(),
-        );
-        cx.simulate_mouse_up(end, gpui::MouseButton::Left, gpui::Modifiers::default());
-        draw(cx);
-        assert_eq!(
-            app.read_with(cx, |app, _| app.selection_text_for("ses_waiting")),
-            "inactive answer text",
-            "dragging selects inactive tile answer prose"
-        );
-        assert_eq!(
-            app.read_with(cx, |app, _| app.active_id.clone()),
-            Some("ses_active".into()),
-            "selecting answer text does not activate the inactive tile"
-        );
-        cx.simulate_keystrokes("cmd-c");
-        draw(cx);
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
-            Some("inactive answer text".to_string()),
-            "Cmd+C copies the inactive tile answer selection"
-        );
-
-        cx.simulate_keystrokes("cmd-a");
-        draw(cx);
-        cx.simulate_keystrokes("cmd-c");
-        draw(cx);
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
-            Some("inactive selection text\ninactive answer text".to_string()),
-            "Cmd+A copies the whole inactive tile conversation"
-        );
-        runtime.block_on(engine.shutdown_and_wait());
-    }
-
-    #[gpui::test]
-    fn inactive_tile_keeps_chronological_prose_and_expands_reasoning(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
-        let settings = engine.settings();
-        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
-        let engine_for_app = engine.clone();
-        let (app, cx) = cx.add_window_view(move |_, cx| {
-            VelaApp::new(engine_for_app, settings, None, pending, cx)
-        });
-        cx.simulate_resize(size(px(1200.), px(800.)));
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
-                app.clone().into_any_element()
-            });
-        };
-        let block = |id: &str, message: &str, kind: BlockKind, text: &str| Block {
-            id: id.into(),
-            message_id: message.into(),
-            part_id: id.into(),
-            kind,
-            text: text.into(),
-            detail: String::new().into(),
-            output: String::new().into(),
-            status: ToolStatus::None,
-            streaming: false,
-            agent: None,
-            model: None,
-            created_at: 1000,
-            completed_at: Some(2000),
-            child_session_id: None,
-            files: Vec::new(),
-            sub_calls: Vec::new(),
-            attachments: Vec::new(),
-            progress: Arc::from(""),
-            interrupted: false,
-        };
-        app.update(cx, |app, _| {
-            app.bootstrapped = true;
-            app.loading = false;
-            app.workspace_closed = false;
-            app.active_id = Some("ses_active".into());
-            app.panels
-                .open(crate::panels::PanelState::new(
-                    "ses_active",
-                    "Active thread",
-                ))
-                .unwrap();
-            let mut waiting =
-                crate::panels::PanelState::new("ses_waiting", "Waiting thread");
-            waiting.phase = vela_core::session::SessionPhase::Busy;
-            waiting.blocks = Arc::new(vec![
-                block("user-1", "message-1", BlockKind::User, "fix it"),
-                block("reason-1", "", BlockKind::Reasoning, "checked the parser"),
-                block("activity-1", "", BlockKind::Activity, "indexed files"),
-                {
-                    let mut answer = block("answer-1", "", BlockKind::Assistant, "done");
-                    answer.interrupted = true;
-                    answer
-                },
-                block("error-1", "", BlockKind::Error, "Provider failed"),
-            ]);
-            app.panels.open(waiting).unwrap();
-            app.panels.activate("ses_active");
-        });
-        draw(cx);
-        cx.run_until_parked();
-        for selector in [
-            "panel-message-copy-ses_waiting-user-1",
-            "panel-message-undo-ses_waiting-user-1",
-            "panel-message-edit-ses_waiting-user-1",
-        ] {
-            assert!(
-                cx.debug_bounds(selector).is_none(),
-                "VelaTurn user bubbles expose no row actions: {selector}"
-            );
-        }
-        assert!(
-            cx.debug_bounds("answer-meta").is_some(),
-            "the tile answer footer shows the turn duration"
-        );
-        assert!(
-            cx.debug_bounds("answer-stopped").is_some(),
-            "interrupted tile answers show Source's Stopped marker"
-        );
-        assert!(
-            cx.debug_bounds("conversation-row:ses_waiting:note:error-1").is_some(),
-            "tile error rows render Source's red answer-error text"
-        );
-        assert!(
-            cx.debug_bounds("conversation-row:ses_waiting:text:answer-1").is_some(),
-            "tile answer text renders through the Markdown surface"
-        );
-        let timer = cx
-            .debug_bounds("panel-turn-timer-ses_waiting")
-            .expect("a busy tile header shows Source's turn timer");
-        let options = cx
-            .debug_bounds("agent-panel-options-ses_waiting")
-            .expect("the tile header options menu");
-        assert!(
-            timer.left() < options.left(),
-            "the timer sits before the options menu like Source"
-        );
-        app.update(cx, |app, _| {
-            app.panels.update("ses_waiting", |panel| panel.stick = false);
-            app.panel_tile_lists.get("ses_waiting").unwrap()
-                .scroll_to_reveal_item(1);
-        });
-        draw(cx);
-        let work = cx.debug_bounds("work-summary:Thought")
-            .expect("internal reasoning starts behind its compact work disclosure");
-        cx.simulate_click(work.center(), gpui::Modifiers::default());
-        draw(cx);
-        let thought = cx.debug_bounds("reasoning-trigger:ses_waiting:reason-1")
-            .expect("work disclosure exposes inspectable reasoning");
-        cx.simulate_click(thought.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert!(cx.debug_bounds("label:reason-1:0").is_some(),
-            "reasoning expands inside the explicitly opened work details");
-        assert_eq!(app.read_with(cx, |app, _| app.active_id.clone()),
-            Some("ses_active".into()), "inspecting reasoning does not activate the panel");
-        // Finishing the run must retain the manually expanded disclosure.
-        app.update(cx, |app, _| app.panels.update("ses_waiting", |panel| panel.phase = SessionPhase::Idle));
-        draw(cx);
-        assert!(cx.debug_bounds("label:reason-1:0").is_some());
-                let options = cx
-            .debug_bounds("agent-panel-options-ses_waiting")
-            .expect("tile options");
-        cx.simulate_click(options.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert!(
-            cx.debug_bounds("agent-panel-options-menu-ses_waiting").is_some(),
-            "tiles expose Source's options menu per panel"
-        );
-        let escape = gpui::Keystroke::parse("escape").unwrap();
-        cx.update(|window, cx| {
-            app.update(cx, |app, cx| {
-                app.ensure_panel_input("ses_waiting", cx);
-                app.agent_tui.menu = Some("ses_waiting".into());
-                assert!(
-                    app.on_tile_composer_key(
-                        "ses_waiting",
-                        &KeyDownEvent {
-                            keystroke: escape.clone(),
-                            is_held: false,
-                            prefer_character_input: false,
-                        },
-                        window,
-                        cx,
-                    ),
-                    "the tile composer key path handles Escape"
-                );
-            });
-        });
-        draw(cx);
-        assert!(
-            cx.debug_bounds("agent-panel-options-menu-ses_waiting").is_none(),
-            "Escape closes the tile options menu"
-        );
-        let options = cx
-            .debug_bounds("agent-panel-options-ses_waiting")
-            .expect("tile options");
-        cx.simulate_click(options.center(), gpui::Modifiers::default());
-        draw(cx);
-        let outside = cx
-            .debug_bounds("panel-tile-header-ses_waiting")
-            .expect("outside the menu");
-        cx.simulate_click(outside.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert!(
-            cx.debug_bounds("agent-panel-options-menu-ses_waiting").is_none(),
-            "clicking outside closes the tile options menu"
-        );
-        runtime.block_on(engine.shutdown_and_wait());
-    }
-
-    #[gpui::test]
     fn slash_text_is_a_plain_prompt_without_runtime_command_support(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -18890,6 +21159,48 @@ mod tests {
     }
 
     #[gpui::test]
+    fn pasted_file_path_is_prompt_text_not_a_slash_command(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        let pasted = "/Users/tdawg/screenshots/snapshot/capture.png";
+        app.update(cx, |app, cx| {
+            app.active_id = Some("ses_commands".into());
+            app.loading = false;
+            app.workspace_closed = false;
+            app.runtime_capabilities.commands = true;
+            app.command_catalog = vec![vela_core::runtime::CommandOption {
+                name: "compact".into(),
+                description: None,
+                kind: vela_core::runtime::CommandKind::Builtin,
+            }];
+            app.composer = pasted.into();
+            app.composer_input
+                .update(cx, |input, cx| input.set_text(pasted.into(), cx));
+        });
+        app.update_in(cx, |app, window, cx| app.send(window, cx));
+        assert!(
+            app.read_with(cx, |app, _| app.slash_requests.is_empty()),
+            "a pasted absolute path must never be dispatched as a slash command"
+        );
+        assert_eq!(
+            app.read_with(cx, |app, _| app.composer.clone()),
+            "",
+            "the pasted path was consumed as prompt text"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
     fn explorer_new_file_button_builds_a_file_not_a_folder(cx: &mut gpui::TestAppContext) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -18931,6 +21242,361 @@ mod tests {
                 .is_some_and(|form| !form.is_dir)),
             "clicking the New File control started a folder create"
         );
+    }
+
+    /// A workspace with `css/` expanded and one child, so a nested create has
+    /// the same parent row and indent its siblings use.
+    fn explorer_create_row_app<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        runtime: &tokio::runtime::Runtime,
+    ) -> (
+        gpui::Entity<VelaApp>,
+        &'a mut gpui::VisualTestContext,
+        impl Fn(&mut gpui::VisualTestContext),
+    ) {
+        let (app, cx) = agent_tui_test_app(cx, runtime);
+        let drawn = app.clone();
+        let draw = move |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
+                drawn.clone().into_any_element()
+            });
+        };
+        // Blur listeners only dispatch while the window is active.
+        cx.update(|window, _| window.activate_window());
+        app.update(cx, |app, _| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.active_id = Some("ses_files".into());
+            app.test_workspace_directory = Some("/workspace".into());
+            app.sidebar_open = true;
+            app.sidebar_tab = SidebarTab::Files;
+            app.settings_open = false;
+            app.files = vec![FileEntry {
+                name: "css".into(),
+                rel: "css".into(),
+                is_dir: true,
+                size: 0,
+            }];
+            app.children.insert(
+                "css".into(),
+                vec![FileEntry {
+                    name: "main.css".into(),
+                    rel: "css/main.css".into(),
+                    is_dir: false,
+                    size: 0,
+                }],
+            );
+            app.expanded.insert("css".into());
+        });
+        (app, cx, draw)
+    }
+
+    #[gpui::test]
+    fn explorer_create_row_matches_tree_row_metrics(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_app, cx, draw) = explorer_create_row_app(cx, &runtime);
+        draw(cx);
+        let css_row = cx.debug_bounds("file-css").expect("css tree row");
+        let child_row = cx
+            .debug_bounds("file-css/main.css")
+            .expect("nested tree row");
+        let new_file = cx
+            .debug_bounds("create-file-css")
+            .expect("nested New File control");
+        cx.simulate_click(new_file.center(), gpui::Modifiers::default());
+        draw(cx);
+        let row = cx
+            .debug_bounds("explorer-create-row")
+            .expect("inline create row");
+        let column = cx
+            .debug_bounds("explorer-create")
+            .expect("inline create row column");
+        assert!(
+            (row.size.height - child_row.size.height).abs() <= px(1.),
+            "create row height {:?} should match a tree row {:?}",
+            row.size.height,
+            child_row.size.height
+        );
+        assert!(
+            (row.size.height - css_row.size.height).abs() <= px(1.),
+            "create row height {:?} should match a directory row {:?}",
+            row.size.height,
+            css_row.size.height
+        );
+        assert!(
+            (row.left() - child_row.left()).abs() <= px(0.5),
+            "a create inside css/ aligns with css's children: {:?} vs {:?}",
+            row.left(),
+            child_row.left()
+        );
+        assert!(
+            column.size.height <= row.size.height + px(2.),
+            "without an error the create row is one tree row tall: {:?} vs {:?}",
+            column.size.height,
+            row.size.height
+        );
+        assert!(
+            cx.debug_bounds("explorer-create-parent").is_none(),
+            "the parent path must not be restated as a text line"
+        );
+    }
+
+    #[gpui::test]
+    fn explorer_create_name_field_fits_its_placeholder(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx, draw) = explorer_create_row_app(cx, &runtime);
+        draw(cx);
+        let new_file = cx
+            .debug_bounds("create-file-css")
+            .expect("nested New File control");
+        cx.simulate_click(new_file.center(), gpui::Modifiers::default());
+        draw(cx);
+        // The placeholder only paints while the buffer is empty.
+        app.update(cx, |app, cx| {
+            app.entry_name
+                .update(cx, |input, cx| input.set_text(String::new(), cx));
+        });
+        draw(cx);
+        let row = cx
+            .debug_bounds("explorer-create-row")
+            .expect("inline create row");
+        let field = cx
+            .debug_bounds("explorer-entry-input")
+            .expect("entry name field");
+        let placeholder = cx
+            .debug_bounds("explorer-entry-input-placeholder")
+            .expect("entry name placeholder box");
+        assert!(
+            field.size.height >= px(18.),
+            "the field keeps at least its 18px line box ({:?})",
+            field.size.height
+        );
+        assert!(
+            placeholder.origin.y >= field.origin.y - px(0.5),
+            "placeholder starts inside the field: {:?} vs {:?}",
+            placeholder,
+            field
+        );
+        assert!(
+            placeholder.origin.y + placeholder.size.height
+                <= field.origin.y + field.size.height + px(0.5),
+            "placeholder stays inside the field's overflow mask: {:?} vs {:?}",
+            placeholder,
+            field
+        );
+        assert!(
+            placeholder.size.height >= px(18.),
+            "placeholder line box is not clipped ({:?})",
+            placeholder.size.height
+        );
+        assert!(
+            field.origin.y + field.size.height <= row.origin.y + row.size.height + px(0.5),
+            "the field stays inside the tree row: {:?} vs {:?}",
+            field,
+            row
+        );
+    }
+
+    #[gpui::test]
+    fn explorer_create_row_opens_selected_and_escape_cancels(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx, draw) = explorer_create_row_app(cx, &runtime);
+        draw(cx);
+        let new_file = cx
+            .debug_bounds("create-file-css")
+            .expect("nested New File control");
+        cx.simulate_click(new_file.center(), gpui::Modifiers::default());
+        draw(cx);
+        let (text, selection) = app.read_with(cx, |app, cx| {
+            let input = app.entry_name.read(cx);
+            (input.buffer.text().to_owned(), input.buffer.selection())
+        });
+        assert_eq!(text, "untitled.txt");
+        assert_eq!(
+            selection,
+            0.."untitled.txt".len(),
+            "the whole name opens selected"
+        );
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert!(
+            app.read_with(cx, |app, _| app.pending_create.is_none()),
+            "Escape cancels the create"
+        );
+        assert!(
+            cx.update(|window, cx| app
+                .read(cx)
+                .file_trees
+                .get("/workspace")
+                .and_then(|tree| tree.focus_handle())
+                .is_some_and(|focus| focus.is_focused(window))),
+            "canceling returns focus to the explorer tree"
+        );
+    }
+
+    #[gpui::test]
+    fn explorer_create_row_commits_on_enter_and_blur(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx, draw) = explorer_create_row_app(cx, &runtime);
+        let committed = |app: &gpui::Entity<VelaApp>, cx: &mut gpui::VisualTestContext| {
+            app.read_with(cx, |app, _| match &app.pending_create {
+                None => true,
+                Some(form) => form.request.is_some() || form.error.is_some(),
+            })
+        };
+        draw(cx);
+        let new_file = cx
+            .debug_bounds("create-file-css")
+            .expect("nested New File control");
+        cx.simulate_click(new_file.center(), gpui::Modifiers::default());
+        draw(cx);
+        app.update(cx, |app, cx| {
+            app.entry_name
+                .update(cx, |input, cx| input.set_text("theme.css".into(), cx));
+        });
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        assert!(
+            committed(&app, cx),
+            "Enter commits the typed name and starts the create"
+        );
+
+        // A fresh row, committed by moving focus off it.
+        draw(cx);
+        let new_file = cx
+            .debug_bounds("create-file-css")
+            .expect("nested New File control");
+        cx.simulate_click(new_file.center(), gpui::Modifiers::default());
+        draw(cx);
+        cx.update(|window, cx| window.focus(&app.read(cx).composer_focus.clone(), cx));
+        draw(cx);
+        assert!(
+            committed(&app, cx),
+            "focus leaving the row commits the name"
+        );
+    }
+
+    #[gpui::test]
+    fn explorer_create_row_shows_one_error_line(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx, draw) = explorer_create_row_app(cx, &runtime);
+        draw(cx);
+        let new_file = cx
+            .debug_bounds("create-file-css")
+            .expect("nested New File control");
+        cx.simulate_click(new_file.center(), gpui::Modifiers::default());
+        draw(cx);
+        let clean = cx
+            .debug_bounds("explorer-create")
+            .expect("inline create row column");
+        app.update(cx, |app, cx| {
+            app.entry_name
+                .update(cx, |input, cx| input.set_text("bad/name".into(), cx));
+        });
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        let row = cx
+            .debug_bounds("explorer-create-row")
+            .expect("inline create row");
+        let error = cx
+            .debug_bounds("entry-create-error")
+            .expect("single inline error line");
+        let column = cx
+            .debug_bounds("explorer-create")
+            .expect("inline create row column");
+        assert_eq!(
+            app.read_with(cx, |app, _| app
+                .pending_create
+                .as_ref()
+                .and_then(|form| form.error.clone())),
+            Some("Invalid name".to_owned())
+        );
+        assert!(
+            error.size.height <= px(15.),
+            "the error is a single small line ({:?})",
+            error.size.height
+        );
+        assert!(
+            column.size.height <= row.size.height + error.size.height + px(1.),
+            "the error grows the row by at most its own line: {:?} + {:?} vs {:?}",
+            row.size.height,
+            error.size.height,
+            column.size.height
+        );
+        assert!(
+            column.size.height >= clean.size.height,
+            "the error adds to, rather than replaces, the row"
+        );
+        assert!(
+            cx.debug_bounds("explorer-create-parent").is_none(),
+            "an invalid nested name still never shows the parent path"
+        );
+    }
+
+    #[gpui::test]
+    fn explorer_rename_row_uses_the_same_treatment(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx, draw) = explorer_create_row_app(cx, &runtime);
+        draw(cx);
+        let child_row = cx
+            .debug_bounds("file-css/main.css")
+            .expect("nested tree row");
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.start_rename_entry(
+                    "/workspace".into(),
+                    "css/main.css".into(),
+                    false,
+                    window,
+                    cx,
+                );
+            });
+        });
+        draw(cx);
+        let row = cx
+            .debug_bounds("explorer-create-row")
+            .expect("inline rename row");
+        assert!(
+            (row.size.height - child_row.size.height).abs() <= px(1.),
+            "rename row height {:?} matches a tree row {:?}",
+            row.size.height,
+            child_row.size.height
+        );
+        assert!(
+            (row.left() - child_row.left()).abs() <= px(0.5),
+            "rename row keeps the sibling indent: {:?} vs {:?}",
+            row.left(),
+            child_row.left()
+        );
+        assert!(
+            cx.debug_bounds("explorer-create-parent").is_none(),
+            "rename never restates the parent path"
+        );
+        let (text, selection) = app.read_with(cx, |app, cx| {
+            let input = app.entry_name.read(cx);
+            (input.buffer.text().to_owned(), input.buffer.selection())
+        });
+        assert_eq!(text, "main.css");
+        assert_eq!(selection, 0.."main.css".len());
     }
 
     #[gpui::test]
@@ -19332,128 +21998,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn inactive_tile_renders_full_history_and_early_user_text(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
-        let settings = engine.settings();
-        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
-        let engine_for_app = engine.clone();
-        let (app, cx) = cx.add_window_view(move |_, cx| {
-            VelaApp::new(engine_for_app, settings, None, pending, cx)
-        });
-        cx.simulate_resize(size(px(1200.), px(800.)));
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
-                app.clone().into_any_element()
-            });
-        };
-        let block = |id: String, kind: BlockKind, text: String| Block {
-            id: id.as_str().into(),
-            message_id: id.as_str().into(),
-            part_id: id.as_str().into(),
-            kind,
-            text: text.as_str().into(),
-            detail: String::new().into(),
-            output: String::new().into(),
-            status: ToolStatus::None,
-            streaming: false,
-            agent: None,
-            model: None,
-            created_at: 1000,
-            completed_at: Some(2000),
-            child_session_id: None,
-            files: Vec::new(),
-            sub_calls: Vec::new(),
-            attachments: Vec::new(),
-            progress: Arc::from(""),
-            interrupted: false,
-        };
-        let mut blocks = vec![block(
-            "early".into(),
-            BlockKind::User,
-            "x".repeat(500),
-        )];
-        for index in 0..200 {
-            blocks.push(block(
-                format!("step-{index}"),
-                BlockKind::Assistant,
-                format!("Step {index}"),
-            ));
-        }
-        app.update(cx, |app, _| {
-            app.bootstrapped = true;
-            app.loading = false;
-            app.workspace_closed = false;
-            app.active_id = Some("ses_active".into());
-            app.panels
-                .open(crate::panels::PanelState::new("ses_active", "Active"))
-                .unwrap();
-            let mut long = crate::panels::PanelState::new("ses_long", "Long");
-            long.blocks = Arc::new(blocks);
-            app.panels.open(long).unwrap();
-            app.panel_scroll_memory.insert("ses_long".into(), px(100.));
-            // A remembered distance belongs to the session being reopened.
-            app.queue_scroll_restore("ses_long");
-            app.panels.activate("ses_active");
-        });
-        for _ in 0..6 {
-            draw(cx);
-        }
-        app.update(cx, |app, _| {
-            assert!(app.panel_transcripts["ses_long"].rows.len() > 200,
-                "history remains in the shared projection beyond the old tail cap");
-            assert!(!app.pending_scroll_restore.contains_key("ses_long"));
-            assert!(!app.panels.entries().iter().find(|panel| panel.session == "ses_long").unwrap().stick);
-            app.panels.update("ses_long", |panel| panel.stick = false);
-            app.panel_tile_lists.get("ses_long").unwrap().scroll_to(ListOffset::default());
-        });
-        draw(cx);
-        assert!(
-            cx.debug_bounds("user-bubble:early").is_some(),
-            "tile rendering keeps the first user message beyond 24 blocks"
-        );
-        assert!(
-            !app.read_with(cx, |app, _| {
-                app.panels
-                    .entries()
-                    .iter()
-                    .find(|panel| panel.session == "ses_long")
-                    .is_some_and(|panel| panel.stick)
-            }),
-            "remembered distance unpins the tile"
-        );
-        assert!(
-            cx.debug_bounds("panel-to-bottom-ses_long").is_some(),
-            "a remembered distance from the bottom restores the unpinned state"
-        );
-        let jump = cx
-            .debug_bounds("panel-to-bottom-ses_long")
-            .expect("tile to-bottom control");
-        cx.simulate_click(jump.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert!(
-            app.read_with(cx, |app, _| {
-                app.panels
-                    .entries()
-                    .iter()
-                    .find(|panel| panel.session == "ses_long")
-                    .is_some_and(|panel| panel.stick)
-            }),
-            "to-bottom re-pins the tile"
-        );
-        assert!(
-            cx.debug_bounds("conversation-row:ses_long:text:step-199").is_some(),
-            "the latest assistant row still renders"
-        );
-        runtime.block_on(engine.shutdown_and_wait());
-    }
-
-    #[gpui::test]
     fn closing_a_sibling_panel_keeps_the_reader_follow_state(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -19514,169 +22058,50 @@ mod tests {
                 updated_at: 1,
                 parent_id: None,
                 agent: None,
+                runtime: vela_core::runtime::RuntimeId::OpenCode,
             };
             app.sessions = Arc::new(vec![
                 summary("ses_active", "Active"),
                 summary("ses_reader", "Reader"),
                 summary("ses_other", "Other"),
             ]);
-            app.active_id = Some("ses_active".into());
-            app.panels
-                .open(crate::panels::PanelState::new("ses_active", "Active"))
-                .unwrap();
+            app.active_id = Some("ses_reader".into());
             let mut reader = crate::panels::PanelState::new("ses_reader", "Reader");
             reader.blocks = Arc::new(reader_blocks);
             app.panels.open(reader).unwrap();
-            app.panels
-                .open(crate::panels::PanelState::new("ses_other", "Other"))
-                .unwrap();
-            app.panels.activate("ses_active");
         });
         for _ in 0..6 {
             draw(cx);
         }
         app.update(cx, |app, _| {
             app.panels.update("ses_reader", |panel| panel.stick = false);
+            // The visible session's list is the retained per-session list in
+            // the single-panel model.
             app.panel_tile_lists
-                .get("ses_reader")
-                .unwrap()
-                .scroll_to(ListOffset::default());
+                .insert("ses_reader".into(), app.transcript_list.clone());
+            app.panel_tile_lists["ses_reader"].scroll_to(ListOffset::default());
         });
         draw(cx);
         let reader_list = app.read_with(cx, |app, _| {
             app.panel_tile_lists.get("ses_reader").unwrap().clone()
         });
         let before = reader_list.logical_scroll_top();
-        // Closing a sibling in the same workspace records a bottom distance.
-        // It must not rewrite the reader's deliberate follow-OFF state.
+        // Closing another session in the same workspace records a bottom
+        // distance. It must not rewrite the visible reader's deliberate
+        // follow-OFF state now that the reader owns the single panel.
         app.update(cx, |app, cx| app.finish_close_panel("ses_other".into(), cx));
         draw(cx);
         assert!(
             !app.read_with(cx, |app, _| {
-                app.panels
-                    .entries()
-                    .iter()
-                    .find(|panel| panel.session == "ses_reader")
-                    .is_some_and(|panel| panel.stick)
+                app.panels.active().is_some_and(|panel| panel.stick)
             }),
-            "a sibling close must not re-enable following"
+            "another session's close must not re-enable following"
         );
         let after = reader_list.logical_scroll_top();
         assert_eq!(
             (after.item_ix, after.offset_in_item),
             (before.item_ix, before.offset_in_item),
             "the reader's retained scroll position survives the sibling close"
-        );
-        runtime.block_on(engine.shutdown_and_wait());
-    }
-
-    #[gpui::test]
-    fn inactive_tile_answer_copy_joins_all_answer_parts(cx: &mut gpui::TestAppContext) {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
-        let settings = engine.settings();
-        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
-        let engine_for_app = engine.clone();
-        let (app, cx) = cx.add_window_view(move |_, cx| {
-            VelaApp::new(engine_for_app, settings, None, pending, cx)
-        });
-        cx.simulate_resize(size(px(1200.), px(800.)));
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
-                app.clone().into_any_element()
-            });
-        };
-        let block = |id: &str, kind: BlockKind, text: &str, message: &str| Block {
-            id: id.into(),
-            message_id: message.into(),
-            part_id: id.into(),
-            kind,
-            text: text.into(),
-            detail: String::new().into(),
-            output: String::new().into(),
-            status: ToolStatus::None,
-            streaming: false,
-            agent: None,
-            model: None,
-            created_at: 1000,
-            completed_at: Some(2000),
-            child_session_id: None,
-            files: Vec::new(),
-            sub_calls: Vec::new(),
-            attachments: Vec::new(),
-            progress: Arc::from(""),
-            interrupted: false,
-        };
-        app.update(cx, |app, _| {
-            app.bootstrapped = true;
-            app.loading = false;
-            app.workspace_closed = false;
-            app.active_id = Some("ses_active".into());
-            app.panels
-                .open(crate::panels::PanelState::new("ses_active", "Active"))
-                .unwrap();
-            let mut waiting = crate::panels::PanelState::new("ses_waiting", "Waiting");
-            waiting.blocks = Arc::new(vec![
-                block("user-1", BlockKind::User, "fix it", "u"),
-                block("a1", BlockKind::Assistant, "First part.", "answer"),
-                block("a2", BlockKind::Assistant, "Second part.", "answer"),
-            ]);
-            app.panels.open(waiting).unwrap();
-            app.panels.activate("ses_active");
-        });
-        draw(cx);
-        let answer = cx
-            .debug_bounds("conversation-row:ses_waiting:text:a2")
-            .expect("tile answer body");
-        cx.simulate_mouse_move(
-            answer.center(),
-            None,
-            gpui::Modifiers::default(),
-        );
-        draw(cx);
-        assert_eq!(
-            app.read_with(cx, |app, _| app
-                .hovered_answer_for("ses_waiting")),
-            Some(Arc::from("answer")),
-            "hovering the tile answer reveals its footer"
-        );
-        // The pointer has to travel from the answer body onto the footer
-        // control. That crossing must not clear the hover state, or the copy
-        // button vanishes exactly as the user reaches for it.
-        let copy_position = cx
-            .debug_bounds("answer-copy:ses_waiting:answer")
-            .expect("tile answer copy")
-            .center();
-        cx.simulate_mouse_move(copy_position, None, gpui::Modifiers::default());
-        draw(cx);
-        assert_eq!(
-            app.read_with(cx, |app, _| app
-                .hovered_answer_for("ses_waiting")),
-            Some(Arc::from("answer")),
-            "the footer stays visible while the pointer is over its copy control"
-        );
-        let copy = cx
-            .debug_bounds("answer-copy:ses_waiting:answer")
-            .expect("tile answer copy");
-        cx.simulate_click(copy.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert_eq!(
-            cx.read_from_clipboard()
-                .and_then(|item| item.text())
-                .as_deref(),
-            Some("First part.\n\nSecond part."),
-            "the tile copies the whole answer, matching VelaTurn"
-        );
-        cx.simulate_mouse_move(point(px(4.), px(4.)), None, gpui::Modifiers::default());
-        draw(cx);
-        assert_eq!(
-            app.read_with(cx, |app, _| app
-                .hovered_answer_for("ses_waiting")),
-            None,
-            "leaving the answer clears the hovered footer state"
         );
         runtime.block_on(engine.shutdown_and_wait());
     }
@@ -19795,6 +22220,7 @@ mod tests {
                 updated_at: 1,
                 parent_id: None,
                 agent: None,
+                runtime: vela_core::runtime::RuntimeId::OpenCode,
             }]);
         });
         draw(cx);
@@ -19817,6 +22243,260 @@ mod tests {
         runtime.block_on(engine.shutdown_and_wait());
     }
 
+    /// A sidebar with one saved project, `count` history sessions under it,
+    /// and the Projects dropdown expanded. Draws use the production frame
+    /// (`Window::draw`) rather than `VisualTestContext::draw`, which lays the
+    /// view out twice and would hide a frame-to-frame layout change.
+    fn projects_dropdown_app<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        runtime: &tokio::runtime::Runtime,
+        count: usize,
+    ) -> (
+        gpui::Entity<VelaApp>,
+        &'a mut gpui::VisualTestContext,
+        impl Fn(&mut gpui::VisualTestContext),
+    ) {
+        let (app, cx) = agent_tui_test_app(cx, runtime);
+        let sessions = (0..count)
+            .map(|index| SessionSummary {
+                id: format!("ses_project_{index}"),
+                title: format!(
+                    "A long project conversation title {index} that truncates in the sidebar"
+                ),
+                directory: "/workspace".into(),
+                updated_at: 10 + index as i64,
+                parent_id: None,
+                agent: None,
+                runtime: vela_core::runtime::RuntimeId::OpenCode,
+            })
+            .collect::<Vec<_>>();
+        app.update(cx, |app, _| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.sidebar_open = true;
+            app.active_id = Some("ses_project_0".into());
+            app.settings.workspaces = vec![vela_engine::migration::WorkspaceBookmark {
+                directory: "/workspace".into(),
+                name: "Neptune".into(),
+            }];
+            app.session_projects_open = true;
+            app.expanded_session_projects.insert("/workspace".into());
+            app.sessions = Arc::new(sessions);
+        });
+        let draw = move |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        (app, cx, draw)
+    }
+
+    fn leaked(selector: String) -> &'static str {
+        Box::leak(selector.into_boxed_str())
+    }
+
+    fn dropdown_selectors(count: usize) -> Vec<&'static str> {
+        let mut selectors = vec![
+            leaked("saved-projects-section".into()),
+            leaked("saved-projects-scroll".into()),
+            leaked("workspace-0".into()),
+        ];
+        for index in 0..count {
+            selectors.push(leaked(format!("session-row-ses_project_{index}")));
+            selectors.push(leaked(format!("session-title:ses_project_{index}")));
+        }
+        selectors
+    }
+
+    fn dropdown_snapshot(
+        cx: &mut gpui::VisualTestContext,
+        selectors: &[&'static str],
+    ) -> Vec<(&'static str, gpui::Bounds<Pixels>)> {
+        selectors
+            .iter()
+            .map(|selector| {
+                let bounds = cx
+                    .debug_bounds(selector)
+                    .unwrap_or_else(|| panic!("{selector} is not painted"));
+                (*selector, bounds)
+            })
+            .collect()
+    }
+
+    /// The opening frame of the dropdown must already have the final layout:
+    /// the first and second draws of an overflowing project history are
+    /// identical. The section used to be sized from an over-reserved row count
+    /// and its scrollbar gutter was re-probed by first removing it, so the
+    /// opening frame laid the rows out 8px wider and the next frame
+    /// re-truncated every title.
+    #[gpui::test]
+    fn expanded_project_dropdown_keeps_stable_bounds(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_app, cx, draw) = projects_dropdown_app(cx, &runtime, 7);
+        let selectors = dropdown_selectors(7);
+        draw(cx);
+        let first = dropdown_snapshot(cx, &selectors);
+        draw(cx);
+        let second = dropdown_snapshot(cx, &selectors);
+        for ((selector, first), (_, second)) in first.iter().zip(second.iter()) {
+            assert_eq!(
+                first, second,
+                "{selector} moved between two identical dropdown draws: {first:?} vs {second:?}"
+            );
+        }
+    }
+
+    /// With the history taller than the 162px clamp, the section keeps that
+    /// height and rows keep the width the reserved scrollbar gutter leaves
+    /// them; neither changes on the next draw.
+    #[gpui::test]
+    fn expanded_project_dropdown_reserves_a_stable_gutter(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx, draw) = projects_dropdown_app(cx, &runtime, 7);
+        draw(cx);
+        let section = cx
+            .debug_bounds("saved-projects-section")
+            .expect("the dropdown section is painted");
+        let row = cx
+            .debug_bounds("workspace-0")
+            .expect("the project header is painted");
+        let title = cx
+            .debug_bounds("session-title:ses_project_6")
+            .expect("the newest session title is painted");
+        assert_eq!(section.size.height, px(162.), "the overflowing list is clamped");
+        draw(cx);
+        assert_eq!(
+            cx.debug_bounds("saved-projects-section").expect("section"),
+            section,
+            "the clamped height must not change between draws"
+        );
+        assert_eq!(
+            cx.debug_bounds("workspace-0").expect("project header"),
+            row,
+            "the project row must not change width between draws"
+        );
+        assert_eq!(
+            cx.debug_bounds("session-title:ses_project_6").expect("title"),
+            title,
+            "a truncated title must not re-measure between draws"
+        );
+        // The column's 6px horizontal padding on both sides plus the reserved
+        // eight-point scrollbar gutter.
+        assert_eq!(
+            row.size.width,
+            section.size.width - px(20.),
+            "the scrollbar gutter stays reserved for the overflowing list"
+        );
+        assert!(
+            app.read_with(cx, |app, _| {
+                app.session_projects_scroll
+                    .native_handle()
+                    .max_offset()
+                    .y
+            }) > px(0.),
+            "the overflowing history scrolls instead of growing the section"
+        );
+    }
+
+    /// Collapsing and expanding the project toggles its session rows without
+    /// disturbing the row membership or the section above the clamp.
+    #[gpui::test]
+    fn project_row_collapse_toggles_history_rows(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx, draw) = projects_dropdown_app(cx, &runtime, 2);
+        draw(cx);
+        let row = cx.debug_bounds("workspace-0").expect("project header");
+        assert!(cx.debug_bounds("session-row-ses_project_1").is_some());
+        cx.simulate_click(
+            point(row.left() + px(2.), row.center().y),
+            gpui::Modifiers::default(),
+        );
+        draw(cx);
+        assert!(
+            app.read_with(cx, |app, _| {
+                !app.expanded_session_projects.contains("/workspace")
+            }),
+            "clicking the project row collapses its history"
+        );
+        assert!(
+            cx.debug_bounds("session-row-ses_project_1").is_none(),
+            "collapsed project history is not laid out"
+        );
+        cx.simulate_click(
+            point(row.left() + px(2.), row.center().y),
+            gpui::Modifiers::default(),
+        );
+        draw(cx);
+        assert!(
+            app.read_with(cx, |app, _| {
+                app.expanded_session_projects.contains("/workspace")
+            }),
+            "clicking again expands it"
+        );
+        assert!(
+            cx.debug_bounds("session-row-ses_project_1").is_some(),
+            "expanded project history is laid out again"
+        );
+    }
+
+    /// Keyboard focus scrolls a row that sits below the clamp into view, and
+    /// the next draw leaves that offset alone: the reveal is an event, not a
+    /// per-frame measurement.
+    #[gpui::test]
+    fn project_row_focus_reveals_once(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx, draw) = projects_dropdown_app(cx, &runtime, 7);
+        draw(cx);
+        app.update_in(cx, |app, window, cx| {
+            let focus = app
+                .session_project_focus
+                .borrow()
+                .get("project:0:ses_project_0")
+                .cloned()
+                .expect("the expanded row owns a focus handle");
+            window.focus(&focus, cx);
+        });
+        draw(cx);
+        let revealed = app.read_with(cx, |app, _| {
+            app.session_projects_scroll.native_handle().offset()
+        });
+        assert!(
+            revealed.y < px(0.),
+            "focusing the last history row scrolls it into view: {revealed:?}"
+        );
+        let section = cx
+            .debug_bounds("saved-projects-section")
+            .expect("the dropdown section is painted");
+        let row = cx
+            .debug_bounds("session-row-ses_project_0")
+            .expect("the focused row is painted");
+        assert!(
+            row.top() >= section.top() && row.bottom() <= section.bottom(),
+            "the focused row is fully inside the clamped viewport: row {row:?}, section {section:?}"
+        );
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| {
+                app.session_projects_scroll.native_handle().offset()
+            }),
+            revealed,
+            "a redraw must not reveal the still-focused row again"
+        );
+    }
+
     #[test]
     fn tile_scroll_memory_keys_by_workspace_not_session() {
         let first = SessionSummary {
@@ -19826,6 +22506,7 @@ mod tests {
             updated_at: 1,
             parent_id: None,
             agent: None,
+            runtime: vela_core::runtime::RuntimeId::OpenCode,
         };
         let second = SessionSummary {
             id: "second".into(),
@@ -20041,6 +22722,476 @@ mod tests {
         runtime.block_on(engine.shutdown_and_wait());
     }
 
+    /// Autosave tests need the engine to actually write the standalone editor
+    /// path, so they drive a current-thread engine runtime by hand between
+    /// GPUI pumps. The GPUI test scheduler rejects wakes from other threads.
+    fn autosave_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn spawn_autosave_app(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        gpui::Entity<VelaApp>,
+        &mut gpui::VisualTestContext,
+        tokio::runtime::Runtime,
+        Engine,
+    ) {
+        let runtime = autosave_runtime();
+        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        (app, cx, runtime, engine)
+    }
+
+    /// Open one document backed by a real temporary file. Absolute rel paths
+    /// take the engine's standalone write path, which needs no session.
+    fn autosave_document(
+        app: &gpui::Entity<VelaApp>,
+        cx: &mut gpui::VisualTestContext,
+        name: &str,
+        disk: &str,
+    ) -> (tempfile::TempDir, DocumentKey, std::path::PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(name);
+        std::fs::write(&path, disk).unwrap();
+        let root = directory.path().to_string_lossy().into_owned();
+        let key = DocumentKey::in_workspace(
+            "workspace".into(),
+            root.clone(),
+            path.to_string_lossy().into_owned(),
+        );
+        let scope = key.workspace.clone();
+        let session = key.directory.clone();
+        let opened = key.clone();
+        app.update(cx, |app, _| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.test_workspace_directory = Some(root);
+            app.active_id = Some(session.clone());
+            app.document_scopes.insert(session.clone(), scope);
+            app.document_sessions
+                .insert(opened.directory.clone(), session);
+            app.documents.borrow_mut().open(1, opened.clone(), true);
+            app.documents
+                .borrow_mut()
+                .finish_load(1, &opened.rel, Some(disk.into()));
+            app.documents.borrow_mut().activate(&opened);
+        });
+        (directory, key, path)
+    }
+
+    fn type_and_emit(
+        app: &gpui::Entity<VelaApp>,
+        cx: &mut gpui::VisualTestContext,
+        key: &DocumentKey,
+        text: &str,
+    ) {
+        app.update(cx, |app, cx| {
+            app.documents
+                .borrow_mut()
+                .edit(key, |buffer| buffer.insert(text));
+            let group = app.editor_view_group(key);
+            let editor = app.editor_view(group, key.clone(), cx);
+            editor.update(cx, |editor, cx| {
+                editor.adopt_shared_selection();
+                cx.emit(Edited);
+            });
+        });
+    }
+
+    fn pump_until(
+        cx: &mut gpui::VisualTestContext,
+        runtime: &tokio::runtime::Runtime,
+        mut done: impl FnMut(&mut gpui::VisualTestContext) -> bool,
+    ) -> bool {
+        for _ in 0..300 {
+            runtime.block_on(async {
+                tokio::task::yield_now().await;
+            });
+            cx.run_until_parked();
+            if done(cx) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    fn autosave_dirty(
+        app: &gpui::Entity<VelaApp>,
+        cx: &mut gpui::VisualTestContext,
+        key: &DocumentKey,
+    ) -> bool {
+        app.read_with(cx, |app, _| {
+            app.documents
+                .borrow()
+                .get(key)
+                .is_some_and(|document| document.dirty())
+        })
+    }
+
+    fn draw_autosave_app(app: &gpui::Entity<VelaApp>, cx: &mut gpui::VisualTestContext) {
+        cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+            app.clone().into_any_element()
+        });
+    }
+
+    #[gpui::test]
+    fn autosave_writes_the_document_after_the_quiet_period(cx: &mut gpui::TestAppContext) {
+        let (app, cx, runtime, engine) = spawn_autosave_app(cx);
+        let (_directory, key, path) = autosave_document(&app, cx, "quiet.txt", "disk");
+        type_and_emit(&app, cx, &key, "typed ");
+        assert!(autosave_dirty(&app, cx, &key));
+        cx.executor()
+            .advance_clock(AUTOSAVE_IDLE + Duration::from_millis(100));
+        assert!(
+            pump_until(cx, &runtime, |_| std::fs::read_to_string(&path)
+                .is_ok_and(|text| text == "typed disk")),
+            "the debounced write reached disk"
+        );
+        assert!(
+            pump_until(cx, &runtime, |cx| !autosave_dirty(&app, cx, &key)),
+            "the document is no longer dirty after the acknowledged write"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn ten_rapid_edits_produce_one_autosave(cx: &mut gpui::TestAppContext) {
+        let (app, cx, runtime, engine) = spawn_autosave_app(cx);
+        let (_directory, key, path) = autosave_document(&app, cx, "burst.txt", "disk");
+        let before = app.read_with(cx, |app, _| app.save_dispatches.get());
+        for digit in 0..10 {
+            type_and_emit(&app, cx, &key, &digit.to_string());
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            assert!(
+                app.read_with(cx, |app, _| app.autosave.len() == 1),
+                "each edit keeps exactly one armed timer"
+            );
+        }
+        let expected = app.read_with(cx, |app, _| {
+            app.documents
+                .borrow()
+                .get(&key)
+                .map(|document| document.buffer.text().to_owned())
+                .unwrap()
+        });
+        cx.executor()
+            .advance_clock(AUTOSAVE_IDLE + Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(
+            app.read_with(cx, |app, _| app.save_dispatches.get() - before),
+            1,
+            "a ten-keystroke burst dispatches exactly one save"
+        );
+        assert!(
+            pump_until(cx, &runtime, |cx| !autosave_dirty(&app, cx, &key)),
+            "the burst ends in one acknowledged write"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn switching_tabs_before_the_timer_writes_the_pending_edit(cx: &mut gpui::TestAppContext) {
+        let (app, cx, runtime, engine) = spawn_autosave_app(cx);
+        let (directory, first, first_path) = autosave_document(&app, cx, "first.txt", "disk");
+        let second_path = directory.path().join("second.txt");
+        std::fs::write(&second_path, "other").unwrap();
+        let second = DocumentKey::in_workspace(
+            "workspace".into(),
+            first.directory.clone(),
+            second_path.to_string_lossy().into_owned(),
+        );
+        let second_load = second.clone();
+        let first_active = first.clone();
+        app.update(cx, |app, _| {
+            app.documents.borrow_mut().open(2, second_load.clone(), true);
+            app.documents
+                .borrow_mut()
+                .finish_load(2, &second_load.rel, Some("other".into()));
+            app.documents.borrow_mut().activate(&first_active);
+        });
+        type_and_emit(&app, cx, &first, "typed ");
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert!(autosave_dirty(&app, cx, &first));
+        draw_autosave_app(&app, cx);
+        draw_autosave_app(&app, cx);
+        let tab = cx
+            .debug_bounds("titlebar-tab-1")
+            .expect("second tab is rendered");
+        cx.simulate_click(tab.center(), gpui::Modifiers::default());
+        draw_autosave_app(&app, cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.active_document_key()),
+            Some(second.clone()),
+            "the click switched the active document"
+        );
+        assert!(
+            pump_until(cx, &runtime, |_| std::fs::read_to_string(&first_path)
+                .is_ok_and(|text| text == "typed disk")),
+            "the flushed edit reached disk before the timer would have fired"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    /// Open the agent panel if it is closed, stage the prompt, and submit it
+    /// through the normal composer path.
+    fn open_agent_panel_and_send(
+        app: &gpui::Entity<VelaApp>,
+        cx: &mut gpui::VisualTestContext,
+        prompt: &str,
+    ) {
+        app.update(cx, |app, cx| {
+            if !app.agent_panel_open {
+                app.toggle_agent_panel(cx);
+            }
+            assert!(app.agent_panel_open, "the agent panel opens");
+            app.composer = prompt.to_owned();
+            app.composer_input
+                .update(cx, |input, cx| input.set_text(prompt.to_owned(), cx));
+        });
+        draw_autosave_app(app, cx);
+        assert!(
+            cx.debug_bounds("agent-panel-root").is_some(),
+            "the agent panel renders beside the editor"
+        );
+        assert!(
+            cx.debug_bounds("workspace-editor-column").is_some(),
+            "precondition: the editor column renders before the prompt"
+        );
+        app.update_in(cx, |app, window, cx| app.send(window, cx));
+    }
+
+    #[gpui::test]
+    fn sending_a_prompt_keeps_a_real_session_editor_open(cx: &mut gpui::TestAppContext) {
+        let (app, cx, runtime, engine) = spawn_autosave_app(cx);
+        let (_directory, key, _path) = autosave_document(&app, cx, "prompt.txt", "disk");
+        let session = app.read_with(cx, |app, _| app.active_id.clone());
+        open_agent_panel_and_send(&app, cx, "explain this file");
+        draw_autosave_app(&app, cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.active_id, session, "the prompt kept the active session");
+            assert_eq!(
+                app.active_document_key(),
+                Some(key.clone()),
+                "the prompt kept the document active"
+            );
+            assert!(
+                !app.conversation_fills_workspace(),
+                "the editor still owns the workspace"
+            );
+        });
+        assert!(
+            cx.debug_bounds("workspace-editor-column").is_some(),
+            "the editor column still renders"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn sending_a_prompt_from_a_draft_keeps_the_editor_workspace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx, runtime, engine) = spawn_autosave_app(cx);
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_string_lossy().into_owned();
+        let path = directory.path().join("draft.txt");
+        std::fs::write(&path, "draft buffer").unwrap();
+
+        // A launcher/deep-link open creates a draft workspace before any
+        // OpenCode session exists. Open a real file in that draft the way the
+        // explorer does, then send the first prompt from the agent panel.
+        engine.open_draft_workspace(root.clone());
+        assert!(
+            pump_until(cx, &runtime, |cx| {
+                app.read_with(cx, |app, _| app.draft_workspace.is_some())
+            }),
+            "the draft workspace opened"
+        );
+        let draft = app
+            .read_with(cx, |app, _| app.active_id.clone())
+            .expect("the draft is active");
+        let scope = app
+            .read_with(cx, |app, _| app.document_scopes.get(&draft).cloned())
+            .expect("the draft owns an editor scope");
+        let key = DocumentKey::in_workspace(
+            scope.clone(),
+            root.clone(),
+            path.to_string_lossy().into_owned(),
+        );
+        let opened = key.clone();
+        app.update(cx, |app, _| {
+            app.test_workspace_directory = Some(root.clone());
+            app.document_sessions.insert(root.clone(), draft.clone());
+            app.documents.borrow_mut().open(1, opened.clone(), true);
+            app.documents
+                .borrow_mut()
+                .finish_load(1, &opened.rel, Some("draft buffer".into()));
+            app.documents.borrow_mut().activate(&opened);
+        });
+
+        open_agent_panel_and_send(&app, cx, "explain the draft");
+        app.read_with(cx, |app, _| {
+            assert!(
+                app.pending_prompt_after_session.is_some(),
+                "the prompt waits for the real session the draft creates"
+            );
+            assert!(
+                !app.workspace_open_adds,
+                "a normal prompt cannot arm an additive workspace open"
+            );
+        });
+        // `send` starts the engine's workspace open; `WorkspaceOpened` is the
+        // same update the engine emits when the new session is ready.
+        app.update(cx, |app, cx| {
+            app.on_update(
+                EngineUpdate::WorkspaceOpened {
+                    directory: root.clone(),
+                    result: Ok("ses_from_prompt".into()),
+                },
+                cx,
+            );
+        });
+        draw_autosave_app(&app, cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.active_id.as_deref(),
+                Some("ses_from_prompt"),
+                "the prompt continues in the session it created"
+            );
+            assert!(
+                app.documents.borrow().get(&key).is_some(),
+                "the draft document is still open"
+            );
+            assert_eq!(
+                app.active_document_key(),
+                Some(key.clone()),
+                "the editor resolves the document the user opened in the draft"
+            );
+            assert!(
+                !app.conversation_fills_workspace(),
+                "the editor still owns the workspace after the session swap"
+            );
+        });
+        assert!(
+            cx.debug_bounds("workspace-editor-column").is_some(),
+            "the editor column still renders after the prompt"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn autosave_never_overwrites_a_conflict_and_skips_further_attempts(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx, runtime, engine) = spawn_autosave_app(cx);
+        let (_directory, key, path) = autosave_document(&app, cx, "conflict.txt", "disk");
+        type_and_emit(&app, cx, &key, "typed ");
+        std::fs::write(&path, "external").unwrap();
+        let before = app.read_with(cx, |app, _| app.save_dispatches.get());
+        cx.executor()
+            .advance_clock(AUTOSAVE_IDLE + Duration::from_millis(100));
+        assert!(
+            pump_until(cx, &runtime, |cx| {
+                app.read_with(cx, |app, _| {
+                    app.documents
+                        .borrow()
+                        .get(&key)
+                        .is_some_and(|document| document.conflict.is_some())
+                })
+            }),
+            "the failed write surfaces the external-change conflict"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "external",
+            "the timer did not overwrite the externally changed file"
+        );
+        assert_eq!(
+            app.read_with(cx, |app, _| app.save_dispatches.get() - before),
+            1,
+            "the conflicting write was attempted once"
+        );
+        draw_autosave_app(&app, cx);
+        assert!(
+            cx.debug_bounds("editor-stale-label").is_some(),
+            "the existing conflict surface still renders"
+        );
+        let after_conflict = app.read_with(cx, |app, _| app.save_dispatches.get());
+        type_and_emit(&app, cx, &key, "more ");
+        cx.executor()
+            .advance_clock(AUTOSAVE_IDLE + Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(
+            app.read_with(cx, |app, _| app.save_dispatches.get()),
+            after_conflict,
+            "automatic writes stay off until the conflict is resolved"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external");
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn an_unchanged_document_writes_nothing_when_the_timer_fires(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx, runtime, engine) = spawn_autosave_app(cx);
+        let (_directory, key, path) = autosave_document(&app, cx, "clean.txt", "disk");
+        type_and_emit(&app, cx, &key, "typed ");
+        let before = app.read_with(cx, |app, _| app.file_request);
+        app.update(cx, |app, _| {
+            app.documents.borrow_mut().edit(&key, |buffer| {
+                buffer.select_all();
+                buffer.insert("disk");
+            });
+        });
+        assert!(!autosave_dirty(&app, cx, &key));
+        cx.executor()
+            .advance_clock(AUTOSAVE_IDLE + Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(
+            app.read_with(cx, |app, _| app.file_request),
+            before,
+            "a clean buffer dispatches no write when its old timer fires"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "disk");
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn editor_status_bar_has_no_save_button(cx: &mut gpui::TestAppContext) {
+        let (app, cx, runtime, engine) = spawn_autosave_app(cx);
+        let (_directory, key, _path) = autosave_document(&app, cx, "status.txt", "disk");
+        type_and_emit(&app, cx, &key, "typed ");
+        draw_autosave_app(&app, cx);
+        draw_autosave_app(&app, cx);
+        assert!(
+            cx.debug_bounds("editor-save-button").is_none(),
+            "the editor status bar no longer renders a Save button"
+        );
+        assert!(
+            cx.debug_bounds("editor-group-split").is_some(),
+            "the split-editor control still renders"
+        );
+        assert!(
+            cx.debug_bounds("editor-status-menu").is_some(),
+            "the options menu still renders"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
     #[gpui::test]
     fn closing_panel_forgets_compaction_baseline(cx: &mut gpui::TestAppContext) {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -20096,6 +23247,7 @@ mod tests {
                     updated_at: 2,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
                 SessionSummary {
                     id: "ses_other".into(),
@@ -20104,6 +23256,7 @@ mod tests {
                     updated_at: 1,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
             ]);
             app.bootstrapped = true;
@@ -20178,111 +23331,24 @@ mod tests {
             (left - right).abs() <= 2.,
             "composer is centred (left {left}, right {right})"
         );
-
-        // Two tiles are narrower than the cap, so each composer fills its own
-        // panel instead of the workspace.
+        // A replacement session occupies the same single panel: the composer
+        // keeps the same cap and centring instead of becoming a tile.
         app.update(cx, |app, cx| {
             app.panels
                 .open(crate::panels::PanelState::new("ses_other", "Other"))
                 .unwrap();
+            app.active_id = Some("ses_other".into());
             app.ensure_panel_input("ses_other", cx);
-            app.panels.activate("ses_wide");
         });
         draw(cx);
-        let tile_composer = cx
+        let replacement = cx
             .debug_bounds("composer-column")
-            .expect("tiled composer renders");
-        let tile_width = f32::from(tile_composer.size.width);
+            .expect("replacement composer renders");
+        let replacement_width = f32::from(replacement.size.width);
         assert!(
-            tile_width < AGENT_COMPOSER_MAX_WIDTH,
-            "a tile composer stays inside its panel; width was {tile_width}"
+            (replacement_width - AGENT_COMPOSER_MAX_WIDTH).abs() <= 1.,
+            "the single panel still caps its composer; width was {replacement_width}"
         );
-    }
-
-    #[gpui::test]
-    fn tile_header_drag_resizes_the_row(cx: &mut gpui::TestAppContext) {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
-        let settings = engine.settings();
-        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
-        let engine_for_app = engine.clone();
-        let (app, cx) = cx.add_window_view(move |_, cx| {
-            VelaApp::new(engine_for_app, settings, None, pending, cx)
-        });
-        cx.simulate_resize(size(px(1400.), px(900.)));
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
-                app.clone().into_any_element()
-            });
-        };
-        app.update(cx, |app, cx| {
-            app.bootstrapped = true;
-            app.loading = false;
-            app.workspace_closed = false;
-            app.active_id = Some("ses_a".into());
-            app.panels
-                .open(crate::panels::PanelState::new("ses_a", "A"))
-                .unwrap();
-            app.panels
-                .open(crate::panels::PanelState::new("ses_b", "B"))
-                .unwrap();
-            app.panels.activate("ses_a");
-            app.agent_mode = true;
-            app.agent_panel_open = true;
-            app.ensure_panel_input("ses_a", cx);
-        });
-        draw(cx);
-        let drag = cx
-            .debug_bounds("panel-tile-drag-ses_a")
-            .expect("tile header drag zone");
-        let start = drag.center();
-        let end = point(drag.center().x + px(48.), drag.center().y);
-        cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
-        cx.simulate_mouse_move(end, Some(gpui::MouseButton::Left), gpui::Modifiers::default());
-        cx.simulate_mouse_up(end, gpui::MouseButton::Left, gpui::Modifiers::default());
-        draw(cx);
-        assert!(
-            app.read_with(cx, |app, _| {
-                app.panels.entries().iter().any(|panel| {
-                    panel.free_slot.is_some_and(|slot| slot.left > 0.)
-                })
-            }),
-            "dragging the tile header slides its free slot"
-        );
-        app.update(cx, |app, _| app.usage_open = true);
-        draw(cx);
-        assert!(
-            cx.debug_bounds("agent-usage-popup").is_some(),
-            "tiled Agent Mode renders the usage popup overlay"
-        );
-        let outside = cx
-            .debug_bounds("agent-panel-options-ses_a")
-            .expect("another tile control");
-        cx.simulate_click(outside.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert!(
-            cx.debug_bounds("agent-usage-popup").is_none(),
-            "clicking outside dismisses the tiled usage popup"
-        );
-        app.update(cx, |app, _| app.picker = Some(PickerKind::Model));
-        draw(cx);
-        assert!(
-            cx.debug_bounds("model-picker-menu").is_some(),
-            "tiled Agent Mode renders the picker overlay"
-        );
-        assert!(
-            app.read_with(cx, |app, _| app.panel_tile_lists.contains_key("ses_a")),
-            "tile rendering owns a per-panel list state"
-        );
-        app.update(cx, |app, cx| {
-            app.forget_panel_widgets("ses_a");
-            assert!(!app.panel_tile_lists.contains_key("ses_a"));
-            cx.notify();
-        });
-        runtime.block_on(engine.shutdown_and_wait());
     }
 
     #[gpui::test]
@@ -20299,214 +23365,40 @@ mod tests {
             VelaApp::new(engine_for_app, settings, None, pending, cx)
         });
         app.update(cx, |app, cx| {
-            for (id, title) in [("ses_anchor", "Anchor"), ("ses_visible", "Visible")] {
-                app.panels
-                    .open(crate::panels::PanelState::new(id, title))
-                    .unwrap();
-            }
-            app.panels.activate("ses_visible");
+            app.panels
+                .open(crate::panels::PanelState::new("ses_visible", "Visible"))
+                .unwrap();
             app.active_id = Some("ses_visible".into());
             app.agent_mode = true;
             app.agent_panel_open = true;
             app.toggle_agent_panel(cx);
-            assert_eq!(app.panels.len(), 1);
+            assert!(app.panels.is_empty());
             assert_eq!(
                 app.hidden_agent_anchor.as_ref().map(|panel| panel.session.as_str()),
-                Some("ses_anchor")
+                Some("ses_visible"),
+                "hiding the single panel keeps it as the reopen anchor"
             );
-            app.finish_close_panel("ses_visible".into(), cx);
-            assert!(app.panels.is_empty());
             assert!(app.agent_mode, "the hidden anchor keeps Agent Mode alive");
-            assert!(app.hidden_agent_anchor.is_some());
             assert!(
                 app.agent_panel_session_choices()
                     .iter()
-                    .any(|(id, _, _)| id == "ses_anchor"),
+                    .any(|(id, _, _)| id == "ses_visible"),
                 "the hidden anchor stays listed as an active session"
             );
-            app.choose_agent_panel_session("ses_anchor".into(), cx);
+            app.choose_agent_panel_session("ses_visible".into(), cx);
             assert_eq!(app.panels.len(), 1);
             assert_eq!(
                 app.panels.entries()[0].session.as_str(),
-                "ses_anchor"
+                "ses_visible"
             );
             assert!(app.hidden_agent_anchor.is_none());
             app.toggle_agent_panel(cx);
             assert!(app.panels.is_empty());
-            app.agent_tui.menu = Some("ses_anchor".into());
-            app.retire_session_ui("ses_anchor", cx);
+            app.agent_tui.menu = Some("ses_visible".into());
+            app.retire_session_ui("ses_visible", cx);
             assert!(!app.agent_mode);
             assert!(app.hidden_agent_anchor.is_none());
             assert!(app.agent_tui.menu.is_none());
-        });
-        runtime.block_on(engine.shutdown_and_wait());
-    }
-
-    #[gpui::test]
-    fn agent_mode_opens_the_full_workspace_layout(cx: &mut gpui::TestAppContext) {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
-        let settings = engine.settings();
-        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
-        let engine_for_app = engine.clone();
-        let (app, cx) = cx.add_window_view(move |_, cx| {
-            VelaApp::new(engine_for_app, settings, None, pending, cx)
-        });
-        cx.simulate_resize(size(px(1200.), px(800.)));
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
-                app.clone().into_any_element()
-            });
-        };
-        app.update(cx, |app, cx| {
-            app.ui_shell = UiShell::Classic; // This test targets the Classic panel header.
-            app.bootstrapped = true;
-            app.loading = false;
-            app.workspace_closed = false;
-            app.active_id = Some("ses_two".into());
-            for (id, title) in [("ses_one", "One"), ("ses_two", "Two"), ("ses_three", "Three")] {
-                app.panels
-                    .open(crate::panels::PanelState::new(id, title))
-                    .unwrap();
-            }
-            app.panels.activate("ses_two");
-            app.agent_panel_open = true;
-            app.sidebar_open = true;
-            app.settings_open = true;
-            app.toggle_agent_mode(cx);
-            assert!(!app.settings_open, "Agent Mode closes settings");
-            assert_eq!(
-                app.panels
-                    .entries()
-                    .iter()
-                    .map(|panel| panel.session.as_str())
-                    .collect::<Vec<_>>(),
-                ["ses_two"]
-            );
-        });
-        draw(cx);
-        assert!(
-            cx.debug_bounds("agent-mode-root").is_some(),
-            "agent mode fills the workspace with the panel layout"
-        );
-        assert!(
-            cx.debug_bounds("panel-tile-drag-ses_two").is_none(),
-            "the single-panel AgentPanel header has no tile drag zone"
-        );
-        assert!(
-            cx.debug_bounds("agent-panel-options-ses_two").is_some(),
-            "the single-panel header still exposes the options menu"
-        );
-        app.update(cx, |app, cx| {
-            app.toggle_agent_panel(cx);
-            assert!(app.panels.is_empty());
-            assert!(app.hidden_agent_anchor.is_some());
-        });
-        draw(cx);
-        assert!(cx.debug_bounds("agent-mode-hidden").is_some());
-        assert!(cx.debug_bounds("agent-mode-root").is_some());
-        app.update(cx, |app, cx| {
-            app.toggle_agent_panel(cx);
-            assert_eq!(app.panels.len(), 1);
-            assert!(app.hidden_agent_anchor.is_none());
-        });
-        draw(cx);
-        app.update(cx, |app, cx| {
-            app.leave_agent_mode_for_manual_adjustment(cx);
-            assert!(!app.agent_mode, "manual resize leaves Agent Mode");
-            app.toggle_agent_mode(cx);
-        });
-        app.update(cx, |app, cx| {
-            app.sidebar_open = false;
-            app.toggle_agent_mode(cx);
-            assert!(
-                app.sidebar_open,
-                "leaving Agent Mode restores the sidebar state"
-            );
-        });
-        draw(cx);
-        assert!(cx.debug_bounds("agent-mode-root").is_none());
-        assert!(app.read_with(cx, |app, _| app.panels.len() == 1));
-        app.update(cx, |app, cx| {
-            app.toggle_agent_mode(cx);
-            app.activate_sidebar_tab(SidebarTab::Files, cx);
-            assert!(!app.agent_mode, "a rail tab exits Agent Mode");
-            assert!(app.sidebar_open);
-            assert!(matches!(app.sidebar_tab, SidebarTab::Files));
-            app.toggle_agent_mode(cx);
-            app.toggle_sidebar_from_titlebar(cx);
-            assert!(
-                !app.agent_mode,
-                "the titlebar sidebar control exits Agent Mode"
-            );
-            assert!(app.sidebar_open);
-            app.toggle_agent_mode(cx);
-            let session = app.panels.active().unwrap().session.clone();
-            app.finish_close_panel(session, cx);
-            assert!(!app.agent_mode, "closing the last panel exits Agent Mode");
-            assert!(app.panels.is_empty());
-        });
-        runtime.block_on(engine.shutdown_and_wait());
-    }
-
-    #[gpui::test]
-    fn titlebar_add_stops_at_the_eight_panel_limit(cx: &mut gpui::TestAppContext) {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
-        let settings = engine.settings();
-        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
-        let engine_for_app = engine.clone();
-        let (app, cx) = cx.add_window_view(move |_, cx| {
-            VelaApp::new(engine_for_app, settings, None, pending, cx)
-        });
-        app.update(cx, |app, cx| {
-            for index in 0..8 {
-                app.panels
-                    .open(crate::panels::PanelState::new(
-                        format!("ses_{index}"),
-                        format!("Session {index}"),
-                    ))
-                    .unwrap();
-            }
-            app.workspace_open_adds = false;
-            app.add_workspace_panel(cx);
-            assert!(!app.workspace_open_adds);
-            assert!(!app.workspace_chooser_pending);
-            assert_eq!(app.panels.len(), 8);
-            app.workspace_hint = Some("/work/overflow".into());
-            app.workspace_open_adds = true;
-            app.on_update(
-                EngineUpdate::WorkspaceOpened {
-                    directory: "/work/overflow".into(),
-                    result: Ok("ses_overflow".into()),
-                },
-                cx,
-            );
-            assert_eq!(
-                app.panels.len(),
-                8,
-                "a late add cannot exceed the eight-panel ceiling"
-            );
-            let texts = app
-                .toasts
-                .read_with(cx, |toasts, _| toasts.texts());
-            assert!(texts.iter().any(|text| text == "Agent panel limit reached"));
-            app.agent_mode = true;
-            app.agent_panel_open = true;
-            app.toggle_agent_panel(cx);
-            assert_eq!(app.panels.len(), 7);
-            assert!(app.hidden_agent_anchor.is_some());
-            assert_eq!(app.occupied_panel_slots(), 8);
-            app.workspace_open_adds = false;
-            app.add_workspace_panel(cx);
-            assert!(!app.workspace_open_adds);
-            assert!(!app.workspace_chooser_pending);
         });
         runtime.block_on(engine.shutdown_and_wait());
     }
@@ -20586,7 +23478,11 @@ mod tests {
                 .iter()
                 .map(|panel| panel.session.clone())
                 .collect::<Vec<_>>();
-            assert_eq!(sessions, ["ses_added", "ses_more"]);
+            assert_eq!(
+                sessions,
+                ["ses_more"],
+                "a further add replaces the single panel instead of tiling"
+            );
         });
         runtime.block_on(engine.shutdown_and_wait());
     }
@@ -20620,15 +23516,6 @@ mod tests {
             "workspace open toasts the resolved directory"
         );
         runtime.block_on(engine.shutdown_and_wait());
-    }
-
-    #[test]
-    fn source_variant_label_matches_source_format() {
-        assert_eq!(source_variant_label(None), "Auto");
-        assert_eq!(source_variant_label(Some("")), "Auto");
-        assert_eq!(source_variant_label(Some("high")), "High");
-        assert_eq!(source_variant_label(Some("team-plan")), "Team Plan");
-        assert_eq!(source_variant_label(Some("x_y")), "X Y");
     }
 
     #[gpui::test]
@@ -20688,141 +23575,6 @@ mod tests {
             assert!(!app.panel_tile_lists.contains_key("ses_close"));
             assert!(!app.panel_transcripts.contains_key("ses_close"));
         });
-        runtime.block_on(engine.shutdown_and_wait());
-    }
-
-    #[gpui::test]
-    fn tile_model_control_opens_picker_for_its_panel(cx: &mut gpui::TestAppContext) {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
-        let settings = engine.settings();
-        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
-        let engine_for_app = engine.clone();
-        let (app, cx) = cx.add_window_view(move |_, cx| {
-            VelaApp::new(engine_for_app, settings, None, pending, cx)
-        });
-        cx.simulate_resize(size(px(1200.), px(800.)));
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
-                app.clone().into_any_element()
-            });
-        };
-        app.update(cx, |app, cx| {
-            app.bootstrapped = true;
-            app.loading = false;
-            app.workspace_closed = false;
-            app.active_id = Some("ses_a".into());
-            for id in ["ses_a", "ses_b", "ses_c"] {
-                app.panels
-                    .open(crate::panels::PanelState::new(id, id))
-                    .unwrap();
-            }
-            app.panels.activate("ses_a");
-            app.agent_mode = true;
-            app.agent_panel_open = true;
-            app.ensure_panel_input("ses_b", cx);
-            app.panels.update("ses_b", |panel| {
-                panel.selected_model = Some(vela_opencode::client::ModelInfo {
-                    id: "test-model".into(),
-                    provider_id: "test-provider".into(),
-                    name: "Test Model".into(),
-                    context_limit: None,
-                    variant: Some("high".into()),
-                    variants: vec!["high".into(), "low".into()],
-                });
-            });
-        });
-        draw(cx);
-        let options = cx
-            .debug_bounds("agent-panel-options-ses_b")
-            .expect("tile options");
-        cx.simulate_click(options.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert_eq!(
-            app.read_with(cx, |app, _| app.active_id.clone()),
-            Some("ses_a".into()),
-            "opening tile options does not activate the panel"
-        );
-        let header = cx
-            .debug_bounds("panel-tile-header-ses_b")
-            .expect("tile header");
-        cx.simulate_click(
-            header.origin + point(px(10.), px(10.)),
-            gpui::Modifiers::default(),
-        );
-        draw(cx);
-        assert_eq!(
-            app.read_with(cx, |app, _| app.active_id.clone()),
-            Some("ses_a".into()),
-            "clicking the header while options are open does not activate the panel"
-        );
-        assert!(
-            cx.debug_bounds("agent-panel-options-menu-ses_b").is_none(),
-            "clicking the header closes the open options menu"
-        );
-        app.update(cx, |app, _| {
-            app.agent_tui.menu = None;
-            app.panels.update("ses_b", |panel| {
-                panel.composer_options_open = true;
-            });
-        });
-        draw(cx);
-        let strength = cx
-            .debug_bounds("panel-tile-strength-ses_b")
-            .expect("tile response strength control");
-        cx.simulate_click(strength.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert_eq!(
-            app.read_with(cx, |app, _| (app.picker, app.active_id.clone())),
-            (Some(PickerKind::Strength), Some("ses_b".into())),
-            "the tile strength control activates its panel and opens the strength picker"
-        );
-        assert!(cx.debug_bounds("response-strength-menu").is_some());
-        app.update(cx, |app, _| {
-            app.picker = None;
-            app.active_id = Some("ses_a".into());
-            app.panels.activate("ses_a");
-            app.panels.update("ses_b", |panel| {
-                if let Some(model) = panel.selected_model.as_mut() {
-                    model.variants.clear();
-                }
-            });
-        });
-        draw(cx);
-        assert!(
-            cx.debug_bounds("panel-tile-strength-ses_b").is_none(),
-            "the strength control disappears without model variants"
-        );
-        let model = cx
-            .debug_bounds("panel-tile-model-ses_b")
-            .expect("tile model control");
-        cx.simulate_click(model.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert_eq!(
-            app.read_with(cx, |app, _| (app.picker, app.active_id.clone())),
-            (Some(PickerKind::Model), Some("ses_b".into())),
-            "the tile model control activates its panel and opens the picker"
-        );
-        app.update(cx, |app, _| {
-            app.picker = None;
-            app.active_id = Some("ses_a".into());
-            app.panels.activate("ses_a");
-        });
-        draw(cx);
-        let agent = cx
-            .debug_bounds("panel-tile-agent-ses_b")
-            .expect("tile agent control");
-        cx.simulate_click(agent.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert_eq!(
-            app.read_with(cx, |app, _| (app.picker, app.active_id.clone())),
-            (Some(PickerKind::Agent), Some("ses_b".into())),
-            "the tile agent control activates its panel and opens the picker"
-        );
-        assert!(cx.debug_bounds("agent-picker-menu").is_some());
         runtime.block_on(engine.shutdown_and_wait());
     }
 
@@ -20934,6 +23686,7 @@ mod tests {
                 updated_at: 1,
                 parent_id: None,
                 agent: None,
+                runtime: vela_core::runtime::RuntimeId::OpenCode,
             }]);
             assert_eq!(
                 app.session_title_for_delete("ses_title"),
@@ -21000,6 +23753,7 @@ mod tests {
                 updated_at: 1,
                 parent_id: None,
                 agent: None,
+                runtime: vela_core::runtime::RuntimeId::OpenCode,
             }]);
             app.panels
                 .open(crate::panels::PanelState::new("ses_delete", "Delete me"))
@@ -21473,8 +24227,7 @@ mod tests {
                 "ses_meta",
                 &app.transcript_ui,
             );
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -21550,8 +24303,7 @@ mod tests {
                 "ses_selection",
                 &app.transcript_ui,
             );
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -21660,8 +24412,7 @@ mod tests {
                 "ses_structured_selection",
                 &app.transcript_ui,
             );
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -22085,6 +24836,80 @@ mod tests {
         assert!(cx.debug_bounds("composer-add").is_none());
         assert!(cx.debug_bounds("agent-picker").is_none());
         assert!(cx.debug_bounds("composer-slash-menu").is_none());
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn unconnectable_dsh_selection_gates_with_its_own_manifest(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("settings.json"),
+            r#"{"harness":"deepseek"}"#,
+        )
+        .unwrap();
+        let engine = Engine::spawn(
+            vela_engine::EngineConfig {
+                data_dir: Some(temp.path().to_path_buf()),
+                // Deterministic DSH spawn failure; never touch a real profile.
+                dsh_binary: Some(temp.path().join("missing-dsh")),
+                ..Default::default()
+            },
+            runtime.handle(),
+        );
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.active_harness(), vela_engine::harness::Harness::DeepSeek);
+            assert_eq!(
+                app.runtime_capabilities,
+                RuntimeCapabilities::deepseek(),
+                "a disconnected DSH selection starts with its own manifest, not OpenCode's"
+            );
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, cx| {
+            app.settings_open = true;
+            app.settings_section = SettingsSection::Providers;
+            app.runtime_probe_visible = true;
+            cx.notify();
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("settings-provider-managed").is_some(),
+            "provider credential editing is gated by the DSH manifest"
+        );
+        app.update(cx, |app, cx| {
+            app.settings_open = false;
+            app.tray.show();
+            app.composer = "/".into();
+            app.command_catalog = vela_opencode::commands::builtins();
+            cx.notify();
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("composer-add").is_none(),
+            "attachments are gated by the DSH manifest"
+        );
+        assert!(cx.debug_bounds("agent-picker").is_none());
+        assert!(
+            cx.debug_bounds("composer-slash-menu").is_none(),
+            "commands are gated by the DSH manifest"
+        );
         runtime.block_on(engine.shutdown_and_wait());
     }
 
@@ -22520,6 +25345,679 @@ mod tests {
     }
 
     #[gpui::test]
+    fn harnesses_settings_open_from_the_nav(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(1400.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(1400.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            app.settings_open = true;
+            app.settings_section = SettingsSection::Appearance;
+        });
+        draw(cx);
+        let nav = cx
+            .debug_bounds("settings-nav-Harnesses")
+            .expect("Harnesses is listed in the Settings sidebar");
+        cx.simulate_click(nav.center(), gpui::Modifiers::default());
+        app.update(cx, |app, _| {
+            // Keep the rendered test deterministic instead of racing the real
+            // `dsh --version` probe.
+            app.harness_probe = Some(0);
+            app.harness_probe_visible = true;
+            app.runtime_cli_version = Some("2.1.4".into());
+            app.harness_cli_version = Some("0.2.2-rc.5".into());
+        });
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.settings_section),
+            SettingsSection::Harnesses
+        );
+        assert!(cx.debug_bounds("harness-opencode-card").is_some());
+        assert!(cx.debug_bounds("harness-deepseek-card").is_some());
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn harnesses_settings_render_the_harness_cards_and_disabled_actions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(1400.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(1400.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            app.settings_open = true;
+            app.settings_section = SettingsSection::Harnesses;
+            app.harness_probe = Some(0);
+            app.harness_probe_visible = true;
+            app.runtime_cli_version = Some("2.1.4".into());
+            app.harness_cli_version = Some("0.2.2-rc.5".into());
+        });
+        draw(cx);
+        for selector in [
+            "harness-opencode-header",
+            "harness-opencode-version",
+            "harness-opencode-sync",
+            "harness-opencode-update",
+            "harness-deepseek-header",
+            "harness-deepseek-version",
+            "harness-deepseek-use",
+            "harness-deepseek-sync",
+            "harness-deepseek-update",
+        ] {
+            assert!(
+                cx.debug_bounds(selector).is_some(),
+                "Settings > Harnesses must render {selector}"
+            );
+        }
+        assert!(
+            cx.debug_bounds("harness-deepseek-sync-reason").is_some(),
+            "the disabled DSH Sync control explains that the runtime is not connected"
+        );
+        assert!(
+            cx.debug_bounds("harness-deepseek-update-reason").is_some(),
+            "the disabled DSH Update control explains that DSH updates itself"
+        );
+        assert!(
+            cx.debug_bounds("harness-deepseek-notice").is_none(),
+            "the DSH warning only appears once DeepSeek is selected"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn selecting_deepseek_harness_persists_through_the_engine(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::spawn(
+            vela_engine::EngineConfig {
+                data_dir: Some(data.path().to_path_buf()),
+                ..Default::default()
+            },
+            runtime.handle(),
+        );
+        let mut updates = engine.subscribe();
+        assert_eq!(engine.settings().harness, "opencode");
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(1400.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(1400.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            app.settings_open = true;
+            app.settings_section = SettingsSection::Harnesses;
+            app.harness_probe = Some(0);
+            app.harness_probe_visible = true;
+            app.harness_cli_version = Some("0.2.2-rc.5".into());
+        });
+        draw(cx);
+        let select = cx
+            .debug_bounds("harness-select-deepseek")
+            .expect("DeepSeek offers Use this harness");
+        cx.simulate_click(select.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.settings.harness.clone()),
+            "deepseek"
+        );
+        assert!(
+            cx.debug_bounds("harness-deepseek-notice").is_some(),
+            "selecting DSH must show that sessions still run on OpenCode"
+        );
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if matches!(
+                        updates.recv().await,
+                        Ok(EngineUpdate::SettingsApplied { .. })
+                    ) && engine.settings().harness == "deepseek"
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("engine persists the harness selection");
+        });
+        assert_eq!(engine.settings().harness, "deepseek");
+        assert_eq!(Settings::load(Some(data.path())).harness, "deepseek");
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    /// Isolated engine so harness tests never probe or persist to the user's
+    /// real profile. Both CLIs point at missing temp paths; the engine's
+    /// failure path is what these tests render.
+    fn isolated_harness_app<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        runtime: &tokio::runtime::Runtime,
+    ) -> (
+        gpui::Entity<VelaApp>,
+        &'a mut gpui::VisualTestContext,
+        Engine,
+        tempfile::TempDir,
+    ) {
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::spawn(
+            vela_engine::EngineConfig {
+                data_dir: Some(data.path().to_path_buf()),
+                service_file: Some(data.path().join("service.json")),
+                opencode_binary: Some(data.path().join("missing-opencode")),
+                dsh_binary: Some(data.path().join("missing-dsh")),
+                ..Default::default()
+            },
+            runtime.handle(),
+        );
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1400.), px(900.)));
+        (app, cx, engine, data)
+    }
+
+    #[gpui::test]
+    fn sidebar_brand_reveals_harness_chevron_and_persists_through_the_engine(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx, engine, data) = isolated_harness_app(cx, &runtime);
+        let mut updates = engine.subscribe();
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, cx| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.sidebar_open = true;
+            app.sidebar_tab = SidebarTab::Sessions;
+            cx.notify();
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("session-harness-selector").is_none(),
+            "the standalone harness pill is gone from the header"
+        );
+        let brand = cx
+            .debug_bounds("sidebar-brand-harness")
+            .expect("the Vela brand is the harness affordance");
+        assert!(cx.debug_bounds("sidebar-brand-title").is_some());
+        assert!(
+            cx.debug_bounds("sidebar-brand-harness-chevron-slot").is_some(),
+            "the chevron's space is reserved before hover"
+        );
+        assert!(
+            cx.debug_bounds("sidebar-brand-harness-chevron").is_none(),
+            "no chevron is shown before hover"
+        );
+        let title_before = cx
+            .debug_bounds("sidebar-brand-title")
+            .expect("brand title");
+
+        cx.simulate_mouse_move(brand.center(), None, gpui::Modifiers::default());
+        draw(cx);
+        assert!(
+            cx.debug_bounds("sidebar-brand-harness-chevron").is_some(),
+            "hovering the brand reveals the chevron"
+        );
+        assert!(
+            cx.debug_bounds("sidebar-brand-harness-chevron-slot").is_none()
+        );
+        let title_after = cx
+            .debug_bounds("sidebar-brand-title")
+            .expect("brand title after hover");
+        assert_eq!(
+            title_before.left(),
+            title_after.left(),
+            "revealing the chevron must not reflow the title"
+        );
+        assert_eq!(title_before.top(), title_after.top());
+        assert_eq!(title_before.right(), title_after.right());
+
+        let chevron = cx
+            .debug_bounds("sidebar-brand-harness-chevron")
+            .expect("revealed chevron");
+        cx.simulate_click(chevron.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(
+            cx.debug_bounds("session-harness-menu").is_some(),
+            "clicking the brand chevron opens the harness menu"
+        );
+        let menu = cx
+            .debug_bounds("session-harness-menu")
+            .expect("harness menu");
+        let brand = cx
+            .debug_bounds("sidebar-brand")
+            .expect("brand container");
+        assert!(
+            menu.top() >= brand.bottom(),
+            "the menu is anchored under the brand"
+        );
+        assert!(cx.debug_bounds("session-harness-menu-opencode").is_some());
+        assert!(cx.debug_bounds("session-harness-menu-deepseek").is_some());
+        assert!(
+            cx.debug_bounds("session-harness-menu-active-opencode").is_some(),
+            "the menu checks the active OpenCode harness"
+        );
+        assert!(
+            cx.debug_bounds("session-harness-menu-active-deepseek").is_none()
+        );
+
+        let deepseek = cx
+            .debug_bounds("session-harness-menu-deepseek")
+            .expect("DeepSeek menu item");
+        cx.simulate_click(deepseek.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.settings.harness.clone()),
+            "deepseek"
+        );
+        assert!(
+            cx.debug_bounds("session-harness-menu").is_none(),
+            "selecting a harness closes the menu"
+        );
+
+        // Reopen through the brand to confirm the active item follows the
+        // selection (the engine still owns persistence below).
+        let brand = cx
+            .debug_bounds("sidebar-brand-harness")
+            .expect("brand after selection");
+        cx.simulate_click(brand.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("session-harness-menu").is_some());
+        assert!(
+            cx.debug_bounds("session-harness-menu-active-deepseek").is_some(),
+            "the reopened menu checks the new active harness"
+        );
+        assert!(
+            cx.debug_bounds("session-harness-menu-active-opencode").is_none()
+        );
+        assert_eq!(
+            app.read_with(cx, |app, _| app.active_harness()),
+            vela_engine::harness::Harness::DeepSeek
+        );
+
+        // The engine owns persistence: wait for its applied-settings update
+        // rather than trusting the UI snapshot.
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if matches!(
+                        updates.recv().await,
+                        Ok(EngineUpdate::SettingsApplied { .. })
+                    ) && engine.settings().harness == "deepseek"
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("the engine persists the brand harness selection");
+        });
+        assert_eq!(engine.settings().harness, "deepseek");
+        assert_eq!(Settings::load(Some(data.path())).harness, "deepseek");
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn disconnected_dsh_session_list_shows_error_and_retry(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(
+            data.path().join("settings.json"),
+            r#"{"harness":"deepseek"}"#,
+        )
+        .unwrap();
+        // A DSH that exits before readiness keeps the Retry transition
+        // observable (Connecting is not collapsed into the same frame as the
+        // failure) and reaps its child through the readiness path.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fake_dsh = data.path().join("missing-dsh");
+            std::fs::write(&fake_dsh, "#!/bin/sh\nsleep 1\nexit 1\n").unwrap();
+            std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let engine = Engine::spawn(
+            vela_engine::EngineConfig {
+                data_dir: Some(data.path().to_path_buf()),
+                service_file: Some(data.path().join("service.json")),
+                opencode_binary: Some(data.path().join("missing-opencode")),
+                // Deterministic DSH spawn failure; never touch a real profile.
+                dsh_binary: Some(data.path().join("missing-dsh")),
+                ..Default::default()
+            },
+            runtime.handle(),
+        );
+        let mut updates = engine.subscribe();
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if matches!(updates.recv().await, Ok(EngineUpdate::Connection))
+                        && engine.connection() == ConnectionState::Disconnected
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("the DSH runtime reaches its terminal disconnected state");
+        });
+        let settings = engine.settings();
+        assert_eq!(settings.harness, "deepseek");
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1400.), px(900.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, cx| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.sidebar_open = true;
+            app.sidebar_tab = SidebarTab::Sessions;
+            cx.notify();
+        });
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.connection),
+            ConnectionState::Disconnected
+        );
+        assert!(
+            cx.debug_bounds("session-connection-error").is_some(),
+            "a failed DSH connection explains itself in the list area"
+        );
+        assert!(
+            cx.debug_bounds("session-connection-detail").is_some(),
+            "the engine's error text is rendered"
+        );
+        assert!(
+            cx.debug_bounds("session-connection-retry").is_some(),
+            "a failed connection offers Retry"
+        );
+        assert!(
+            cx.debug_bounds("sidebar-brand-harness").is_some(),
+            "the brand remains the harness affordance while DSH is disconnected"
+        );
+        assert!(
+            cx.debug_bounds("session-connection-connecting").is_none(),
+            "a terminal failure is not rendered as a connecting state"
+        );
+
+        // Retry goes through the engine's reconnect command: no transient
+        // harness snapshot is written, and the UI shows Connecting until the
+        // engine reports the failure again.
+        let settings_path = data.path().join("settings.json");
+        let settings_on_disk = std::fs::read(&settings_path).unwrap();
+        let retry = cx
+            .debug_bounds("session-connection-retry")
+            .expect("Retry is rendered");
+        cx.simulate_click(retry.center(), gpui::Modifiers::default());
+        assert_eq!(
+            engine.settings().harness,
+            "deepseek",
+            "Retry does not swap the selected harness"
+        );
+        assert_eq!(
+            std::fs::read(&settings_path).unwrap(),
+            settings_on_disk,
+            "Retry performs no transient settings write"
+        );
+
+        // Poll the engine rather than a single update, so this test never
+        // depends on catching a transition inside one broadcast tick.
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while engine.connection() != ConnectionState::Connecting {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the retry publishes Connecting");
+        });
+        cx.run_until_parked();
+        draw(cx);
+        assert!(
+            cx.debug_bounds("session-connection-connecting").is_some(),
+            "the list shows Connecting while the reconnect runs"
+        );
+        assert!(
+            cx.debug_bounds("session-connection-retry").is_none(),
+            "Retry is not offered while connecting"
+        );
+
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while engine.connection() != ConnectionState::Disconnected {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the retried DSH connect reaches its terminal state again");
+        });
+        cx.run_until_parked();
+        draw(cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.connection, ConnectionState::Disconnected);
+            assert!(
+                app.error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("DeepSeek Harness")),
+                "Retry surfaces the runtime-named error again"
+            );
+        });
+        assert!(
+            cx.debug_bounds("session-connection-error").is_some(),
+            "the failed retry returns to the error card"
+        );
+        assert!(
+            cx.debug_bounds("session-connection-retry").is_some(),
+            "the failed retry leaves Retry available"
+        );
+        assert_eq!(
+            std::fs::read(&settings_path).unwrap(),
+            settings_on_disk,
+            "the completed retry still performed no settings write"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn session_search_still_filters_after_a_harness_switch(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx, engine, _data) = isolated_harness_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, cx| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.sidebar_open = true;
+            app.sidebar_tab = SidebarTab::Sessions;
+            app.sessions = Arc::new(vec![
+                SessionSummary {
+                    id: "ses_oc_alpha".into(),
+                    title: "Alpha OC".into(),
+                    directory: "/workspace".into(),
+                    updated_at: 3,
+                    parent_id: None,
+                    agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
+                },
+                SessionSummary {
+                    id: "ses_ds_alpha".into(),
+                    title: "Alpha DS".into(),
+                    directory: "/workspace".into(),
+                    updated_at: 2,
+                    parent_id: None,
+                    agent: None,
+                    runtime: vela_core::runtime::RuntimeId::DeepSeek,
+                },
+                SessionSummary {
+                    id: "ses_ds_beta".into(),
+                    title: "Beta DS".into(),
+                    directory: "/workspace".into(),
+                    updated_at: 1,
+                    parent_id: None,
+                    agent: None,
+                    runtime: vela_core::runtime::RuntimeId::DeepSeek,
+                },
+            ]);
+            app.session_filter = "alpha".into();
+            app.refresh_session_filter();
+            cx.notify();
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("session-title:ses_oc_alpha").is_some(),
+            "OpenCode's matching session renders while it is the active harness"
+        );
+        assert!(
+            cx.debug_bounds("session-title:ses_ds_alpha").is_none(),
+            "the inactive runtime's sessions never merge into the list"
+        );
+
+        let brand = cx
+            .debug_bounds("sidebar-brand-harness")
+            .expect("brand harness affordance");
+        cx.simulate_click(brand.center(), gpui::Modifiers::default());
+        draw(cx);
+        let deepseek = cx
+            .debug_bounds("session-harness-menu-deepseek")
+            .expect("DeepSeek menu item");
+        cx.simulate_click(deepseek.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(
+            cx.debug_bounds("session-title:ses_ds_alpha").is_some(),
+            "search still filters the new runtime's sessions"
+        );
+        assert!(
+            cx.debug_bounds("session-title:ses_oc_alpha").is_none(),
+            "the previous runtime's rows disappear after the switch"
+        );
+        assert!(
+            cx.debug_bounds("session-title:ses_ds_beta").is_none(),
+            "a non-matching session stays filtered after the switch"
+        );
+
+        app.update(cx, |app, cx| {
+            app.session_filter.clear();
+            app.refresh_session_filter();
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("session-title:ses_ds_alpha").is_some());
+        assert!(cx.debug_bounds("session-title:ses_ds_beta").is_some());
+        assert!(cx.debug_bounds("session-title:ses_oc_alpha").is_none());
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn model_settings_no_longer_render_the_runtime_block(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(1400.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(1400.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            app.settings_open = true;
+            app.settings_section = SettingsSection::Model;
+            app.runtime_capabilities = RuntimeCapabilities::opencode(true);
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("settings-permission-row").is_some(),
+            "the Model page still renders its model/safety controls"
+        );
+        for selector in [
+            "harness-opencode-card",
+            "harness-opencode-header",
+            "harness-opencode-version",
+            "harness-opencode-sync",
+            "harness-opencode-update",
+            "runtime-sync",
+            "runtime-update",
+            "runtime-feedback",
+        ] {
+            assert!(
+                cx.debug_bounds(selector).is_none(),
+                "the Model tab must not render the removed runtime block ({selector})"
+            );
+        }
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
     fn experimental_art_toggle_stays_inside_narrow_appearance_settings(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -22939,7 +26437,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_cache_summary_matches_source_total_and_percent_wording() {
+    fn usage_cache_summary_is_cache_read_over_context_not_a_combined_total() {
         let usage = SessionUsage {
             input_tokens: 1_000,
             output_tokens: 1_000,
@@ -22948,14 +26446,21 @@ mod tests {
             cache_write_tokens: 500,
             cost: 0.,
         };
-        assert_eq!(usage.total_tokens(), 4_000);
-        assert_eq!(usage_cache_summary(&usage), "2.0k · 50%");
+        // Generated and context re-read stay separate; there is no 4,000.
+        assert_eq!(usage_generated(&usage), 1_000);
+        assert_eq!(usage_context_re_read(&usage), 3_000);
+        // Cache share is cache_read ÷ context (1,500 / 3,000), not ÷ 4,000.
+        assert_eq!(usage_cache_summary(&usage), "1,500 · 50.0% cached");
         assert_eq!(
             usage_cache_summary(&SessionUsage {
                 input_tokens: 100,
                 ..Default::default()
             }),
-            "0"
+            "0 · 0.0% cached"
+        );
+        assert_eq!(
+            usage_cache_summary(&SessionUsage::default()),
+            "0 · not recorded"
         );
     }
 
@@ -23045,6 +26550,18 @@ mod tests {
             cx.debug_bounds("usage-compaction-note").is_some(),
             "the popup shows the pre-compaction estimate"
         );
+        assert!(
+            cx.debug_bounds("usage-popup-generated-value-1,000").is_some(),
+            "generated is output + reasoning"
+        );
+        assert!(
+            cx.debug_bounds("usage-popup-context-value-20,000").is_some(),
+            "context re-read is input + cache read + cache write"
+        );
+        assert!(
+            cx.debug_bounds("usage-popup-row-Total tokens").is_none(),
+            "the popup has no combined total row"
+        );
         app.update(cx, |app, _| {
             app.selected_model.as_mut().unwrap().context_limit = None;
         });
@@ -23055,8 +26572,8 @@ mod tests {
         );
         assert!(cx.debug_bounds("usage-compaction-note").is_none());
         assert!(
-            cx.debug_bounds("usage-share-bar").is_some(),
-            "the popup shows the four-segment usage bar"
+            cx.debug_bounds("usage-context-share-bar").is_some(),
+            "the popup shows the three-segment context bar, never a generated+context sum"
         );
         app.update(cx, |app, _| {
             app.settings.compaction_baselines.remove("ses_usage");
@@ -23100,6 +26617,7 @@ mod tests {
                 updated_at: 1,
                 parent_id: None,
                 agent: None,
+                runtime: vela_core::runtime::RuntimeId::OpenCode,
             }]);
             app.catalog_session = Some("ses_stale".into());
             app.command_session = Some("ses_stale".into());
@@ -23143,6 +26661,7 @@ mod tests {
                 updated_at: 2,
                 parent_id: None,
                 agent: None,
+                runtime: vela_core::runtime::RuntimeId::OpenCode,
             }]);
             app.catalog_session = Some("ses_again".into());
             app.command_catalog.push(CommandOption {
@@ -23171,6 +26690,7 @@ mod tests {
 
     struct ConnectionBannerProbe {
         connection: Rc<std::cell::Cell<vela_engine::ConnectionState>>,
+        runtime: vela_core::runtime::RuntimeId,
         error: Option<&'static str>,
     }
 
@@ -23182,6 +26702,7 @@ mod tests {
                 .child("Reload");
             div().size_full().child(connection_recovery_element(
                 self.connection.get(),
+                self.runtime,
                 self.error,
                 reload.into_any_element(),
             ))
@@ -23197,6 +26718,7 @@ mod tests {
         ));
         let (probe, cx) = cx.add_window_view(|_, _| ConnectionBannerProbe {
             connection: connection.clone(),
+            runtime: vela_core::runtime::RuntimeId::OpenCode,
             error: Some("OpenCode service stopped."),
         });
         cx.simulate_resize(size(px(900.), px(200.)));
@@ -23330,6 +26852,7 @@ mod tests {
                     updated_at: 2,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
                 SessionSummary {
                     id: "ses_closed".into(),
@@ -23338,6 +26861,7 @@ mod tests {
                     updated_at: 1,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
             ]);
             let panel = crate::panels::PanelState::new("ses_open", "Open thread");
@@ -23405,6 +26929,7 @@ mod tests {
                 updated_at: 200,
                 parent_id: Some("ses_parent".into()),
                 agent: Some("build".into()),
+                runtime: vela_core::runtime::RuntimeId::OpenCode,
             }]);
             app.agents = vec![AgentInfo {
                 id: "build".into(),
@@ -23437,8 +26962,7 @@ mod tests {
                 "ses_parent",
                 &app.transcript_ui,
             );
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -23488,6 +27012,7 @@ mod tests {
                     updated_at: 100,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
                 SessionSummary {
                     id: "ses_child".into(),
@@ -23496,6 +27021,7 @@ mod tests {
                     updated_at: 200,
                     parent_id: Some("ses_parent".into()),
                     agent: Some("build".into()),
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
             ]);
             app.agents = vec![AgentInfo {
@@ -23532,8 +27058,7 @@ mod tests {
             app.panels.activate("ses_parent");
             let rows =
                 transcript_view::project(&app.blocks, false, "ses_parent", &app.transcript_ui);
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -23624,8 +27149,7 @@ mod tests {
             app.blocks = Arc::new(vec![tool.clone()]);
             let rows =
                 transcript_view::project(&app.blocks, true, "ses_parent", &app.transcript_ui);
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -23650,6 +27174,7 @@ mod tests {
                 updated_at: 200,
                 parent_id: Some("ses_parent".into()),
                 agent: Some("build".into()),
+                runtime: vela_core::runtime::RuntimeId::OpenCode,
             }]);
             let mut linked = tool.clone();
             linked.child_session_id = Some("ses_child".into());
@@ -23658,8 +27183,7 @@ mod tests {
             app.blocks = Arc::new(vec![linked]);
             let rows =
                 transcript_view::project(&app.blocks, true, "ses_parent", &app.transcript_ui);
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -23723,8 +27247,7 @@ mod tests {
             }]);
             let rows =
                 transcript_view::project(&app.blocks, false, "ses_retry", &app.transcript_ui);
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -23783,8 +27306,7 @@ mod tests {
             }]);
             let rows =
                 transcript_view::project(&app.blocks, false, "ses_compact", &app.transcript_ui);
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -23842,8 +27364,7 @@ mod tests {
             }]);
             let rows =
                 transcript_view::project(&app.blocks, false, "ses_skill", &app.transcript_ui);
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -23924,8 +27445,7 @@ mod tests {
             app.blocks = Arc::new(vec![tool.clone(), compaction.clone()]);
             let rows =
                 transcript_view::project(&app.blocks, true, "ses_shimmer", &app.transcript_ui);
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -23957,8 +27477,7 @@ mod tests {
             app.blocks = Arc::new(vec![done_tool, done_compaction]);
             let rows =
                 transcript_view::project(&app.blocks, true, "ses_shimmer", &app.transcript_ui);
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -24036,8 +27555,7 @@ mod tests {
             ]);
             let rows =
                 transcript_view::project(&app.blocks, false, "ses_footer", &app.transcript_ui);
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -24056,8 +27574,7 @@ mod tests {
             ]);
             let rows =
                 transcript_view::project(&app.blocks, false, "ses_footer", &app.transcript_ui);
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -24119,8 +27636,7 @@ mod tests {
                 "ses_tools",
                 &app.transcript_ui,
             );
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         };
 
@@ -24238,8 +27754,7 @@ mod tests {
                 tool("read-tool", "read", r#"{"filePath":"/tmp/a"}"#, ""),
             ]);
             let rows = transcript_view::project(&app.blocks, false, "ses_a11y", &app.transcript_ui);
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -24441,14 +27956,47 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn model_picker_reopens_on_list_search_collapse_and_strength_view(
-        cx: &mut gpui::TestAppContext,
+    fn combined_picker_model(
+        provider: &str,
+        id: &str,
+        name: &str,
+        variant: Option<&str>,
+        variants: Vec<String>,
+    ) -> ModelInfo {
+        ModelInfo {
+            id: id.into(),
+            name: name.into(),
+            provider_id: provider.into(),
+            context_limit: None,
+            variant: variant.map(str::to_owned),
+            variants,
+        }
+    }
+
+    /// Fixture for the combined model/effort popover: two providers, one of
+    /// them hyphenated, and a current model with ordered variants.
+    fn combined_picker_app<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        runtime: &tokio::runtime::Runtime,
+    ) -> (
+        Engine,
+        gpui::Entity<VelaApp>,
+        &'a mut gpui::VisualTestContext,
     ) {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        combined_picker_app_sized(cx, runtime, size(px(1200.), px(800.)))
+    }
+
+    /// Same fixture at an explicit viewport size, for placement tests that
+    /// need the screenshot's 1096px window or a narrow one.
+    fn combined_picker_app_sized<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        runtime: &tokio::runtime::Runtime,
+        viewport: gpui::Size<gpui::Pixels>,
+    ) -> (
+        Engine,
+        gpui::Entity<VelaApp>,
+        &'a mut gpui::VisualTestContext,
+    ) {
         let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
         let settings = engine.settings();
         let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
@@ -24456,137 +28004,626 @@ mod tests {
         let (app, cx) = cx.add_window_view(move |_, cx| {
             VelaApp::new(engine_for_app, settings, None, pending, cx)
         });
-        cx.simulate_resize(size(px(1200.), px(800.)));
+        cx.simulate_resize(viewport);
+        app.update(cx, |app, _| {
+            app.bootstrapped = true;
+            app.active_id = Some("ses_picker".into());
+            // A draft keeps model/effort choices local instead of waiting for
+            // an engine echo, which is what these rendered tests observe.
+            app.draft_workspace = Some("ses_picker".into());
+            app.loading = false;
+            app.workspace_closed = false;
+            app.runtime_capabilities = RuntimeCapabilities::opencode(true);
+            app.models = vec![
+                combined_picker_model(
+                    "deepseek",
+                    "deepseek-v4.1-flash",
+                    "DeepSeek V4.1 Flash",
+                    Some("low"),
+                    vec!["low".into(), "high".into(), "max".into()],
+                ),
+                combined_picker_model(
+                    "deepseek",
+                    "deepseek-v4-pro",
+                    "DeepSeek V4 Pro",
+                    None,
+                    Vec::new(),
+                ),
+                combined_picker_model(
+                    "opencode-go",
+                    "claude-haiku-5.5",
+                    "Claude Haiku 5.5",
+                    None,
+                    Vec::new(),
+                ),
+                combined_picker_model(
+                    "opencode-go",
+                    "minimax-m3",
+                    "MiniMax-M3",
+                    None,
+                    Vec::new(),
+                ),
+            ];
+            app.selected_model = app.models.first().cloned();
+            app.model_menu_settings = false;
+        });
+        (engine, app, cx)
+    }
+
+    #[gpui::test]
+    fn combined_picker_root_routes_both_toolbar_buttons(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (engine, app, cx) = combined_picker_app(cx, &runtime);
         let draw = |cx: &mut gpui::VisualTestContext| {
             cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
                 app.clone().into_any_element()
             });
         };
-        let variants = vec!["high".into(), "low".into()];
-        app.update(cx, |app, _| {
-            app.bootstrapped = true;
-            app.active_id = Some("ses_models".into());
-            app.loading = false;
-            app.workspace_closed = false;
-            app.runtime_capabilities = RuntimeCapabilities::opencode(true);
-            app.models = vec![
-                ModelInfo {
-                    id: "alpha".into(),
-                    name: "Alpha".into(),
-                    provider_id: "p".into(),
-                    context_limit: None,
-                    variant: None,
-                    variants: Vec::new(),
-                },
-                ModelInfo {
-                    id: "beta".into(),
-                    name: "Beta".into(),
-                    provider_id: "q".into(),
-                    context_limit: None,
-                    variant: Some("high".into()),
-                    variants,
-                },
-            ];
-            app.selected_model = app.models.get(1).cloned();
-            app.picker = None;
-            app.model_menu_settings = true;
-        });
         draw(cx);
         let trigger = cx.debug_bounds("model-picker").expect("model trigger");
         cx.simulate_click(trigger.center(), gpui::Modifiers::default());
         draw(cx);
         assert_eq!(
-            app.read_with(cx, |app, _| (app.picker, app.model_menu_settings)),
-            (Some(PickerKind::Model), false),
-            "opening the model menu resets Source's settings view to the list"
+            app.read_with(cx, |app, _| app.picker),
+            Some(PickerKind::Root)
         );
-
-        app.update(cx, |app, _| {
-            app.model_search = "q".into();
-        });
-        draw(cx);
-        assert!(cx.debug_bounds("model-row-q::beta").is_some());
+        assert!(cx.debug_bounds("picker-root-menu").is_some());
+        assert!(cx.debug_bounds("picker-root-model").is_some());
+        assert!(cx.debug_bounds("picker-root-effort").is_some());
         assert!(
-            cx.debug_bounds("model-row-p::alpha").is_none(),
-            "search matches provider, id and name like Source"
+            cx.debug_bounds("picker-root-teamwork").is_none(),
+            "the reference's teamwork switch is deliberately excluded"
         );
-        app.update(cx, |app, _| {
-            app.model_search.clear();
-        });
-        draw(cx);
+        assert!(
+            cx.debug_bounds("model-picker-menu").is_none(),
+            "the toolbar model button opens the combined menu, not the model page"
+        );
+        let rows = app.read_with(cx, |app, _| app.picker_root_rows());
+        assert_eq!(rows[0].0, "Model");
+        assert_eq!(rows[0].1, "DeepSeek V4.1 Flash");
+        assert_eq!(rows[1].0, "Effort");
+        assert_eq!(rows[1].1, "Low");
 
-        let collapse = cx
-            .debug_bounds("collapse-models-p")
-            .expect("provider collapse control");
-        cx.simulate_click(collapse.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert!(cx.debug_bounds("model-row-p::alpha").is_none());
-        let collapse = cx
-            .debug_bounds("collapse-models-p")
-            .expect("collapsed provider remains expandable");
-        cx.simulate_click(collapse.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert!(cx.debug_bounds("model-row-p::alpha").is_some());
-
-        let strength = cx
-            .debug_bounds("model-menu-strength")
-            .expect("response strength row");
-        cx.simulate_click(strength.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert!(cx.debug_bounds("response-strength-menu").is_some());
-        assert!(cx.debug_bounds("strength-option-0").is_some());
-        assert!(cx.debug_bounds("strength-option-1").is_some());
-        assert!(cx.debug_bounds("strength-option-2").is_some());
-        let back = cx
-            .debug_bounds("strength-back")
-            .expect("strength back action");
-        cx.simulate_click(back.center(), gpui::Modifiers::default());
+        cx.simulate_click(point(px(600.), px(300.)), gpui::Modifiers::default());
         draw(cx);
         assert_eq!(
-            app.read_with(cx, |app, _| (app.picker, app.model_menu_settings)),
-            (Some(PickerKind::Model), false)
+            app.read_with(cx, |app, _| app.picker),
+            None,
+            "clicking outside closes the root menu"
+        );
+
+        let effort = cx.debug_bounds("effort-picker").expect("effort trigger");
+        cx.simulate_click(effort.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.picker),
+            Some(PickerKind::Root),
+            "the effort toolbar button opens the same root menu"
+        );
+        assert!(cx.debug_bounds("picker-root-menu").is_some());
+        assert!(cx.debug_bounds("picker-root-model").is_some());
+        assert!(cx.debug_bounds("picker-root-effort").is_some());
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    /// The picker's right edge belongs to the composer card's toolbar, not to
+    /// the panel (or window) the column happens to span.
+    #[gpui::test]
+    fn picker_root_menu_anchors_to_the_composer_card(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let viewport = size(px(1096.), px(700.));
+        let (engine, app, cx) = combined_picker_app_sized(cx, &runtime, viewport);
+        app.update(cx, |app, cx| {
+            // A full-width agent panel leaves the composer cap visible, so the
+            // picker's mount column is wider than the centred composer card.
+            app.agent_mode = true;
+            app.agent_panel_open = true;
+            app.panels
+                .open(crate::panels::PanelState::new("ses_picker", "Picker"))
+                .unwrap();
+            app.panels.activate("ses_picker");
+            app.ensure_panel_input("ses_picker", cx);
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), viewport, |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        let (composer, slot) = app.read_with(cx, |app, _| {
+            (
+                app.composer_bounds.expect("the composer card is measured"),
+                app.composer_slot_bounds.expect("the composer slot is measured"),
+            )
+        });
+        assert!(
+            composer.size.width < slot.size.width - px(24.),
+            "fixture must render a capped, centred composer (card {} / slot {})",
+            composer.size.width,
+            slot.size.width
+        );
+
+        for (trigger_selector, label) in [
+            ("model-picker", "model"),
+            ("effort-picker", "effort"),
+        ] {
+            if app.read_with(cx, |app, _| app.picker.is_some()) {
+                cx.simulate_click(point(px(700.), px(260.)), gpui::Modifiers::default());
+                draw(cx);
+            }
+            let trigger = cx
+                .debug_bounds(trigger_selector)
+                .unwrap_or_else(|| panic!("{label} toolbar trigger"));
+            cx.simulate_click(trigger.center(), gpui::Modifiers::default());
+            draw(cx);
+            let menu = cx
+                .debug_bounds("picker-root-menu")
+                .unwrap_or_else(|| panic!("root menu from the {label} button"));
+            let expected_right = composer.right() - px(8.);
+            let expected_bottom = composer.top() - px(8.);
+            assert!(
+                (f32::from(menu.right() - expected_right)).abs() <= 1.,
+                "{label}: root menu right edge {} should be composer.right - 8 ({expected_right})",
+                menu.right()
+            );
+            assert!(
+                (f32::from(menu.bottom() - expected_bottom)).abs() <= 1.,
+                "{label}: root menu bottom {} should be composer.top - 8 ({expected_bottom})",
+                menu.bottom()
+            );
+            assert!(
+                menu.right() < slot.right() - px(22.),
+                "{label}: root menu must not sit at the panel/window edge ({} vs slot right {})",
+                menu.right(),
+                slot.right()
+            );
+            assert!(
+                menu.left() >= slot.left() + px(8.),
+                "{label}: root menu stays inside the panel"
+            );
+        }
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    /// The model page may be wider than the root card; when a left-shifted
+    /// composer would push it past the panel's left inset it must clamp and
+    /// stay above the composer instead of escaping the window.
+    #[gpui::test]
+    fn picker_model_page_stays_inside_the_panel_above_the_composer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let viewport = size(px(900.), px(700.));
+        let (engine, app, cx) = combined_picker_app_sized(cx, &runtime, viewport);
+        let composer = Bounds {
+            origin: point(px(48.), px(300.)),
+            size: size(px(210.), px(106.)),
+        };
+        let slot = Bounds {
+            origin: point(px(40.), px(80.)),
+            size: size(px(820.), px(560.)),
+        };
+        app.update(cx, |app, _| {
+            app.picker = Some(PickerKind::Model);
+            app.model_search.clear();
+            app.composer_bounds = Some(composer);
+            app.composer_slot_bounds = Some(slot);
+        });
+        let picker_view = cx.new(|_| PickerOnlyView { app: app.clone() });
+        cx.draw(point(px(0.), px(0.)), viewport, |_, _| {
+            picker_view.clone().into_any_element()
+        });
+        let menu = cx
+            .debug_bounds("model-picker-menu")
+            .expect("model page renders");
+        assert!(
+            (f32::from(menu.bottom() - (composer.top() - px(8.)))).abs() <= 1.,
+            "model page bottom {} should sit 8px above the composer top {}",
+            menu.bottom(),
+            composer.top()
+        );
+        assert!(
+            menu.left() >= slot.left() + px(8.),
+            "model page left {} should not cross the panel's left inset {}",
+            menu.left(),
+            slot.left() + px(8.)
+        );
+        assert!(
+            menu.right() <= slot.right(),
+            "model page right {} should stay inside the panel right {}",
+            menu.right(),
+            slot.right()
+        );
+        assert!(menu.left() >= px(0.), "model page never gets a negative left");
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    /// A card wider than the space to the left of the composer's right edge is
+    /// pinned to the panel left + 8 rather than off-window.
+    #[gpui::test]
+    fn picker_card_clamps_to_the_panel_left_in_a_narrow_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let viewport = size(px(600.), px(600.));
+        let (engine, app, cx) = combined_picker_app_sized(cx, &runtime, viewport);
+        let composer = Bounds {
+            origin: point(px(52.), px(280.)),
+            size: size(px(140.), px(106.)),
+        };
+        let slot = Bounds {
+            origin: point(px(40.), px(60.)),
+            size: size(px(560.), px(500.)),
+        };
+        app.update(cx, |app, _| {
+            app.composer_bounds = Some(composer);
+            app.composer_slot_bounds = Some(slot);
+        });
+        // The model page at this width is wider than the composer allows room
+        // for; mount the same popover surface with that wider card so the
+        // clamp branch is exercised through the real mount path.
+        cx.draw(point(px(0.), px(0.)), viewport, |_, cx| {
+            app.update(cx, |app, _| {
+                app.mount_picker(
+                    div()
+                        .debug_selector(|| "picker-clamp-probe".into())
+                        .w(px(310.))
+                        .h(px(60.)),
+                    px(310.),
+                )
+            })
+        });
+        let menu = cx
+            .debug_bounds("picker-clamp-probe")
+            .expect("clamped picker renders");
+        assert!(
+            (f32::from(menu.left() - (slot.left() + px(8.)))).abs() <= 1.,
+            "clamped left {} should be the panel left + 8 ({})",
+            menu.left(),
+            slot.left() + px(8.)
+        );
+        assert!(
+            menu.left() >= px(0.),
+            "clamped left must never be negative, got {}",
+            menu.left()
+        );
+        assert!(
+            (f32::from(menu.bottom() - (composer.top() - px(8.)))).abs() <= 1.,
+            "clamped card still sits above the composer"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn combined_picker_model_page_groups_filters_and_selects(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (engine, app, cx) = combined_picker_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        let trigger = cx.debug_bounds("model-picker").expect("model trigger");
+        cx.simulate_click(trigger.center(), gpui::Modifiers::default());
+        draw(cx);
+        let root_model = cx.debug_bounds("picker-root-model").expect("root model row");
+        cx.simulate_click(root_model.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.picker),
+            Some(PickerKind::Model)
         );
         assert!(cx.debug_bounds("model-picker-menu").is_some());
-        cx.simulate_keystrokes("escape");
+        let search = cx.debug_bounds("model-search").expect("model search field");
+        assert!(cx.debug_bounds("model-search").is_some());
+        let first_row = cx
+            .debug_bounds("model-row-deepseek::deepseek-v4-pro")
+            .expect("first model row");
+        assert!(
+            search.bottom() <= first_row.top(),
+            "the search field sits above the provider group list"
+        );
+        assert!(
+            cx.debug_bounds("collapse-models-deepseek").is_some(),
+            "provider headers group the catalog and show the display name"
+        );
+        assert!(cx.debug_bounds("collapse-models-opencode-go").is_some());
+        for row in [
+            "model-row-deepseek::deepseek-v4.1-flash",
+            "model-row-deepseek::deepseek-v4-pro",
+            "model-row-opencode-go::claude-haiku-5.5",
+            "model-row-opencode-go::minimax-m3",
+        ] {
+            assert!(cx.debug_bounds(row).is_some(), "missing {row}");
+        }
+        assert_eq!(
+            app.read_with(cx, |app, _| app
+                .selected_model
+                .as_ref()
+                .map(|model| model.id.clone())),
+            Some("deepseek-v4.1-flash".into()),
+            "the current model's row carries the highlighted background"
+        );
+
+        app.update(cx, |app, _| app.model_search = "haiku".into());
+        draw(cx);
+        assert!(cx.debug_bounds("model-row-opencode-go::claude-haiku-5.5").is_some());
+        assert!(cx.debug_bounds("model-row-deepseek::deepseek-v4-pro").is_none());
+        app.update(cx, |app, _| app.model_search = "opencode-go".into());
+        draw(cx);
+        assert!(cx.debug_bounds("model-row-opencode-go::minimax-m3").is_some());
+        assert!(
+            cx.debug_bounds("model-row-deepseek::deepseek-v4.1-flash")
+                .is_none(),
+            "search matches provider ids as well as names"
+        );
+        app.update(cx, |app, _| app.model_search.clear());
+        draw(cx);
+
+        let row = cx
+            .debug_bounds("model-row-opencode-go::minimax-m3")
+            .expect("model row");
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app
+                .selected_model
+                .as_ref()
+                .map(|model| model.id.clone())),
+            Some("minimax-m3".into()),
+            "selecting a model updates the acknowledged model"
+        );
+        assert_eq!(
+            app.read_with(cx, |app, _| app.picker),
+            Some(PickerKind::Root),
+            "selecting a model returns to the root menu"
+        );
+        assert!(cx.debug_bounds("picker-root-menu").is_some());
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn combined_picker_effort_page_lists_variants_and_selects(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (engine, app, cx) = combined_picker_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        let effort = cx.debug_bounds("effort-picker").expect("effort trigger");
+        cx.simulate_click(effort.center(), gpui::Modifiers::default());
+        draw(cx);
+        let root_effort = cx.debug_bounds("picker-root-effort").expect("root effort row");
+        cx.simulate_click(root_effort.center(), gpui::Modifiers::default());
         draw(cx);
         assert_eq!(
             app.read_with(cx, |app, _| app.picker),
+            Some(PickerKind::Strength)
+        );
+        assert!(cx.debug_bounds("response-strength-menu").is_some());
+        for selector in [
+            "strength-option-0",
+            "strength-option-1",
+            "strength-option-2",
+            "strength-option-3",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
+        }
+        let labels = app.read_with(cx, |app, _| {
+            let model = app.selected_model.clone().expect("selected model");
+            std::iter::once(composer::variant_label(None))
+                .chain(
+                    model
+                        .variants
+                        .iter()
+                        .map(|variant| composer::variant_label(Some(variant))),
+                )
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(labels, ["Default", "Low", "High", "Max"]);
+
+        // The current variant is "low" (row 1); the next arrow highlights High.
+        cx.simulate_keystrokes("down");
+        draw(cx);
+        assert_eq!(app.read_with(cx, |app, _| app.picker_cursor), Some(2));
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app
+                .selected_model
+                .as_ref()
+                .and_then(|model| model.variant.clone())),
+            Some("high".into()),
+            "Enter selects the highlighted effort"
+        );
+        assert_eq!(
+            app.read_with(cx, |app, _| app.picker),
             None,
-            "Source's menu dismissal closes the picker on Escape"
+            "selecting an effort closes the popover"
         );
 
+        let effort = cx.debug_bounds("effort-picker").expect("effort trigger");
+        cx.simulate_click(effort.center(), gpui::Modifiers::default());
+        draw(cx);
+        let root_effort = cx.debug_bounds("picker-root-effort").expect("root effort row");
+        cx.simulate_click(root_effort.center(), gpui::Modifiers::default());
+        draw(cx);
+        let default = cx
+            .debug_bounds("strength-option-0")
+            .expect("default effort row");
+        cx.simulate_click(default.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app
+                .selected_model
+                .as_ref()
+                .and_then(|model| model.variant.clone())),
+            None,
+            "Default clears the variant"
+        );
+        assert_eq!(app.read_with(cx, |app, _| app.picker), None);
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn combined_picker_escape_walks_back_and_restores_toolbar_focus(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (engine, app, cx) = combined_picker_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
         let trigger = cx.debug_bounds("model-picker").expect("model trigger");
         cx.simulate_click(trigger.center(), gpui::Modifiers::default());
         draw(cx);
-        let strength = cx
-            .debug_bounds("model-menu-strength")
-            .expect("response strength row");
-        cx.simulate_click(strength.center(), gpui::Modifiers::default());
+        let root_model = cx.debug_bounds("picker-root-model").expect("root model row");
+        cx.simulate_click(root_model.center(), gpui::Modifiers::default());
         draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.picker),
+            Some(PickerKind::Model)
+        );
+        cx.update(|window, cx| {
+            let app = app.read(cx);
+            let search = app.model_search_input.read(cx).focus_handle(cx);
+            assert!(
+                search.is_focused(window),
+                "opening the model page focuses its search field"
+            );
+        });
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.picker),
+            Some(PickerKind::Root),
+            "Escape from a subpage returns to the root menu"
+        );
+        assert!(cx.debug_bounds("picker-root-menu").is_some());
         cx.simulate_keystrokes("escape");
         draw(cx);
         assert_eq!(
             app.read_with(cx, |app, _| app.picker),
             None,
-            "Escape from the strength view closes the menu rather than going back"
+            "Escape from the root menu closes the popover"
         );
+        cx.update(|window, cx| {
+            assert!(
+                app.read(cx)
+                    .picker_anchors
+                    .handle(PickerKind::Model)
+                    .is_focused(window),
+                "closing returns focus to the model toolbar button"
+            );
+        });
 
-        let agent_trigger = cx.debug_bounds("agent-picker").expect("agent trigger");
-        cx.simulate_click(agent_trigger.center(), gpui::Modifiers::default());
+        let effort = cx.debug_bounds("effort-picker").expect("effort trigger");
+        cx.simulate_click(effort.center(), gpui::Modifiers::default());
+        draw(cx);
+        let root_effort = cx.debug_bounds("picker-root-effort").expect("root effort row");
+        cx.simulate_click(root_effort.center(), gpui::Modifiers::default());
         draw(cx);
         assert_eq!(
             app.read_with(cx, |app, _| app.picker),
-            Some(PickerKind::Agent)
+            Some(PickerKind::Strength)
         );
-        assert!(cx.debug_bounds("agent-picker-menu").is_some());
         cx.simulate_keystrokes("escape");
         draw(cx);
         assert_eq!(
             app.read_with(cx, |app, _| app.picker),
-            None,
-            "the agent menu follows the same Escape dismissal as Source"
+            Some(PickerKind::Root)
+        );
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert_eq!(app.read_with(cx, |app, _| app.picker), None);
+        cx.update(|window, cx| {
+            assert!(
+                app.read(cx)
+                    .picker_anchors
+                    .handle(PickerKind::Strength)
+                    .is_focused(window),
+                "the effort origin button regains focus"
+            );
+        });
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn combined_picker_model_page_keyboard_filters_and_selects(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (engine, app, cx) = combined_picker_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        let trigger = cx.debug_bounds("model-picker").expect("model trigger");
+        cx.simulate_click(trigger.center(), gpui::Modifiers::default());
+        draw(cx);
+        let root_model = cx.debug_bounds("picker-root-model").expect("root model row");
+        cx.simulate_click(root_model.center(), gpui::Modifiers::default());
+        draw(cx);
+
+        cx.simulate_input("pro");
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.model_search.clone()),
+            "pro",
+            "typing lands in the focused search field"
+        );
+        assert!(cx.debug_bounds("model-row-deepseek::deepseek-v4-pro").is_some());
+        assert!(
+            cx.debug_bounds("model-row-deepseek::deepseek-v4.1-flash")
+                .is_none(),
+            "typing filters the model rows"
         );
 
+        app.update(cx, |app, _| app.model_search.clear());
+        draw(cx);
+        // Sorted by provider then name: V4 Pro (0), V4.1 Flash (1, selected).
+        cx.simulate_keystrokes("up");
+        draw(cx);
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app
+                .selected_model
+                .as_ref()
+                .map(|model| model.id.clone())),
+            Some("deepseek-v4-pro".into()),
+            "arrow keys move and Enter selects"
+        );
         runtime.block_on(engine.shutdown_and_wait());
     }
 
@@ -24844,17 +28881,170 @@ mod tests {
         });
         draw(cx);
         assert!(
-            cx.debug_bounds("agent-turn-timer").is_none(),
-            "the Default shell keeps the elapsed timer in flow, not in an overlay"
+            cx.debug_bounds("agent-turn-timer").is_some(),
+            "Source keeps the busy turn timer in the agent header overlay"
         );
         assert!(
-            cx.debug_bounds("agent-panel-options-ses_timer").is_none(),
-            "the Default shell has no top-right panel-options overlay"
+            cx.debug_bounds("agent-panel-options-ses_timer").is_some(),
+            "Source keeps the panel-options control in the Default shell header"
         );
         assert!(
             cx.debug_bounds("default-conversation-root")
                 .is_some_and(|bounds| f32::from(bounds.size.width) > 600.),
             "Default gives an open conversation the workspace width"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn terminal_with_an_open_document_keeps_the_editor_column(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        let key = DocumentKey::new("scope-terminal-doc".into(), "a.txt".into());
+        app.update(cx, |app, _| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.test_workspace_directory = Some("/workspace".into());
+            app.active_id = Some("ses_terminal_doc".into());
+            app.agent_panel_open = true;
+            app.sidebar_open = true;
+            app.document_scopes
+                .insert("ses_terminal_doc".into(), "scope-terminal-doc".into());
+            app.documents.borrow_mut().open(1, key.clone(), true);
+            app.documents
+                .borrow_mut()
+                .finish_load(1, &key.rel, Some("hello\n".into()));
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("default-conversation-root").is_none(),
+            "an open document owns the workspace"
+        );
+        assert!(cx.debug_bounds("workspace-editor-column").is_some());
+        assert!(cx.debug_bounds("editor-empty-state").is_none());
+        assert!(cx.debug_bounds("workspace-terminal").is_none());
+        let agent_before = cx.debug_bounds("agent-panel-root").expect("agent panel");
+
+        app.update(cx, |app, cx| {
+            app.tray.show();
+            cx.notify();
+        });
+        draw(cx);
+        let column = cx
+            .debug_bounds("workspace-editor-column")
+            .expect("editor column");
+        let terminal = cx
+            .debug_bounds("workspace-terminal")
+            .expect("terminal under the editor");
+        let agent_after = cx.debug_bounds("agent-panel-root").expect("agent panel");
+        assert!(
+            cx.debug_bounds("default-conversation-root").is_none(),
+            "a document keeps the editor-column layout"
+        );
+        assert!(
+            (f32::from(terminal.size.width) - f32::from(column.size.width)).abs() <= 1.0,
+            "the terminal stays under the editor column"
+        );
+        assert!(
+            terminal.origin.y + terminal.size.height
+                <= column.origin.y + column.size.height + px(1.),
+            "the terminal is inside the editor column"
+        );
+        assert!(
+            terminal.origin.x + terminal.size.width <= agent_after.origin.x + px(1.),
+            "the terminal stops at the agent panel instead of spanning under it"
+        );
+        assert!(
+            (f32::from(agent_after.size.width) - f32::from(agent_before.size.width)).abs() <= 1.0,
+            "the agent panel keeps its width"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn toggling_the_terminal_twice_restores_the_conversation_tree(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.active_id = Some("ses_terminal_toggle".into());
+            app.agent_panel_open = true;
+            app.sidebar_open = true;
+        });
+        draw(cx);
+        let before = cx
+            .debug_bounds("default-conversation-root")
+            .expect("conversation-first workspace");
+        let agent_before = cx.debug_bounds("agent-panel-root").expect("agent panel");
+
+        app.update(cx, |app, cx| {
+            app.tray.show();
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("workspace-terminal").is_some());
+
+        app.update(cx, |app, cx| {
+            app.tray.close();
+            cx.notify();
+        });
+        draw(cx);
+        let after = cx
+            .debug_bounds("default-conversation-root")
+            .expect("conversation-first workspace");
+        let agent_after = cx.debug_bounds("agent-panel-root").expect("agent panel");
+        assert!(cx.debug_bounds("workspace-terminal").is_none());
+        assert!(
+            cx.debug_bounds("editor-empty-state").is_none(),
+            "the closed terminal leaves no empty editor pane behind"
+        );
+        assert!(
+            (f32::from(after.size.width) - f32::from(before.size.width)).abs() <= 0.01
+                && (f32::from(after.size.height) - f32::from(before.size.height)).abs() <= 0.01,
+            "the workspace returns to the pre-terminal tree"
+        );
+        assert!(
+            (f32::from(agent_after.size.width) - f32::from(agent_before.size.width)).abs() <= 0.01
+                && (f32::from(agent_after.size.height) - f32::from(agent_before.size.height)).abs()
+                    <= 0.01,
+            "the agent panel returns to its pre-terminal bounds"
         );
         runtime.block_on(engine.shutdown_and_wait());
     }
@@ -24888,10 +29078,11 @@ mod tests {
             app.panels
                 .open(crate::panels::PanelState::new("ses_a", "Alpha thread"))
                 .unwrap();
-            app.panels
-                .open(crate::panels::PanelState::new("ses_b", "Beta thread"))
-                .unwrap();
-            app.panels.activate("ses_a");
+            // The single panel can still switch to a hidden-but-active
+            // session; the menu lists both.
+            app.hidden_agent_anchor =
+                Some(crate::panels::PanelState::new("ses_b", "Beta thread"));
+            app.agent_panel_open = true;
             app.toggle_agent_panel_menu("ses_a", cx);
         });
         draw(cx);
@@ -24965,8 +29156,7 @@ mod tests {
             ]);
             let rows =
                 transcript_view::project(&app.blocks, false, "ses_stop", &app.transcript_ui);
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -24983,8 +29173,7 @@ mod tests {
             ]);
             let rows =
                 transcript_view::project(&app.blocks, false, "ses_stop", &app.transcript_ui);
-            app.transcript_list =
-                ListState::new(rows.len(), ListAlignment::Top, px(420.)).measure_all();
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
             app.transcript_rows = Arc::new(rows);
         });
         draw(cx);
@@ -25051,78 +29240,6 @@ mod tests {
         assert!(cx.debug_bounds("permission-button-Allow").is_some());
         assert!(cx.debug_bounds("permission-button-Always").is_some());
         assert!(cx.debug_bounds("permission-button-Deny").is_some());
-        runtime.block_on(engine.shutdown_and_wait());
-    }
-
-    #[gpui::test]
-    fn inactive_tile_todo_docks_are_independent_and_collapsible(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
-        let settings = engine.settings();
-        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
-        let engine_for_app = engine.clone();
-        let (app, cx) = cx.add_window_view(move |_, cx| {
-            VelaApp::new(engine_for_app, settings, None, pending, cx)
-        });
-        cx.simulate_resize(size(px(1200.), px(800.)));
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
-                app.clone().into_any_element()
-            });
-        };
-        app.update(cx, |app, _| {
-            app.bootstrapped = true;
-            app.loading = false;
-            app.workspace_closed = false;
-            app.active_id = Some("ses_active".into());
-            app.panels
-                .open(crate::panels::PanelState::new(
-                    "ses_active",
-                    "Active thread",
-                ))
-                .unwrap();
-            let mut waiting = crate::panels::PanelState::new("ses_waiting", "Waiting thread");
-            waiting.todos = vec![
-                TodoItem {
-                    id: "w1".into(),
-                    content: "Waiting task".into(),
-                    status: "in_progress".into(),
-                    priority: String::new(),
-                },
-                TodoItem {
-                    id: "w2".into(),
-                    content: "Later task".into(),
-                    status: "pending".into(),
-                    priority: String::new(),
-                },
-            ];
-            app.panels.open(waiting).unwrap();
-            app.panels
-                .open(crate::panels::PanelState::new("ses_other", "Other thread"))
-                .unwrap();
-            app.panels.activate("ses_active");
-        });
-        draw(cx);
-        assert!(cx.debug_bounds("panel-todo-dock-ses_waiting").is_some());
-        assert!(cx.debug_bounds("panel-todo-progress-ses_waiting").is_some());
-        assert!(cx.debug_bounds("panel-todo-list-ses_waiting").is_some());
-        assert!(
-            cx.debug_bounds("panel-todo-dock-ses_other").is_none(),
-            "a tile without todos renders no dock"
-        );
-
-        let toggle = cx
-            .debug_bounds("panel-todo-toggle-button-ses_waiting")
-            .expect("tile collapse control");
-        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert!(cx.debug_bounds("panel-todo-dock-ses_waiting").is_some());
-        assert!(cx.debug_bounds("panel-todo-list-ses_waiting").is_none());
         runtime.block_on(engine.shutdown_and_wait());
     }
 
@@ -25494,565 +29611,6 @@ mod tests {
         runtime.block_on(engine.shutdown_and_wait());
     }
 
-    #[gpui::test]
-    fn inactive_tile_renders_and_activates_its_own_permission_prompt(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
-        let settings = engine.settings();
-        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
-        let engine_for_app = engine.clone();
-        let (app, cx) = cx.add_window_view(move |_, cx| {
-            VelaApp::new(engine_for_app, settings, None, pending, cx)
-        });
-        cx.simulate_resize(size(px(1400.), px(900.)));
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
-                app.clone().into_any_element()
-            });
-        };
-        runtime.block_on(engine.shutdown_and_wait());
-        draw(cx);
-        cx.run_until_parked();
-        app.update(cx, |app, _| {
-            app.bootstrapped = true;
-            app.loading = false;
-            app.workspace_closed = false;
-            app.active_id = Some("ses_active".into());
-            app.sessions = Arc::new(vec![
-                SessionSummary {
-                    id: "ses_active".into(),
-                    title: "Active thread".into(),
-                    directory: "/workspace".into(),
-                    updated_at: 2,
-                    parent_id: None,
-                    agent: None,
-                },
-                SessionSummary {
-                    id: "ses_waiting".into(),
-                    title: "Waiting thread".into(),
-                    directory: "/workspace".into(),
-                    updated_at: 1,
-                    parent_id: None,
-                    agent: None,
-                },
-            ]);
-            app.panels
-                .open(crate::panels::PanelState::new(
-                    "ses_active",
-                    "Active thread",
-                ))
-                .unwrap();
-            let mut waiting =
-                crate::panels::PanelState::new("ses_waiting", "Waiting thread");
-            waiting.permissions.push(PermissionRequest {
-                id: "perm_waiting".into(),
-                session_id: "ses_waiting".into(),
-                action: "bash".into(),
-                resources: vec!["rm -rf build".into()],
-                message: None,
-            });
-            app.panels.open(waiting).unwrap();
-            app.panels.activate("ses_active");
-        });
-        draw(cx);
-        cx.run_until_parked();
-        assert!(
-            cx.debug_bounds("panel-permission-ses_waiting-0").is_some(),
-            "inactive tiles expose their own pending permission"
-        );
-        assert!(
-            cx.debug_bounds("panel-permission-ses_active-0").is_none(),
-            "the active tile does not borrow another panel's prompt"
-        );
-        let deny = cx
-            .debug_bounds("panel-permission-ses_waiting-button-Deny")
-            .expect("inactive permission actions are interactive");
-        cx.simulate_click(deny.center(), gpui::Modifiers::default());
-        draw(cx);
-        cx.run_until_parked();
-        assert_eq!(
-            app.read_with(cx, |app, _| app.active_id.clone()),
-            Some("ses_waiting".into()),
-            "answering a prompt brings its panel forward like Source's mouse-down focus"
-        );
-        runtime.block_on(engine.shutdown_and_wait());
-    }
-
-    #[gpui::test]
-    fn inactive_tile_composer_keeps_its_own_attachments_references_and_slash_menus(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
-        let settings = engine.settings();
-        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
-        let engine_for_app = engine.clone();
-        let (app, cx) = cx.add_window_view(move |_, cx| {
-            VelaApp::new(engine_for_app, settings, None, pending, cx)
-        });
-        cx.simulate_resize(size(px(1400.), px(900.)));
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
-                app.clone().into_any_element()
-            });
-        };
-        runtime.block_on(engine.shutdown_and_wait());
-        draw(cx);
-        cx.run_until_parked();
-        app.update(cx, |app, cx| {
-            app.ui_shell = UiShell::Classic;
-            app.bootstrapped = true;
-            app.loading = false;
-            app.workspace_closed = false;
-            app.active_id = Some("ses_active".into());
-            app.runtime_capabilities.attachments = true;
-            app.runtime_capabilities.commands = true;
-            app.command_catalog = vela_opencode::commands::builtins();
-            app.command_catalog.push(CommandOption {
-                name: "review".into(),
-                description: Some("Review a path".into()),
-                kind: vela_opencode::CommandKind::Command,
-            });
-            app.panels
-                .open(crate::panels::PanelState::new(
-                    "ses_active",
-                    "Active thread",
-                ))
-                .unwrap();
-            app.panels
-                .open(crate::panels::PanelState::new(
-                    "ses_waiting",
-                    "Waiting thread",
-                ))
-                .unwrap();
-            app.panels
-                .open(crate::panels::PanelState::new("ses_extra", "Extra thread"))
-                .unwrap();
-            app.panels.activate("ses_active");
-            app.agent_mode = true;
-            app.ensure_panel_input("ses_waiting", cx);
-            app.panels.update("ses_waiting", |panel| {
-                panel.phase = vela_core::session::SessionPhase::Busy;
-            });
-            app.panel_composers
-                .entry("ses_waiting".into())
-                .or_default()
-                .attachments
-                .push(attachments::StagedAttachment {
-                    path: std::path::PathBuf::from("/tmp/notes.txt"),
-                    name: "notes.txt".into(),
-                    mention: None,
-                });
-        });
-        draw(cx);
-        assert!(
-            cx.debug_bounds("panel-tile-options-ses_waiting").is_some(),
-            "compact Agent Mode composers expose the options toggle"
-        );
-        assert!(cx.debug_bounds("panel-tile-attach-ses_waiting").is_none());
-        assert!(
-            cx.debug_bounds("panel-tile-attach-ses_waiting").is_none(),
-            "compact prompt options stay hidden until opened"
-        );
-        assert!(cx.debug_bounds("panel-tile-model-ses_waiting").is_none());
-        let options = cx
-            .debug_bounds("panel-tile-options-ses_waiting")
-            .expect("compact composer options toggle");
-        cx.simulate_click(options.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert!(
-            cx.debug_bounds("panel-tile-attach-ses_waiting").is_some(),
-            "opening prompt options reveals the attach action"
-        );
-        assert!(cx.debug_bounds("panel-tile-model-ses_waiting").is_some());
-        assert!(cx.debug_bounds("panel-tile-agent-ses_waiting").is_some());
-        let escape = gpui::Keystroke::parse("escape").unwrap();
-        cx.update(|window, cx| {
-            app.update(cx, |app, cx| {
-                assert!(
-                    app.on_tile_composer_key(
-                        "ses_waiting",
-                        &KeyDownEvent {
-                            keystroke: escape,
-                            is_held: false,
-                            prefer_character_input: false,
-                        },
-                        window,
-                        cx,
-                    ),
-                    "Escape closes the compact prompt options"
-                );
-            });
-        });
-        draw(cx);
-        assert!(
-            cx.debug_bounds("panel-tile-attach-ses_waiting").is_none(),
-            "closing prompt options hides the attach action again"
-        );
-        assert!(
-            cx.debug_bounds("panel-attachment-ses_waiting-0").is_some(),
-            "inactive tile renders its staged attachment"
-        );
-        assert!(
-            cx.debug_bounds("panel-tile-stop-ses_waiting").is_some(),
-            "busy tile composers morph the send action into Stop"
-        );
-        let escape = gpui::Keystroke::parse("escape").unwrap();
-        cx.update(|window, cx| {
-            app.update(cx, |app, cx| {
-                app.agent_tui.menu = None;
-                app.usage_open = true;
-                assert!(
-                    app.on_tile_composer_key(
-                        "ses_waiting",
-                        &KeyDownEvent {
-                            keystroke: escape,
-                            is_held: false,
-                            prefer_character_input: false,
-                        },
-                        window,
-                        cx,
-                    ),
-                    "the tile composer key path handles usage Escape"
-                );
-                assert!(!app.usage_open);
-            });
-        });
-        let remove = cx
-            .debug_bounds("panel-remove-attachment-ses_waiting-0")
-            .expect("attachment remove action");
-        cx.simulate_click(remove.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert!(
-            cx.debug_bounds("panel-attachment-ses_waiting-0").is_none(),
-            "removing an attachment is scoped to its tile"
-        );
-
-        app.update(cx, |app, cx| {
-            let input = app
-                .panel_inputs
-                .get("ses_waiting")
-                .cloned()
-                .expect("tile input");
-            input.update(cx, |input, cx| {
-                input.set_text("@src".into(), cx);
-                let caret = input.buffer.text().len();
-                input.buffer.select(caret, caret);
-            });
-            app.update_tile_completions("ses_waiting", cx);
-        });
-        draw(cx);
-        let request = app.read_with(cx, |app, _| {
-            app.panel_composers
-                .get("ses_waiting")
-                .and_then(|state| state.reference_pending)
-                .map(|(request, _)| request)
-                .expect("tile reference request")
-        });
-        app.update(cx, |app, cx| {
-            app.on_update(
-                EngineUpdate::References {
-                    request_id: request,
-                    session_id: "ses_waiting".into(),
-                    files: vec!["src/lib.rs".into()],
-                    error: None,
-                },
-                cx,
-            );
-        });
-        draw(cx);
-        assert!(
-            cx.debug_bounds("panel-reference-menu-ses_waiting").is_some(),
-            "inactive tile renders its own reference menu"
-        );
-        let reference = cx
-            .debug_bounds("panel-reference-ses_waiting-0")
-            .expect("reference row");
-        cx.simulate_click(reference.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert_eq!(
-            app.read_with(cx, |app, cx| {
-                app.panel_inputs
-                    .get("ses_waiting")
-                    .expect("tile input")
-                    .read(cx)
-                    .buffer
-                    .text()
-                    .to_string()
-            }),
-            "@src/lib.rs"
-        );
-        assert!(
-            app.read_with(cx, |app, _| {
-                app.panel_composers
-                    .get("ses_waiting")
-                    .is_some_and(|state| state.attachments.iter().any(|attachment| {
-                        attachment
-                            .mention
-                            .as_ref()
-                            .is_some_and(|mention| mention.text == "@src/lib.rs")
-                    }))
-            }),
-            "selecting a reference stages its mention on the same tile"
-        );
-
-        app.update(cx, |app, cx| {
-            app.panels
-                .update("ses_waiting", |panel| panel.composer = "/review src".into());
-            let input = app
-                .panel_inputs
-                .get("ses_waiting")
-                .cloned()
-                .expect("tile input");
-            input.update(cx, |input, cx| {
-                input.set_text("/review src".into(), cx);
-                let caret = input.buffer.text().len();
-                input.buffer.select(caret, caret);
-            });
-            app.update_tile_completions("ses_waiting", cx);
-        });
-        draw(cx);
-        let argument = app.read_with(cx, |app, _| {
-            app.panel_composers
-                .get("ses_waiting")
-                .and_then(|state| state.slash_arg_pending)
-                .expect("tile slash argument request")
-        });
-        app.update(cx, |app, cx| {
-            app.on_update(
-                EngineUpdate::References {
-                    request_id: argument,
-                    session_id: "ses_waiting".into(),
-                    files: vec!["src/lib.rs".into()],
-                    error: None,
-                },
-                cx,
-            );
-        });
-        draw(cx);
-        assert!(
-            cx.debug_bounds("panel-slash-arguments-ses_waiting").is_some(),
-            "inactive tile renders its own slash argument menu"
-        );
-        let argument = cx
-            .debug_bounds("panel-slash-argument-ses_waiting-0")
-            .expect("slash argument row");
-        cx.simulate_click(argument.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert_eq!(
-            app.read_with(cx, |app, cx| {
-                app.panel_inputs
-                    .get("ses_waiting")
-                    .expect("tile input")
-                    .read(cx)
-                    .buffer
-                    .text()
-                    .to_string()
-            }),
-            "/review src/lib.rs "
-        );
-
-        app.update(cx, |app, cx| {
-            app.panels
-                .update("ses_waiting", |panel| panel.composer = "/co".into());
-            let input = app
-                .panel_inputs
-                .get("ses_waiting")
-                .cloned()
-                .expect("tile input");
-            input.update(cx, |input, cx| {
-                input.set_text("/co".into(), cx);
-                let caret = input.buffer.text().len();
-                input.buffer.select(caret, caret);
-            });
-            app.update_tile_completions("ses_waiting", cx);
-        });
-        draw(cx);
-        assert!(
-            cx.debug_bounds("panel-slash-menu-ses_waiting").is_some(),
-            "inactive tile renders its own slash menu"
-        );
-        let slash = cx
-            .debug_bounds("panel-slash-ses_waiting-compact")
-            .expect("slash command row");
-        cx.simulate_click(slash.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert_eq!(
-            app.read_with(cx, |app, cx| {
-                app.panel_inputs
-                    .get("ses_waiting")
-                    .expect("tile input")
-                    .read(cx)
-                    .buffer
-                    .text()
-                    .to_string()
-            }),
-            "",
-            "choosing a slash command submits and clears the tile composer"
-        );
-        app.update(cx, |app, _| {
-            app.panels.update("ses_waiting", |panel| {
-                panel.composer_options_open = true;
-            });
-        });
-        draw(cx);
-        app.update(cx, |app, _| app.agent_mode = false);
-        draw(cx);
-        assert!(
-            app.read_with(cx, |app, _| {
-                app.panels
-                    .entries()
-                    .iter()
-                    .all(|panel| !panel.composer_options_open)
-            }),
-            "leaving compact mode resets tile prompt options"
-        );
-        app.update(cx, |app, _| {
-            app.panels.update("ses_waiting", |panel| {
-                panel.composer_options_open = true;
-            });
-        });
-        draw(cx);
-        app.update(cx, |app, _| app.agent_mode = true);
-        draw(cx);
-        assert!(
-            app.read_with(cx, |app, _| {
-                app.panels
-                    .entries()
-                    .iter()
-                    .all(|panel| !panel.composer_options_open)
-            }),
-            "entering compact mode resets tile prompt options"
-        );
-
-        runtime.block_on(engine.shutdown_and_wait());
-    }
-
-    #[gpui::test]
-    fn inactive_tile_exec_rows_expand_without_stealing_focus(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
-        let settings = engine.settings();
-        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
-        let engine_for_app = engine.clone();
-        let (app, cx) = cx.add_window_view(move |_, cx| {
-            VelaApp::new(engine_for_app, settings, None, pending, cx)
-        });
-        cx.simulate_resize(size(px(1200.), px(800.)));
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
-                app.clone().into_any_element()
-            });
-        };
-        let tool = Block {
-            id: "tool-waiting".into(),
-            message_id: "assistant-tile".into(),
-            part_id: "tool-waiting".into(),
-            kind: BlockKind::Tool,
-            text: r#"{"command":"printf hi"}"#.into(),
-            detail: "bash".into(),
-            output: "hello".into(),
-            status: ToolStatus::Success,
-            streaming: false,
-            agent: None,
-            model: None,
-            created_at: 1000,
-            completed_at: Some(2000),
-            child_session_id: None,
-            files: Vec::new(),
-            sub_calls: Vec::new(),
-            attachments: Vec::new(),
-            progress: Arc::from(""),
-            interrupted: false,
-        };
-        app.update(cx, |app, _| {
-            app.bootstrapped = true;
-            app.loading = false;
-            app.workspace_closed = false;
-            app.active_id = Some("ses_active".into());
-            app.panels
-                .open(crate::panels::PanelState::new(
-                    "ses_active",
-                    "Active thread",
-                ))
-                .unwrap();
-            let mut waiting =
-                crate::panels::PanelState::new("ses_waiting", "Waiting thread");
-            waiting.blocks = Arc::new(vec![tool.clone()]);
-            app.panels.open(waiting).unwrap();
-            let mut other = crate::panels::PanelState::new("ses_other", "Other thread");
-            other.blocks = Arc::new(vec![tool]);
-            app.panels.open(other).unwrap();
-            app.panels
-                .open(crate::panels::PanelState::new("ses_empty", "Empty thread"))
-                .unwrap();
-            app.panels.activate("ses_active");
-        });
-        draw(cx);
-        cx.run_until_parked();
-        assert!(
-            cx.debug_bounds("panel-column-ses_waiting").is_some(),
-            "tiles use Source's centred transcript column"
-        );
-        assert!(
-            cx.debug_bounds("panel-empty-ses_empty").is_some(),
-            "an empty tile renders VelaTranscript's empty state"
-        );
-        let work = cx.debug_bounds("conversation-row:ses_waiting:trace-line:activity:tool-waiting")
-            .expect("routine tool work is summarized in its own panel");
-        cx.simulate_click(work.center(), gpui::Modifiers::default());
-        draw(cx);
-        let head = cx.debug_bounds("conversation-row:ses_waiting:activity:tool-waiting")
-            .expect("explicit disclosure reveals the tool");
-        assert!(cx.debug_bounds("tool-output-region").is_none());
-        cx.simulate_click(head.origin + point(px(46.), px(15.)), gpui::Modifiers::default());
-        draw(cx);
-        assert!(cx.debug_bounds("tool-output-region").is_some(), "tool output expands");
-        app.update(cx, |app, _| {
-            assert!(app.ui_for_mut("ses_waiting").unwrap().tool_open.contains("ses_waiting:tool-waiting"));
-            assert!(!app.ui_for_mut("ses_other").unwrap().tool_open.contains("ses_other:tool-waiting"));
-        });
-        assert_eq!(
-            app.read_with(cx, |app, _| app.active_id.clone()),
-            Some("ses_active".into()),
-            "expanding a tile payload does not steal focus"
-        );
-        app.update(cx, |app, _| {
-            app.panels.update("ses_waiting", |panel| panel.stick = false);
-        });
-        draw(cx);
-        let jump = cx
-            .debug_bounds("panel-to-bottom-ses_waiting")
-            .expect("tile scroll-to-bottom control");
-        cx.simulate_click(jump.center(), gpui::Modifiers::default());
-        draw(cx);
-        assert!(cx.debug_bounds("panel-to-bottom-ses_waiting").is_none());
-        assert!(
-            app.read_with(cx, |app, _| {
-                app.panels
-                    .entries()
-                    .iter()
-                    .find(|panel| panel.session == "ses_waiting")
-                    .is_some_and(|panel| panel.stick)
-            }),
-            "jumping to the bottom re-enables tail following"
-        );
-        runtime.block_on(engine.shutdown_and_wait());
-    }
-
     #[test]
     fn finder_urls_become_absolute_paths_without_losing_unicode_or_spaces() {
         let paths = launch_paths_from_urls(vec![
@@ -26127,6 +29685,107 @@ mod tests {
         runtime.block_on(engine.shutdown_and_wait());
     }
 
+    /// Paired 1280x800 ground truth (archived Electron, Codex/Daybreak light):
+    /// rail 50, sidebar block 50..280 (229px pane + 1px right border at 279),
+    /// workspace 280..1280, Changes 280..945 (the reference gives the review a
+    /// 10px gutter before the 325px agent column at 955..1280).
+    #[gpui::test]
+    fn default_shell_geometry_matches_reference_at_1280(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1280.), px(800.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1280.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, cx| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.connection = ConnectionState::Ready;
+            app.sidebar_open = true;
+            app.agent_panel_open = true;
+            app.settings_open = false;
+            app.agent_mode = false;
+            app.ui_shell = UiShell::Default;
+            app.changes_open = true;
+            app.active_id = Some("ses_geo".into());
+            app.document_scopes
+                .insert("ses_geo".into(), "ws_geo".into());
+            app.test_workspace_directory = Some("/private/tmp".into());
+            app.panels
+                .open(crate::panels::PanelState::new("ses_geo", "Geo"))
+                .unwrap();
+            app.sessions = Arc::new(vec![SessionSummary {
+                id: "ses_geo".into(),
+                title: "Geo".into(),
+                directory: "/private/tmp".into(),
+                updated_at: 1,
+                parent_id: None,
+                agent: None,
+                runtime: vela_core::runtime::RuntimeId::OpenCode,
+            }]);
+            app.refresh_session_filter();
+            app.ensure_changes_view(cx);
+        });
+        draw(cx);
+
+        let near = |actual: f32, expected: f32, label: &str| {
+            assert!(
+                (actual - expected).abs() <= 0.01,
+                "{label}: expected {expected}, got {actual}"
+            );
+        };
+        let rail = cx.debug_bounds("activity-rail").expect("activity rail");
+        near(f32::from(rail.left()), 0., "rail left");
+        near(f32::from(rail.size.width), 50., "rail width");
+        let sidebar = cx.debug_bounds("sidebar-root").expect("sidebar");
+        near(f32::from(sidebar.left()), 51., "sidebar content left");
+        near(f32::from(sidebar.size.width), 229., "sidebar pane width");
+        near(f32::from(sidebar.right()), 280., "sidebar block right");
+        // The reference's measured 279 is the pane's 1px right border, which
+        // sits inside the block at 50..280.
+        near(
+            f32::from(sidebar.right() - px(1.)),
+            279.,
+            "sidebar right border",
+        );
+        let changes = cx.debug_bounds("changes-page").expect("changes page");
+        near(f32::from(changes.left()), 280., "changes left");
+        near(f32::from(changes.right()), 945., "changes right");
+        near(f32::from(changes.size.width), 665., "changes width");
+        let agent = cx
+            .debug_bounds("agent-panel-root")
+            .expect("agent panel");
+        near(f32::from(agent.left()), 955., "agent left");
+        near(f32::from(agent.size.width), 325., "agent width");
+        near(f32::from(agent.right()), 1280., "agent right");
+        near(
+            f32::from(agent.left() - changes.right()),
+            10.,
+            "changes/agent gutter",
+        );
+        assert_eq!(
+            app.read_with(cx, |app, _| app.sidebar_width),
+            SIDEBAR_MIN_WIDTH,
+            "the first open panel shrinks the sidebar to Source's minimum"
+        );
+        let tool = cx.debug_bounds("rail-eae1").expect("changes rail tool");
+        near(f32::from(tool.size.width), 36., "rail tool width");
+        near(f32::from(tool.center().x), 25., "rail tool centre");
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
     #[gpui::test]
     fn session_title_inset_matches_source(cx: &mut gpui::TestAppContext) {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -26163,6 +29822,7 @@ mod tests {
                 updated_at: 1,
                 parent_id: None,
                 agent: None,
+                runtime: vela_core::runtime::RuntimeId::OpenCode,
             }]);
             app.refresh_session_filter();
         });
@@ -26306,6 +29966,7 @@ mod tests {
                 updated_at: 1,
                 parent_id: None,
                 agent: None,
+                runtime: vela_core::runtime::RuntimeId::OpenCode,
             }]);
             app.refresh_session_filter();
         });
@@ -26356,6 +30017,7 @@ mod tests {
                     updated_at: 2,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
                 SessionSummary {
                     id: "ses_b".into(),
@@ -26364,6 +30026,7 @@ mod tests {
                     updated_at: 1,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
             ]);
             app.refresh_session_filter();
@@ -26602,6 +30265,7 @@ mod tests {
                     updated_at: 2,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
                 SessionSummary {
                     id: "ses_b".into(),
@@ -26610,6 +30274,7 @@ mod tests {
                     updated_at: 1,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
             ]);
             app.panels
@@ -26654,6 +30319,7 @@ mod tests {
                     updated_at: 2,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
                 SessionSummary {
                     id: "ses_b".into(),
@@ -26662,6 +30328,7 @@ mod tests {
                     updated_at: 1,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
                 SessionSummary {
                     id: "ses_c".into(),
@@ -26670,6 +30337,7 @@ mod tests {
                     updated_at: 0,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
             ]);
             app.panels
@@ -26813,6 +30481,7 @@ mod tests {
                 updated_at: 1,
                 parent_id: None,
                 agent: None,
+                runtime: vela_core::runtime::RuntimeId::OpenCode,
             }]);
             app.refresh_session_filter();
             app.open_session("ses_scratch".into(), cx);
@@ -26861,6 +30530,7 @@ mod tests {
                     updated_at: 2,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
                 SessionSummary {
                     id: "ses_other".into(),
@@ -26869,6 +30539,7 @@ mod tests {
                     updated_at: 1,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
             ]);
             app.refresh_session_filter();
@@ -26906,6 +30577,7 @@ mod tests {
                         updated_at: index,
                         parent_id: None,
                         agent: None,
+                        runtime: vela_core::runtime::RuntimeId::OpenCode,
                     })
                     .collect(),
             );
@@ -26949,6 +30621,7 @@ mod tests {
                 updated_at: 1,
                 parent_id: None,
                 agent: None,
+                runtime: vela_core::runtime::RuntimeId::OpenCode,
             }]);
             app.settings.workspaces = vec![vela_engine::migration::WorkspaceBookmark {
                 directory: "/project".into(),
@@ -27007,6 +30680,7 @@ mod tests {
                 updated_at: 1,
                 parent_id: None,
                 agent: None,
+                runtime: vela_core::runtime::RuntimeId::OpenCode,
             }]);
             app.settings.workspaces = vec![vela_engine::migration::WorkspaceBookmark {
                 directory: "/project".into(),
@@ -27092,6 +30766,7 @@ mod tests {
                     updated_at: 2,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
                 SessionSummary {
                     id: "ses_two".into(),
@@ -27100,6 +30775,7 @@ mod tests {
                     updated_at: 1,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
             ]);
             app.settings.workspaces = vec![vela_engine::migration::WorkspaceBookmark {
@@ -27182,6 +30858,7 @@ mod tests {
                     updated_at: 2,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
                 SessionSummary {
                     id: "ses_keep".into(),
@@ -27190,6 +30867,7 @@ mod tests {
                     updated_at: 1,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
             ]);
             app.refresh_session_filter();
@@ -27226,6 +30904,7 @@ mod tests {
                 updated_at: 1,
                 parent_id: None,
                 agent: None,
+                runtime: vela_core::runtime::RuntimeId::OpenCode,
             }]);
             app.settings.workspaces = vec![vela_engine::migration::WorkspaceBookmark {
                 directory: "/project".into(),
@@ -27304,6 +30983,7 @@ mod tests {
                     updated_at: 3,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
                 SessionSummary {
                     id: "ses_project".into(),
@@ -27312,6 +30992,7 @@ mod tests {
                     updated_at: 2,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
                 SessionSummary {
                     id: "ses_recent".into(),
@@ -27320,6 +31001,7 @@ mod tests {
                     updated_at: 1,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
             ]);
             app.settings.pinned_sessions.insert("ses_pinned".into());
@@ -27401,6 +31083,7 @@ mod tests {
                 updated_at: 2,
                 parent_id: None,
                 agent: None,
+                runtime: vela_core::runtime::RuntimeId::OpenCode,
             }]);
             app.bootstrapped = true;
             app.loading = false;
@@ -27459,6 +31142,7 @@ mod tests {
                     updated_at: 2,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
                 SessionSummary {
                     id: "ses_b".into(),
@@ -27467,6 +31151,7 @@ mod tests {
                     updated_at: 1,
                     parent_id: None,
                     agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
                 },
             ]);
             app.bootstrapped = true;
@@ -27565,6 +31250,7 @@ mod tests {
                 updated_at: 1,
                 parent_id: None,
                 agent: None,
+                runtime: vela_core::runtime::RuntimeId::OpenCode,
             }]);
             app.refresh_session_filter();
             app.open_session("ses_open".into(), cx);
@@ -27660,75 +31346,6 @@ mod tests {
         );
         runtime.block_on(engine.shutdown_and_wait());
     }
-    #[gpui::test]
-    fn shared_transcript_retains_disclosures_and_reading_intent_across_activation(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let (app, cx) = agent_tui_test_app(cx, &runtime);
-        let engine = app.read_with(cx, |app, _| app.engine.clone());
-        runtime.block_on(engine.shutdown_and_wait());
-        cx.run_until_parked();
-        let tool = Block {
-            id: "same-tool".into(), message_id: "message".into(), part_id: "same-tool".into(),
-            kind: BlockKind::Tool, text: r#"{"command":"echo retained"}"#.into(),
-            detail: "bash".into(), output: "retained output".into(), status: ToolStatus::Success,
-            streaming: false, agent: None, model: None, created_at: 1, completed_at: Some(2),
-            child_session_id: None, files: Vec::new(), sub_calls: Vec::new(), attachments: Vec::new(),
-            progress: "".into(), interrupted: false,
-        };
-        app.update(cx, |app, cx| {
-            app.bootstrapped = true;
-            app.loading = false;
-            app.workspace_closed = false;
-            for id in ["retained-a", "retained-b"] {
-                let mut panel = crate::panels::PanelState::new(id, id);
-                let mut blocks = vec![tool.clone()];
-                blocks.extend((0..30).map(|index| Block {
-                    id: format!("history-{index}#0").into(),
-                    message_id: format!("history-{index}").into(),
-                    part_id: format!("history-{index}").into(),
-                    kind: BlockKind::User,
-                    text: "Previous prompt".into(),
-                    ..tool.clone()
-                }));
-                panel.blocks = Arc::new(blocks);
-                app.panels.open(panel).unwrap();
-            }
-            app.open_session("retained-a".into(), cx);
-            app.transcript_ui.tool_open.insert("retained-a:same-tool".into());
-            app.stop_conversation_follow("retained-a");
-            app.rebuild_conversation_rows("retained-a", cx);
-            app.open_session("retained-b".into(), cx);
-            assert!(!app.transcript_ui.tool_open.contains("retained-b:same-tool"));
-            assert!(app.panel_transcripts["retained-a"].ui.tool_open.contains("retained-a:same-tool"));
-            assert!(!app.panels.entries().iter().find(|p| p.session == "retained-a").unwrap().stick);
-            app.panel_tile_lists["retained-a"].scroll_to(ListOffset { item_ix: 8, offset_in_item: px(3.) });
-            // A new payload revision in the inactive panel must retain manual disclosure/follow.
-            app.panels.update("retained-a", |panel| {
-                let mut blocks = (*panel.blocks).clone();
-                blocks[0].output = "new output arrived while reading".into();
-                panel.blocks = Arc::new(blocks);
-                panel.phase = SessionPhase::Busy;
-            });
-            let panel = app.panels.entries().iter().find(|p| p.session == "retained-a").unwrap().clone();
-            app.prepare_panel_conversation(&panel);
-            assert!(app.panel_transcripts["retained-a"].ui.tool_open.contains("retained-a:same-tool"));
-            assert!(!app.panel_tile_lists["retained-a"].is_following_tail());
-            assert_eq!(app.active_id.as_deref(), Some("retained-b"));
-            app.open_session("retained-a".into(), cx);
-            assert!(app.transcript_ui.tool_open.contains("retained-a:same-tool"));
-            assert!(!app.stick, "activation preserves the reader's follow choice");
-            assert_eq!(app.transcript_list.logical_scroll_top().item_ix, 8,
-                "reactivation must use the retained list position rather than the older saved offset");
-            assert_eq!(app.blocks[0].output.as_ref(), "new output arrived while reading");
-            // Explicit teardown removes retained presentation, never recreates it.
-            app.forget_panel_widgets("retained-b");
-            app.panels.close("retained-b");
-            assert!(app.ui_for_mut("retained-b").is_none());
-        });
-    }
-
     #[gpui::test]
     fn prompt_navigation_scrolls_to_the_requested_prompt(cx: &mut gpui::TestAppContext) {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -27833,7 +31450,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn submitted_turn_waits_for_canonical_user_and_preserves_short_reply_anchor(
+    fn submitted_turn_waits_for_canonical_user_and_keeps_prompt_visible_during_long_reply(
         cx: &mut gpui::TestAppContext,
     ) {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -27895,6 +31512,11 @@ mod tests {
             "canonical user should anchor near the viewport top: {anchored:?} {viewport:?}");
         app.update(cx, |app, cx| {
             let mut blocks = (*app.blocks).clone();
+            let mut tool = user("read", "{}", arrived + 1);
+            tool.kind = BlockKind::Tool;
+            tool.detail = "read".into();
+            tool.status = ToolStatus::Success;
+            blocks.push(tool);
             let mut answer = user("answer", "short streaming reply", arrived + 1);
             answer.kind = BlockKind::Assistant; answer.streaming = true; answer.completed_at = None;
             blocks.push(answer); app.blocks = Arc::new(blocks);
@@ -27915,10 +31537,11 @@ mod tests {
             app.rebuild_conversation_rows("anchor-session", cx);
         });
         draw(cx);
+        assert_eq!(cx.debug_bounds("conversation-row:anchor-session:user:canonical").unwrap().top(), anchored.top(),
+            "the first viewport of a long answer still starts with the submitted prompt");
         app.read_with(cx, |app, _| {
-            assert!(app.transcript_list.is_following_tail());
-            assert!(crate::scroll::list_distance_from_bottom(&app.transcript_list, app.focused_transcript_padding()) <= px(1.));
-            assert!(app.transcript_list.logical_scroll_top().item_ix > 30);
+            assert!(!app.transcript_list.is_following_tail());
+            assert!(crate::scroll::list_distance_from_bottom(&app.transcript_list, app.focused_transcript_padding()) > px(24.));
         });
         cx.simulate_event(gpui::ScrollWheelEvent {
             position: viewport.center(),
@@ -27940,6 +31563,2360 @@ mod tests {
             let offset = app.transcript_list.logical_scroll_top();
             assert_eq!((offset.item_ix, offset.offset_in_item), (reading.item_ix, reading.offset_in_item));
         });
+    }
+
+    fn tangent_test_block(
+        id: &str,
+        message: &str,
+        kind: BlockKind,
+        text: &str,
+        streaming: bool,
+    ) -> Block {
+        Block {
+            id: id.into(),
+            message_id: message.into(),
+            part_id: id.into(),
+            kind,
+            text: text.into(),
+            detail: String::new().into(),
+            output: String::new().into(),
+            status: ToolStatus::None,
+            streaming,
+            agent: None,
+            model: None,
+            created_at: 1000,
+            completed_at: (!streaming).then_some(2000),
+            child_session_id: None,
+            files: Vec::new(),
+            sub_calls: Vec::new(),
+            attachments: Vec::new(),
+            progress: Arc::from(""),
+            interrupted: false,
+        }
+    }
+
+    fn tangent_test_app<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        runtime: &tokio::runtime::Runtime,
+    ) -> (gpui::Entity<VelaApp>, &'a mut gpui::VisualTestContext, Engine) {
+        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let app_engine = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(app_engine, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        (app, cx, engine)
+    }
+
+    fn seed_tangent_conversation(app: &mut VelaApp, cx: &mut Context<VelaApp>) {
+        app.bootstrapped = true;
+        app.loading = false;
+        app.workspace_closed = false;
+        app.active_id = Some("ses_tan".into());
+        app.phase = SessionPhase::Idle;
+        app.blocks = Arc::new(vec![
+            tangent_test_block("u1", "u1", BlockKind::User, "First prompt", false),
+            tangent_test_block("a1", "m1", BlockKind::Assistant, "First answer", false),
+            tangent_test_block("u2", "u2", BlockKind::User, "Second prompt", false),
+            tangent_test_block("a2", "m2", BlockKind::Assistant, "Second answer", false),
+        ]);
+        app.rebuild_conversation_rows("ses_tan", cx);
+    }
+
+    fn seed_open_tangent(app: &mut VelaApp, cx: &mut Context<VelaApp>) {
+        seed_tangent_conversation(app, cx);
+        app.blocks = Arc::new(vec![
+            tangent_test_block("u1", "u1", BlockKind::User, "First prompt", false),
+            tangent_test_block("a1", "m1", BlockKind::Assistant, "First answer", false),
+            tangent_test_block("tu", "tu", BlockKind::User, "Side prompt", false),
+            tangent_test_block("ta", "m2", BlockKind::Assistant, "Side answer", false),
+        ]);
+        app.tangent_boundaries.insert(
+            "ses_tan".into(),
+            vela_engine::TangentBoundary {
+                session_id: "ses_tan".into(),
+                boundary_message_id: "m1".into(),
+                started_at: 1,
+                files: false,
+            },
+        );
+        app.open_tangent_sheet("ses_tan");
+        app.rebuild_conversation_rows("ses_tan", cx);
+    }
+
+    #[gpui::test]
+    fn message_menu_opens_with_copy_save_and_tangent(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx, engine) = tangent_test_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, seed_tangent_conversation);
+        draw(cx);
+        let answer = cx
+            .debug_bounds("conversation-row:ses_tan:text:a1")
+            .expect("answer body");
+        cx.simulate_mouse_move(answer.center(), None, gpui::Modifiers::default());
+        draw(cx);
+        let actions = cx
+            .debug_bounds("message-actions:ses_tan:m1")
+            .expect("message actions");
+        cx.simulate_click(actions.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("message-menu").is_some());
+        assert!(cx.debug_bounds("message-menu-copy").is_some());
+        assert!(cx.debug_bounds("message-menu-save").is_some());
+        assert!(cx.debug_bounds("message-menu-tangent").is_some());
+        let copy = cx.debug_bounds("message-menu-copy").expect("Copy item");
+        cx.simulate_click(copy.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some("First answer"),
+            "Copy still copies the message"
+        );
+        // Reopen and exercise Save through the platform save panel.
+        app.update(cx, |app, _| app.message_menu = None);
+        draw(cx);
+        cx.simulate_click(actions.center(), gpui::Modifiers::default());
+        draw(cx);
+        let save = cx.debug_bounds("message-menu-save").expect("Save item");
+        cx.simulate_click(save.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.did_prompt_for_new_path(), "Save opens a save panel");
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn tangent_branch_uses_the_last_completed_assistant_boundary(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx, engine) = tangent_test_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, cx| {
+            seed_tangent_conversation(app, cx);
+            app.blocks = Arc::new(vec![
+                tangent_test_block("u1", "u1", BlockKind::User, "First prompt", false),
+                tangent_test_block("a1", "m1", BlockKind::Assistant, "First answer", false),
+                tangent_test_block("u2", "u2", BlockKind::User, "Second prompt", false),
+                tangent_test_block("a2", "m2", BlockKind::Assistant, "Second answer", false),
+                tangent_test_block("u3", "u3", BlockKind::User, "Detour from here", false),
+            ]);
+            app.rebuild_conversation_rows("ses_tan", cx);
+        });
+        draw(cx);
+        let actions = cx
+            .debug_bounds("message-actions:ses_tan:u3")
+            .expect("user message actions");
+        cx.simulate_click(actions.center(), gpui::Modifiers::default());
+        draw(cx);
+        let tangent = cx
+            .debug_bounds("message-menu-tangent")
+            .expect("tangent item enabled");
+        cx.simulate_click(tangent.center(), gpui::Modifiers::default());
+        draw(cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.tangent_begin_requests.values().next(),
+                Some(&("ses_tan".to_owned(), "m2".to_owned())),
+                "the boundary is the last completed assistant message"
+            );
+            assert!(app.tangent_open);
+        });
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn tangent_filters_the_main_transcript_and_keeps_its_own_rows(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx, engine) = tangent_test_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, seed_open_tangent);
+        draw(cx);
+        app.read_with(cx, |app, _| {
+            let main: Vec<String> = app.transcript_rows.iter().map(|row| row.id.to_string()).collect();
+            assert!(main.iter().all(|id| !id.contains("ta") && !id.contains(":tu")));
+            let tangent: Vec<String> = app.tangent_rows.iter().map(|row| row.id.to_string()).collect();
+            assert!(tangent.iter().any(|id| id.contains("text:ta")));
+            assert!(tangent.iter().any(|id| id.contains("user:tu")));
+        });
+        assert!(cx.debug_bounds("tangent-sheet").is_some());
+        assert!(cx.debug_bounds("tangent-excerpt").is_some());
+        assert!(
+            cx.debug_bounds("prompt-tick-1").is_none(),
+            "filtered tangent prompts must not leave a main-rail tick"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn tangent_composer_sends_to_the_same_session(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx, engine) = tangent_test_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, cx| {
+            seed_open_tangent(app, cx);
+            app.tangent_composer = "Side question".into();
+            app.tangent_input
+                .update(cx, |input, cx| input.set_text("Side question".into(), cx));
+        });
+        draw(cx);
+        let send = cx.debug_bounds("tangent-send").expect("tangent send");
+        cx.simulate_click(send.center(), gpui::Modifiers::default());
+        draw(cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.tangent_sent,
+                vec![("ses_tan".to_owned(), "Side question".to_owned())],
+                "the tangent prompt targets the parent session"
+            );
+            assert!(app.transcript_rows.iter().all(|row| !row.id.contains("text:ta")));
+        });
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn idle_end_reverts_and_restores_the_main_transcript(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx, engine) = tangent_test_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, seed_open_tangent);
+        draw(cx);
+        let end = cx.debug_bounds("tangent-end").expect("End tangent");
+        cx.simulate_click(end.center(), gpui::Modifiers::default());
+        draw(cx);
+        let request = app.read_with(cx, |app, _| {
+            let (_, files) = app.tangent_end_calls.last().expect("end call");
+            assert!(!files, "tangent end keeps the working tree");
+            *app.tangent_end_requests.keys().next().expect("end request")
+        });
+        app.update(cx, |app, cx| {
+            app.on_update(
+                EngineUpdate::TangentFinished {
+                    request_id: request,
+                    session_id: "ses_tan".into(),
+                    error: None,
+                },
+                cx,
+            );
+        });
+        draw(cx);
+        app.read_with(cx, |app, _| {
+            assert!(!app.tangent_open);
+            assert!(!app.tangent_boundaries.contains_key("ses_tan"));
+            assert!(app.transcript_rows.iter().all(|row| !row.id.contains("ta")
+                && !row.id.contains(":tu")));
+        });
+        assert!(cx.debug_bounds("tangent-sheet").is_none());
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn opening_a_session_with_a_persisted_boundary_shows_the_tangent(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx, engine) = tangent_test_app(cx, &runtime);
+        app.update(cx, |app, cx| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.active_id = None;
+            app.tangent_boundaries.insert(
+                "ses_tan".into(),
+                vela_engine::TangentBoundary {
+                    session_id: "ses_tan".into(),
+                    boundary_message_id: "m1".into(),
+                    started_at: 1,
+                    files: false,
+                },
+            );
+            app.open_session("ses_tan".into(), cx);
+            assert!(app.tangent_open, "a persisted boundary reopens its sheet");
+            assert_eq!(app.tangent_session.as_deref(), Some("ses_tan"));
+        });
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn busy_end_is_disabled_and_a_failed_end_keeps_the_sheet(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx, engine) = tangent_test_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, cx| {
+            seed_open_tangent(app, cx);
+            app.phase = SessionPhase::Busy;
+        });
+        draw(cx);
+        let end = cx.debug_bounds("tangent-end").expect("disabled End tangent");
+        cx.simulate_click(end.center(), gpui::Modifiers::default());
+        draw(cx);
+        app.read_with(cx, |app, _| {
+            assert!(app.tangent_end_calls.is_empty(), "busy End must not fire");
+        });
+        app.update(cx, |app, cx| {
+            app.phase = SessionPhase::Idle;
+            cx.notify();
+        });
+        draw(cx);
+        let end = cx.debug_bounds("tangent-end").expect("End tangent");
+        cx.simulate_click(end.center(), gpui::Modifiers::default());
+        draw(cx);
+        let request = app.read_with(cx, |app, _| *app.tangent_end_requests.keys().next().unwrap());
+        app.update(cx, |app, cx| {
+            app.on_update(
+                EngineUpdate::TangentFinished {
+                    request_id: request,
+                    session_id: "ses_tan".into(),
+                    error: Some("revert failed".into()),
+                },
+                cx,
+            );
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("tangent-sheet").is_some(), "the sheet stays open");
+        assert!(cx.debug_bounds("tangent-error").is_some(), "the error is shown");
+        app.read_with(cx, |app, _| assert!(app.tangent_boundaries.contains_key("ses_tan")));
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    struct AuroraThemeGuard;
+    impl Drop for AuroraThemeGuard {
+        fn drop(&mut self) {
+            theme::set_appearance("daybreak");
+            theme::set_shell(vela_core::appearance::Shell::Codex);
+        }
+    }
+
+    fn enter_aurora(app: &mut VelaApp) {
+        app.settings.appearance = "midnight".into();
+        theme::set_appearance("midnight");
+        app.settings.shell = "aurora".into();
+        theme::set_shell(vela_core::appearance::Shell::Aurora);
+        app.ui_shell = UiShell::Aurora;
+        app.traffic_shell = Some(UiShell::Aurora);
+        app.bootstrapped = true;
+        app.loading = false;
+        app.workspace_closed = false;
+        app.connection = ConnectionState::Ready;
+        app.settings_open = false;
+        app.agent_mode = false;
+        app.agent_panel_open = true;
+        app.sidebar_open = true;
+        app.sidebar_tab = SidebarTab::Sessions;
+        app.session_projects_open = true;
+        app.active_id = None;
+        app.blocks = Arc::new(Vec::new());
+        app.sessions = Arc::new(Vec::new());
+        app.settings.workspaces = Vec::new();
+        app.refresh_session_filter();
+    }
+
+    fn assert_near(actual: f32, expected: f32, label: &str) {
+        assert!(
+            (actual - expected).abs() <= 1.0,
+            "{label}: expected {expected}±1, got {actual}"
+        );
+    }
+
+    fn f32_bounds(bounds: gpui::Bounds<gpui::Pixels>) -> (f32, f32, f32, f32) {
+        (
+            f32::from(bounds.left()),
+            f32::from(bounds.top()),
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+        )
+    }
+
+    #[gpui::test]
+    fn aurora_shell_geometry_matches_the_reference_at_1155x775(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        app.update(cx, |app, _| enter_aurora(app));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |app, _| app.connection = ConnectionState::Ready);
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+
+        let theme = Theme::default();
+        assert_eq!(theme.shell, vela_core::appearance::Shell::Aurora);
+        assert_eq!(theme.aurora.panel, crate::theme::color("#1d1d1d"));
+        assert_eq!(theme.aurora.sidebar, crate::theme::color("#242424"));
+        assert!(
+            cx.debug_bounds("aurora-backdrop").is_none(),
+            "the old gradient backdrop must be gone"
+        );
+
+        // Edge to edge: the shell, sidebar and conversation all start at (0,0)
+        // and end at the window bounds.
+        let panel = cx.debug_bounds("aurora-panel").expect("shell surface");
+        let (left, top, width, height) = f32_bounds(panel);
+        assert_near(left, 0.0, "panel left");
+        assert_near(top, 0.0, "panel top");
+        assert_near(width, 1155.0, "panel width");
+        assert_near(height, 775.0, "panel height");
+        assert_near(left + width, 1155.0, "panel right");
+        assert_near(top + height, 775.0, "panel bottom");
+
+        let sidebar = cx
+            .debug_bounds("aurora-sidebar")
+            .expect("sidebar surface");
+        let (sleft, stop, swidth, sheight) = f32_bounds(sidebar);
+        assert_near(sleft, 0.0, "sidebar left");
+        assert_near(stop, 0.0, "sidebar top");
+        assert_near(swidth, 226.0, "sidebar width");
+        assert_near(sheight, 775.0, "sidebar height");
+
+        let search = cx.debug_bounds("aurora-search").expect("search field");
+        let (xleft, ytop, sw, sh) = f32_bounds(search);
+        assert_near(xleft, 8.0, "search left");
+        assert_near(ytop, 45.0, "search top");
+        assert_near(sw, 210.0, "search width");
+        assert_near(sh, 23.0, "search height");
+        assert_near(ytop + sh, 68.0, "search bottom");
+
+        let conversation = cx.debug_bounds("aurora-main").expect("conversation");
+        let (vleft, _, vwidth, vheight) = f32_bounds(conversation);
+        assert_near(vleft, 226.0, "conversation left");
+        assert_near(vwidth, 929.0, "conversation width");
+        assert_near(vheight, 775.0, "conversation height");
+
+        let composer = cx
+            .debug_bounds("aurora-composer-card")
+            .expect("composer card");
+        let (cleft, ctop, cwidth, cheight) = f32_bounds(composer);
+        assert_near(cwidth, 641.0, "composer width");
+        assert_near(ctop, 695.0, "composer top");
+        assert_near(cheight, 31.0, "composer height");
+        let main_centre = 226.0 + (1155.0 - 226.0) / 2.0;
+        assert_near(cleft + cwidth / 2., main_centre, "composer centre");
+
+        let footer = cx
+            .debug_bounds("aurora-composer-footer")
+            .expect("composer footer");
+        let (_, ftop, _, fheight) = f32_bounds(footer);
+        assert_near(ftop, 737.0, "footer top");
+        assert_near(fheight, 18.0, "footer height");
+
+        let empty = cx
+            .debug_bounds("aurora-empty-state")
+            .expect("empty-state greeting");
+        let centre = empty.center();
+        assert_near(f32::from(centre.x), main_centre, "empty-state x centre");
+        assert_near(f32::from(centre.y), 370.5, "empty-state y centre");
+
+        // Five-button cluster: changes, terminal, browser, settings, agent
+        // panel. 20px hit areas, 12px glyphs, 4px gap (24px pitch), inset 8.
+        let changes = cx.debug_bounds("aurora-changes").expect("changes button");
+        let (left, top, width, height) = f32_bounds(changes);
+        assert_near(left, 1031.0, "changes button left");
+        assert_near(width, 20.0, "changes button width");
+        assert_near(top, 11.5, "top-right button top");
+        assert_near(height, 20.0, "top-right button height");
+        assert_near(top + height / 2., 21.5, "top-right centre y");
+        let terminal = cx.debug_bounds("aurora-terminal").expect("terminal");
+        assert_near(f32::from(terminal.left()), 1055.0, "terminal button left");
+        let browser = cx.debug_bounds("aurora-browser").expect("browser button");
+        assert_near(f32::from(browser.left()), 1079.0, "browser button left");
+        let settings = cx
+            .debug_bounds("aurora-settings-button")
+            .expect("settings button");
+        assert_near(f32::from(settings.left()), 1103.0, "settings button left");
+        let agent_panel = cx
+            .debug_bounds("aurora-agent-panel")
+            .expect("agent panel button");
+        assert_near(f32::from(agent_panel.left()), 1127.0, "agent button left");
+        assert_near(f32::from(agent_panel.right()), 1147.0, "agent button right");
+        for selector in [
+            "aurora-changes-glyph",
+            "aurora-terminal-glyph",
+            "aurora-browser-glyph",
+            "aurora-settings-glyph",
+            "aurora-agent-panel-glyph",
+        ] {
+            let glyph = cx.debug_bounds(selector).expect("cluster glyph");
+            let (_, _, gw, gh) = f32_bounds(glyph);
+            assert_near(gw, 12.0, "cluster glyph width");
+            assert_near(gh, 12.0, "cluster glyph height");
+        }
+
+        let toggle = cx
+            .debug_bounds("aurora-sidebar-toggle")
+            .expect("left-panel toggle");
+        let (tleft, ttop, twidth, theight) = f32_bounds(toggle);
+        assert_near(tleft, 80.0, "sidebar toggle left");
+        assert_near(ttop + theight / 2., 22.5, "sidebar toggle centre y");
+        assert_near(twidth, 20.0, "sidebar toggle width");
+        let files = cx.debug_bounds("aurora-files").expect("files button");
+        assert_near(f32::from(files.left()), 104.0, "files button left");
+
+        let brand = cx
+            .debug_bounds("aurora-brand-runtime")
+            .expect("runtime footer label");
+        assert!(f32::from(brand.top()) > 720.0, "footer sits at the bottom: {brand:?}");
+
+        runtime.block_on(
+            app.read_with(cx, |app, _| app.engine.clone())
+                .shutdown_and_wait(),
+        );
+    }
+
+    #[gpui::test]
+    fn switching_the_interface_swaps_shells_without_codex_leftovers(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |app, _| app.connection = ConnectionState::Ready);
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.connection = ConnectionState::Ready;
+            app.sidebar_open = true;
+            app.agent_panel_open = true;
+            app.settings.appearance = "daybreak".into();
+            app.settings.shell = "default".into();
+            theme::set_appearance("daybreak");
+            theme::set_shell(vela_core::appearance::Shell::Codex);
+            app.ui_shell = UiShell::Default;
+        });
+        draw(cx);
+        let codex_titlebar = cx.debug_bounds("titlebar").expect("Codex titlebar");
+        let codex_rail = cx.debug_bounds("activity-rail").expect("Codex rail");
+        let codex_sidebar = cx.debug_bounds("sidebar-root").expect("Codex sidebar");
+        assert_near(f32::from(codex_titlebar.size.height), 44.0, "Codex titlebar");
+        assert_near(f32::from(codex_rail.size.width), 50.0, "Codex rail");
+        assert_near(f32::from(codex_sidebar.size.width), 233.0, "Codex sidebar");
+        assert!(cx.debug_bounds("aurora-panel").is_none());
+
+        // Switching interface does not touch the color theme.
+        app.update(cx, |app, cx| app.set_shell(UiShell::Aurora, cx));
+        draw(cx);
+        assert_eq!(app.read_with(cx, |app, _| app.ui_shell), UiShell::Aurora);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.settings.shell.clone()),
+            "aurora"
+        );
+        assert_eq!(
+            app.read_with(cx, |app, _| app.settings.appearance.clone()),
+            "daybreak"
+        );
+        assert!(cx.debug_bounds("aurora-panel").is_some());
+        assert!(cx.debug_bounds("titlebar").is_none(), "Codex chrome removed");
+        assert!(
+            cx.debug_bounds("activity-rail").is_none(),
+            "the activity rail is removed in aurora"
+        );
+        assert_eq!(Theme::default().aurora.sidebar, crate::theme::color("#f4f4f4"));
+        assert_eq!(Theme::default().aurora.panel, crate::theme::color("#fcfcfc"));
+
+        // A dark color theme keeps the aurora shell but repaints its surfaces.
+        app.update(cx, |app, cx| app.apply_appearance("midnight", cx));
+        draw(cx);
+        assert_eq!(app.read_with(cx, |app, _| app.ui_shell), UiShell::Aurora);
+        assert_eq!(Theme::default().aurora.sidebar, crate::theme::color("#242424"));
+        assert_eq!(Theme::default().aurora.panel, crate::theme::color("#1d1d1d"));
+        assert_eq!(Theme::default().accent, crate::theme::color("#63a8f8"));
+
+        app.update(cx, |app, cx| app.set_shell(UiShell::Default, cx));
+        draw(cx);
+        assert_eq!(app.read_with(cx, |app, _| app.ui_shell), UiShell::Default);
+        assert!(cx.debug_bounds("aurora-panel").is_none());
+        assert_eq!(
+            f32_bounds(cx.debug_bounds("titlebar").expect("titlebar restored")),
+            f32_bounds(codex_titlebar),
+            "titlebar geometry restored"
+        );
+        assert_eq!(
+            f32_bounds(cx.debug_bounds("activity-rail").expect("rail restored")),
+            f32_bounds(codex_rail),
+            "rail geometry restored"
+        );
+        assert_eq!(
+            f32_bounds(cx.debug_bounds("sidebar-root").expect("sidebar restored")),
+            f32_bounds(codex_sidebar),
+            "sidebar geometry restored"
+        );
+        assert_eq!(Theme::default().bg, crate::theme::color("#181818"));
+
+        runtime.block_on(
+            app.read_with(cx, |app, _| app.engine.clone())
+                .shutdown_and_wait(),
+        );
+    }
+
+
+    #[gpui::test]
+    fn the_interface_selector_lists_aurora_and_switches_the_shell(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1400.), px(1000.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |app, _| app.connection = ConnectionState::Ready);
+            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(1000.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.connection = ConnectionState::Ready;
+            app.settings_open = true;
+            app.settings_section = SettingsSection::Appearance;
+            app.settings.appearance = "daybreak".into();
+            app.settings.shell = "default".into();
+            theme::set_appearance("daybreak");
+            theme::set_shell(vela_core::appearance::Shell::Codex);
+            app.ui_shell = UiShell::Default;
+        });
+        draw(cx);
+        // The color-theme grid no longer contains an aurora card.
+        for ix in 0..15 {
+            let selector: &'static str = Box::leak(format!("theme-{ix}").into_boxed_str());
+            assert!(cx.debug_bounds(selector).is_some(), "theme card {ix}");
+        }
+        let aurora_selector: &'static str = "theme-15";
+        assert!(cx.debug_bounds(aurora_selector).is_none());
+
+        let aurora = cx.debug_bounds("shell-aurora").expect("aurora interface");
+        cx.simulate_click(aurora.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(app.read_with(cx, |app, _| app.ui_shell), UiShell::Aurora);
+        assert_eq!(app.read_with(cx, |app, _| app.settings.shell.clone()), "aurora");
+        assert_eq!(
+            app.read_with(cx, |app, _| app.settings.appearance.clone()),
+            "daybreak"
+        );
+        assert!(cx.debug_bounds("aurora-panel").is_some());
+        assert_eq!(Theme::default().aurora.panel, crate::theme::color("#fcfcfc"));
+
+        // Picking another color theme while aurora is active only repaints it.
+        let midnight_selector: &'static str = "theme-1";
+        let midnight = cx
+            .debug_bounds(midnight_selector)
+            .expect("midnight theme card");
+        cx.simulate_click(midnight.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(app.read_with(cx, |app, _| app.ui_shell), UiShell::Aurora);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.settings.appearance.clone()),
+            "midnight"
+        );
+        assert_eq!(Theme::default().aurora.panel, crate::theme::color("#1d1d1d"));
+
+        let default = cx.debug_bounds("shell-default").expect("default interface");
+        cx.simulate_click(default.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(app.read_with(cx, |app, _| app.ui_shell), UiShell::Default);
+        assert!(cx.debug_bounds("aurora-panel").is_none());
+        assert!(cx.debug_bounds("titlebar").is_some());
+        assert_eq!(
+            app.read_with(cx, |app, _| app.settings.appearance.clone()),
+            "midnight"
+        );
+
+        runtime.block_on(
+            app.read_with(cx, |app, _| app.engine.clone())
+                .shutdown_and_wait(),
+        );
+    }
+
+
+    #[gpui::test]
+    fn aurora_interactions_keep_the_existing_actions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        app.update(cx, |app, _| {
+            enter_aurora(app);
+            app.sessions = Arc::new(vec![
+                SessionSummary {
+                    id: "ses_a".into(),
+                    title: "Alpha".into(),
+                    directory: "/work/demo".into(),
+                    updated_at: 2,
+                    parent_id: None,
+                    agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
+                },
+                SessionSummary {
+                    id: "ses_b".into(),
+                    title: "Beta".into(),
+                    directory: "/work/demo".into(),
+                    updated_at: 1,
+                    parent_id: None,
+                    agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
+                },
+            ]);
+            app.settings.workspaces = vec![vela_engine::migration::WorkspaceBookmark {
+                directory: "/work/demo".into(),
+                name: "demo".into(),
+            }];
+            app.expanded_session_projects.insert("/work/demo".into());
+            app.refresh_session_filter();
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |app, _| app.connection = ConnectionState::Ready);
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+
+        // New thread opens the existing workspace/session chooser.
+        let new_thread = cx.debug_bounds("aurora-new-thread").expect("New thread");
+        cx.simulate_click(new_thread.center(), gpui::Modifiers::default());
+        assert!(
+            app.read_with(cx, |app, _| app.workspace_chooser_pending),
+            "New thread must use the existing new-session action"
+        );
+        app.update(cx, |app, _| app.workspace_chooser_pending = false);
+
+        // Project header expands/collapses and its right-click menu opens.
+        let project = cx.debug_bounds("workspace-0").expect("saved project");
+        cx.simulate_click(project.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(
+            !app.read_with(cx, |app, _| app
+                .expanded_session_projects
+                .contains("/work/demo")),
+            "clicking a project collapses its history"
+        );
+        let project_menu = cx.debug_bounds("workspace-0").expect("saved project");
+        cx.simulate_mouse_down(
+            project_menu.center(),
+            gpui::MouseButton::Right,
+            gpui::Modifiers::default(),
+        );
+        draw(cx);
+        assert!(
+            cx.debug_bounds("saved-workspace-menu").is_some(),
+            "the project context menu opens"
+        );
+        app.update(cx, |app, _| {
+            app.saved_workspace_menu = None;
+            app.expanded_session_projects.insert("/work/demo".into());
+        });
+        draw(cx);
+
+        // Session row click switches the active panel.
+        let session = cx
+            .debug_bounds("session-title:ses_b")
+            .expect("session row");
+        cx.simulate_click(session.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.active_id.clone()),
+            Some("ses_b".to_owned()),
+            "clicking a session row opens it"
+        );
+
+        // Model and effort footer controls open the retained picker.
+        let model = cx.debug_bounds("aurora-model").expect("model control");
+        cx.simulate_click(model.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(
+            cx.debug_bounds("picker-root-menu").is_some(),
+            "the model picker opens from the footer"
+        );
+        app.update(cx, |app, cx| app.dismiss_picker(cx));
+        draw(cx);
+
+        // Send clears the composer through the existing send path.
+        app.update(cx, |app, cx| {
+            app.composer = "hello".into();
+            app.composer_input
+                .update(cx, |input, cx| input.set_text("hello".into(), cx));
+        });
+        draw(cx);
+        let send = cx.debug_bounds("composer-send").expect("send button");
+        cx.simulate_click(send.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            app.read_with(cx, |app, _| app.composer.is_empty()),
+            "send hands the prompt off and clears the composer"
+        );
+
+        // The rightmost cluster button toggles the single agent panel.
+        let panel = cx
+            .debug_bounds("aurora-agent-panel")
+            .expect("agent panel toggle");
+        cx.simulate_click(panel.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(!app.read_with(cx, |app, _| app.agent_panel_open));
+        assert!(
+            cx.debug_bounds("aurora-conversation").is_some(),
+            "the selected conversation is the main workspace, not the toggle"
+        );
+        let panel = cx
+            .debug_bounds("aurora-agent-panel")
+            .expect("agent panel toggle stays visible");
+        cx.simulate_click(panel.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(app.read_with(cx, |app, _| app.agent_panel_open));
+        assert!(cx.debug_bounds("aurora-conversation").is_some());
+        assert!(cx.debug_bounds("aurora-info-rail").is_none());
+        assert!(cx.debug_bounds("aurora-details-surface").is_none());
+
+        // The left-panel toggle still closes and reopens the sidebar; its
+        // overlay remains reachable while the sidebar is hidden.
+        let toggle = cx
+            .debug_bounds("aurora-sidebar-toggle")
+            .expect("left-panel toggle");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(!app.read_with(cx, |app, _| app.sidebar_open));
+        assert!(cx.debug_bounds("aurora-sidebar").is_none());
+        let toggle = cx
+            .debug_bounds("aurora-sidebar-toggle")
+            .expect("left-panel toggle stays visible");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(app.read_with(cx, |app, _| app.sidebar_open));
+        assert!(cx.debug_bounds("aurora-sidebar").is_some());
+
+        // Files, changes, terminal and browser stay wired to the shell.
+        assert!(cx.debug_bounds("aurora-browser").is_some());
+        let files = cx.debug_bounds("aurora-files").expect("files button");
+        cx.simulate_click(files.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(
+            app.read_with(cx, |app, _| app.sidebar_tab == SidebarTab::Files),
+            "files switches the retained sidebar tab"
+        );
+        let changes = cx
+            .debug_bounds("aurora-changes")
+            .expect("changes dock button");
+        cx.simulate_click(changes.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(
+            app.read_with(cx, |app, _| app.sidebar_tab == SidebarTab::Changes),
+            "changes switches the left dock"
+        );
+        assert!(cx.debug_bounds("aurora-changes-view").is_some());
+
+        runtime.block_on(
+            app.read_with(cx, |app, _| app.engine.clone())
+                .shutdown_and_wait(),
+        );
+    }
+
+    fn aurora_block(id: &str, kind: BlockKind, text: &str) -> Block {
+        Block {
+            id: id.into(),
+            message_id: id.into(),
+            part_id: id.into(),
+            kind,
+            text: text.into(),
+            detail: String::new().into(),
+            output: String::new().into(),
+            status: ToolStatus::None,
+            streaming: false,
+            agent: None,
+            model: None,
+            created_at: 1000,
+            completed_at: Some(2000),
+            child_session_id: None,
+            files: Vec::new(),
+            sub_calls: Vec::new(),
+            attachments: Vec::new(),
+            progress: Arc::from(""),
+            interrupted: false,
+        }
+    }
+
+    fn enter_aurora_with_transcript(app: &mut VelaApp) {
+        enter_aurora(app);
+        app.active_id = Some("ses_aurora".into());
+        app.panels
+            .open(crate::panels::PanelState::new("ses_aurora", "Aurora"))
+            .unwrap();
+        app.panels.activate("ses_aurora");
+        app.test_workspace_directory = Some("/workspace".into());
+        app.sessions = Arc::new(vec![SessionSummary {
+            id: "ses_aurora".into(),
+            title: "Aurora session".into(),
+            directory: "/workspace".into(),
+            updated_at: 1,
+            parent_id: None,
+            agent: None,
+            runtime: vela_core::runtime::RuntimeId::OpenCode,
+        }]);
+        app.refresh_session_filter();
+        app.blocks = Arc::new(vec![
+            aurora_block("aurora-user-1", BlockKind::User, "First prompt"),
+            aurora_block("aurora-assistant-1", BlockKind::Assistant, "First answer"),
+            aurora_block("aurora-user-2", BlockKind::User, "Second prompt"),
+        ]);
+        let rows = transcript_view::project(&app.blocks, false, "ses_aurora", &app.transcript_ui);
+        app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.))
+            .measure_all();
+        app.transcript_rows = Arc::new(rows);
+        app.revision = 99;
+        app.loading = false;
+    }
+
+    #[gpui::test]
+    fn aurora_active_session_paints_transcript_and_centres_the_prompt_rail(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        app.update(cx, |app, _| enter_aurora_with_transcript(app));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |app, _| app.connection = ConnectionState::Ready);
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        cx.run_until_parked();
+        draw(cx);
+        let first = cx
+            .debug_bounds("user-bubble:aurora-user-1")
+            .expect("opening the session paints its transcript");
+        let conversation = cx
+            .debug_bounds("aurora-conversation")
+            .expect("transcript area");
+        assert!(
+            first.left() >= conversation.left() && first.right() <= conversation.right(),
+            "transcript rows stay inside the conversation: {first:?} / {conversation:?}"
+        );
+        assert!(
+            cx.debug_bounds("aurora-composer-card").is_some(),
+            "the composer stays docked below an active transcript"
+        );
+        let rail = cx
+            .debug_bounds("prompt-navigator")
+            .expect("prompt navigation rail");
+        let rail_centre = rail.center();
+        let conversation_centre = conversation.center();
+        assert!(
+            (f32::from(rail_centre.x) - (f32::from(conversation.right()) - 14.)).abs() <= 1.0,
+            "rail x should be conversation.right - 14: rail {:?} conversation {:?}",
+            rail,
+            conversation
+        );
+        assert!(
+            (f32::from(rail_centre.y) - f32::from(conversation_centre.y)).abs() <= 2.0,
+            "rail should be vertically centred: rail {:?} conversation {:?}",
+            rail,
+            conversation
+        );
+        assert!(
+            rail.left() >= conversation.left() && rail.right() <= conversation.right(),
+            "the rail is clipped inside the conversation"
+        );
+        runtime.block_on(
+            app.read_with(cx, |app, _| app.engine.clone())
+                .shutdown_and_wait(),
+        );
+    }
+
+    #[gpui::test]
+    fn aurora_files_button_swaps_the_left_panel(cx: &mut gpui::TestAppContext) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        app.update(cx, |app, _| {
+            enter_aurora(app);
+            app.active_id = Some("ses_files".into());
+            app.panels
+                .open(crate::panels::PanelState::new("ses_files", "Files"))
+                .unwrap();
+            app.panels.activate("ses_files");
+            app.test_workspace_directory = Some("/workspace".into());
+            app.sessions = Arc::new(vec![SessionSummary {
+                id: "ses_files".into(),
+                title: "Files".into(),
+                directory: "/workspace".into(),
+                updated_at: 1,
+                parent_id: None,
+                agent: None,
+                runtime: vela_core::runtime::RuntimeId::OpenCode,
+            }]);
+            app.refresh_session_filter();
+            app.files = vec![vela_engine::files::FileEntry {
+                name: "css".into(),
+                rel: "css".into(),
+                is_dir: true,
+                size: 0,
+            }];
+            app.children.insert(
+                "css".into(),
+                vec![vela_engine::files::FileEntry {
+                    name: "main.css".into(),
+                    rel: "css/main.css".into(),
+                    is_dir: false,
+                    size: 0,
+                }],
+            );
+            app.expanded.insert("css".into());
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |app, _| app.connection = ConnectionState::Ready);
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        assert!(cx.debug_bounds("aurora-recents-header").is_some());
+        let files = cx.debug_bounds("aurora-files").expect("files button");
+        cx.simulate_click(files.center(), gpui::Modifiers::default());
+        draw(cx);
+        let sidebar = cx.debug_bounds("aurora-sidebar").expect("sidebar");
+        assert_near(f32::from(sidebar.size.width), 226.0, "files sidebar width");
+        assert!(
+            cx.debug_bounds("file-css").is_some(),
+            "files shows the explorer tree"
+        );
+        assert!(
+            cx.debug_bounds("aurora-recents-header").is_none(),
+            "files must not paint the sessions list"
+        );
+        let files = cx.debug_bounds("aurora-files").expect("files button");
+        cx.simulate_click(files.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(
+            cx.debug_bounds("aurora-recents-header").is_some(),
+            "clicking files again returns to sessions"
+        );
+        assert!(cx.debug_bounds("file-css").is_none());
+        let sidebar = cx.debug_bounds("aurora-sidebar").expect("sidebar");
+        assert_near(f32::from(sidebar.size.width), 226.0, "sessions sidebar width");
+
+        // The left toggle is independent of the view swap.
+        let files = cx.debug_bounds("aurora-files").expect("files button");
+        cx.simulate_click(files.center(), gpui::Modifiers::default());
+        draw(cx);
+        let toggle = cx
+            .debug_bounds("aurora-sidebar-toggle")
+            .expect("panel toggle");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(!app.read_with(cx, |app, _| app.sidebar_open));
+        assert!(cx.debug_bounds("aurora-sidebar").is_none());
+        let toggle = cx
+            .debug_bounds("aurora-sidebar-toggle")
+            .expect("panel toggle still visible");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(app.read_with(cx, |app, _| app.sidebar_open));
+        assert!(
+            cx.debug_bounds("file-css").is_some(),
+            "reopening restores the files view"
+        );
+
+        runtime.block_on(
+            app.read_with(cx, |app, _| app.engine.clone())
+                .shutdown_and_wait(),
+        );
+    }
+
+    #[gpui::test]
+    fn aurora_file_click_opens_the_editor_over_the_conversation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        app.update(cx, |app, cx| {
+            enter_aurora_with_transcript(app);
+            app.sidebar_tab = SidebarTab::Files;
+            app.files = vec![vela_engine::files::FileEntry {
+                name: "css".into(),
+                rel: "css".into(),
+                is_dir: true,
+                size: 0,
+            }];
+            app.children.insert(
+                "css".into(),
+                vec![vela_engine::files::FileEntry {
+                    name: "main.css".into(),
+                    rel: "css/main.css".into(),
+                    is_dir: false,
+                    size: 0,
+                }],
+            );
+            app.expanded.insert("css".into());
+            let _ = cx;
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |app, _| app.connection = ConnectionState::Ready);
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        let row = cx
+            .debug_bounds("file-css/main.css")
+            .expect("file tree row");
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        draw(cx);
+        assert!(
+            app.read_with(cx, |app, _| app.editor_owns_workspace()),
+            "opening a file hands the workspace to the editor"
+        );
+        let main = cx.debug_bounds("aurora-main").expect("main");
+        let editor = cx
+            .debug_bounds("aurora-editor")
+            .expect("editor surface in aurora");
+        assert!(editor.size.width > px(0.) && editor.size.height > px(0.));
+        assert!(
+            editor.left() >= main.left()
+                && editor.right() <= main.right()
+                && editor.top() >= main.top()
+                && editor.bottom() <= main.bottom(),
+            "editor fills the conversation area: {editor:?} / {main:?}"
+        );
+        assert!(
+            cx.debug_bounds("aurora-conversation").is_none(),
+            "the conversation is not painted over the editor"
+        );
+
+        runtime.block_on(
+            app.read_with(cx, |app, _| app.engine.clone())
+                .shutdown_and_wait(),
+        );
+    }
+
+    #[gpui::test]
+    fn settings_header_clears_the_window_controls_in_aurora(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        app.update(cx, |app, _| {
+            enter_aurora(app);
+            app.settings_open = true;
+            app.settings_section = SettingsSection::Appearance;
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |app, _| app.connection = ConnectionState::Ready);
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        let kicker = cx
+            .debug_bounds("settings-nav-kicker")
+            .expect("PREFERENCES kicker");
+        assert!(
+            !(kicker.left() < px(80.) && kicker.top() < px(40.)),
+            "PREFERENCES overlaps the traffic lights: {kicker:?}"
+        );
+        assert!(
+            kicker.top() >= px(44.) || kicker.left() >= px(80.),
+            "settings header must clear the window controls: {kicker:?}"
+        );
+        runtime.block_on(
+            app.read_with(cx, |app, _| app.engine.clone())
+                .shutdown_and_wait(),
+        );
+    }
+
+    #[gpui::test]
+    fn settings_appearance_lists_every_theme_and_scrolls_in_aurora(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        app.update(cx, |app, _| {
+            enter_aurora(app);
+            app.settings_open = true;
+            app.settings_section = SettingsSection::Appearance;
+            app.settings_scroll = crate::scroll::AutoScrollHandle::default();
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |app, _| app.connection = ConnectionState::Ready);
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        let scroll_bounds = cx
+            .debug_bounds("appearance-page-scroll")
+            .expect("appearance scroll viewport");
+        let grid = cx
+            .debug_bounds("appearance-theme-grid")
+            .expect("theme grid");
+        assert!(
+            f32::from(grid.size.width) / 162.0 >= 2.0,
+            "the theme grid must resolve multiple columns: {grid:?}"
+        );
+        let handle = app.read_with(cx, |app, _| app.settings_scroll.native_handle());
+        let maximum = handle.max_offset().y;
+        assert!(maximum > px(0.), "the appearance page must scroll: {maximum:?}");
+        for ix in 0..15 {
+            let selector: &'static str = Box::leak(format!("theme-{ix}").into_boxed_str());
+            let card = cx.debug_bounds(selector).expect("theme card");
+            assert!(
+                card.right() <= scroll_bounds.right(),
+                "card {ix} clips horizontally: {card:?} / {scroll_bounds:?}"
+            );
+        }
+        handle.set_offset(point(px(0.), -maximum));
+        draw(cx);
+        let last_selector: &'static str = Box::leak(format!("theme-{}", 14).into_boxed_str());
+        let last = cx.debug_bounds(last_selector).expect("last theme card");
+        assert!(
+            last.top() >= scroll_bounds.top() && last.bottom() <= scroll_bounds.bottom(),
+            "scrolling to the maximum reveals the last card: {last:?} / {scroll_bounds:?}"
+        );
+
+        // Color themes no longer switch the shell. Change palette at both ends
+        // of the grid, then round-trip the Interface selector while settings
+        // stay open; the grid must remain scrollable and unclipped.
+        let handle = app.read_with(cx, |app, _| app.settings_scroll.native_handle());
+        handle.set_offset(point(px(0.), px(0.)));
+        draw(cx);
+        let daybreak = cx
+            .debug_bounds("theme-0")
+            .expect("daybreak theme card");
+        cx.simulate_click(daybreak.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(app.read_with(cx, |app, _| app.ui_shell), UiShell::Aurora);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.settings.appearance.clone()),
+            "daybreak"
+        );
+        let handle = app.read_with(cx, |app, _| app.settings_scroll.native_handle());
+        let maximum = handle.max_offset().y;
+        handle.set_offset(point(px(0.), -maximum));
+        draw(cx);
+        let last_theme = cx
+            .debug_bounds(last_selector)
+            .expect("last theme card");
+        cx.simulate_click(last_theme.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(app.read_with(cx, |app, _| app.ui_shell), UiShell::Aurora);
+
+        let default = cx.debug_bounds("shell-default").expect("default interface");
+        cx.simulate_click(default.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(app.read_with(cx, |app, _| app.ui_shell), UiShell::Default);
+        let aurora = cx.debug_bounds("shell-aurora").expect("aurora interface");
+        cx.simulate_click(aurora.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(app.read_with(cx, |app, _| app.ui_shell), UiShell::Aurora);
+        let scroll_bounds = cx
+            .debug_bounds("appearance-page-scroll")
+            .expect("appearance scroll viewport");
+        let maximum = app
+            .read_with(cx, |app, _| app.settings_scroll.native_handle())
+            .max_offset()
+            .y;
+        assert!(
+            maximum > px(0.),
+            "the grid still scrolls with aurora selected: {maximum:?}"
+        );
+        for ix in 0..15 {
+            let selector: &'static str = Box::leak(format!("theme-{ix}").into_boxed_str());
+            let card = cx.debug_bounds(selector).expect("theme card");
+            assert!(
+                card.right() <= scroll_bounds.right(),
+                "card {ix} clips after the interface round-trip: {card:?} / {scroll_bounds:?}"
+            );
+        }
+        // Leave the persisted preference on the Codex shell.
+        app.update(cx, |app, cx| app.set_shell(UiShell::Default, cx));
+        runtime.block_on(
+            app.read_with(cx, |app, _| app.engine.clone())
+                .shutdown_and_wait(),
+        );
+    }
+
+    #[gpui::test]
+    fn aurora_terminal_browser_and_changes_mount_in_the_main_area(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        app.update(cx, |app, _| enter_aurora_with_transcript(app));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |app, _| app.connection = ConnectionState::Ready);
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        let main = cx.debug_bounds("aurora-main").expect("main");
+
+        // Terminal shows and hides under the conversation.
+        let terminal_button = cx
+            .debug_bounds("aurora-terminal")
+            .expect("terminal button");
+        cx.simulate_click(terminal_button.center(), gpui::Modifiers::default());
+        draw(cx);
+        let terminal = cx
+            .debug_bounds("workspace-terminal")
+            .expect("terminal tray mounts in aurora");
+        assert!(terminal.size.width > px(0.) && terminal.size.height > px(0.));
+        assert!(
+            terminal.left() >= main.left()
+                && terminal.right() <= main.right()
+                && terminal.bottom() <= main.bottom(),
+            "terminal stays inside aurora-main: {terminal:?} / {main:?}"
+        );
+        assert!(
+            cx.debug_bounds("aurora-conversation").is_some(),
+            "the conversation remains above the tray"
+        );
+        let terminal_button = cx
+            .debug_bounds("aurora-terminal")
+            .expect("terminal button");
+        cx.simulate_click(terminal_button.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("workspace-terminal").is_none());
+
+        // The cluster's rightmost button is the single agent-panel toggle;
+        // details and the old side panel no longer exist as separate surfaces.
+        assert!(cx.debug_bounds("aurora-details").is_none());
+        assert!(cx.debug_bounds("aurora-side-panel").is_none());
+        let control = cx
+            .debug_bounds("aurora-agent-panel")
+            .expect("agent panel toggle");
+        cx.simulate_click(control.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(!app.read_with(cx, |app, _| app.agent_panel_open));
+        let bounds = cx
+            .debug_bounds("aurora-conversation")
+            .expect("the conversation stays mounted");
+        assert!(
+            bounds.left() >= main.left() && bounds.right() <= main.right(),
+            "the agent surface stays inside aurora-main: {bounds:?}"
+        );
+        let control = cx
+            .debug_bounds("aurora-agent-panel")
+            .expect("agent panel toggle");
+        cx.simulate_click(control.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(app.read_with(cx, |app, _| app.agent_panel_open));
+
+        // Changes is a left-dock view, not a main surface.
+        let changes_button = cx
+            .debug_bounds("aurora-changes")
+            .expect("changes dock button");
+        cx.simulate_click(changes_button.center(), gpui::Modifiers::default());
+        draw(cx);
+        let changes = cx
+            .debug_bounds("aurora-changes-view")
+            .expect("changes dock mounts in aurora");
+        assert!(changes.size.width > px(0.) && changes.size.height > px(0.));
+        let sidebar = cx.debug_bounds("aurora-sidebar").expect("sidebar");
+        assert!(
+            changes.left() >= sidebar.left() && changes.right() <= sidebar.right(),
+            "changes dock stays inside the left panel: {changes:?} / {sidebar:?}"
+        );
+        assert!(cx.debug_bounds("changes-list").is_some());
+        assert!(cx.debug_bounds("aurora-conversation").is_some());
+        let changes_button = cx
+            .debug_bounds("aurora-changes")
+            .expect("changes dock button");
+        cx.simulate_click(changes_button.center(), gpui::Modifiers::default());
+        draw(cx);
+
+        // The globe opens the browser surface rather than no-opping.
+        let browser_button = cx.debug_bounds("aurora-browser").expect("browser button");
+        cx.simulate_click(browser_button.center(), gpui::Modifiers::default());
+        draw(cx);
+        let browser = cx
+            .debug_bounds("browser-surface")
+            .expect("browser surface mounts in aurora");
+        assert!(browser.size.width > px(0.) && browser.size.height > px(0.));
+        assert!(
+            browser.left() >= main.left() && browser.right() <= main.right(),
+            "browser surface stays inside aurora-main: {browser:?}"
+        );
+        app.update(cx, |app, _| {
+            app.browser_open = false;
+        });
+        draw(cx);
+
+        // Terminal and editor coexist: the tray sits below the editor.
+        app.update(cx, |app, _| {
+            app.sidebar_tab = SidebarTab::Files;
+            app.files = vec![vela_engine::files::FileEntry {
+                name: "css".into(),
+                rel: "css".into(),
+                is_dir: true,
+                size: 0,
+            }];
+            app.children.insert(
+                "css".into(),
+                vec![vela_engine::files::FileEntry {
+                    name: "main.css".into(),
+                    rel: "css/main.css".into(),
+                    is_dir: false,
+                    size: 0,
+                }],
+            );
+            app.expanded.insert("css".into());
+        });
+        draw(cx);
+        let row = cx
+            .debug_bounds("file-css/main.css")
+            .expect("file tree row");
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        draw(cx);
+        let terminal_button = cx
+            .debug_bounds("aurora-terminal")
+            .expect("terminal button");
+        cx.simulate_click(terminal_button.center(), gpui::Modifiers::default());
+        draw(cx);
+        let editor = cx.debug_bounds("aurora-editor").expect("editor surface");
+        let terminal = cx
+            .debug_bounds("workspace-terminal")
+            .expect("terminal with editor");
+        assert!(
+            editor.bottom() <= terminal.top(),
+            "terminal stacks below the editor without overlap: {editor:?} / {terminal:?}"
+        );
+        assert!(
+            cx.debug_bounds("aurora-conversation").is_none(),
+            "the editor remains the visible main surface"
+        );
+
+        runtime.block_on(
+            app.read_with(cx, |app, _| app.engine.clone())
+                .shutdown_and_wait(),
+        );
+    }
+
+    #[gpui::test]
+    fn aurora_keyboard_shortcuts_toggle_surfaces(cx: &mut gpui::TestAppContext) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        app.update(cx, |app, _| enter_aurora_with_transcript(app));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |app, _| app.connection = ConnectionState::Ready);
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        cx.simulate_keystrokes("cmd-b");
+        draw(cx);
+        assert!(
+            !app.read_with(cx, |app, _| app.agent_panel_open),
+            "mod+b toggles the agent panel"
+        );
+        cx.simulate_keystrokes("cmd-j");
+        draw(cx);
+        assert!(
+            app.read_with(cx, |app, _| app.tray.open),
+            "mod+j toggles the terminal"
+        );
+        cx.simulate_keystrokes("cmd-d");
+        draw(cx);
+        assert!(
+            app.read_with(cx, |app, _| app.sidebar_tab == SidebarTab::Changes),
+            "mod+d switches the left dock to changes"
+        );
+        runtime.block_on(
+            app.read_with(cx, |app, _| app.engine.clone())
+                .shutdown_and_wait(),
+        );
+    }
+
+    #[gpui::test]
+    fn prompt_rail_is_stable_across_idle_frames(cx: &mut gpui::TestAppContext) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        app.update(cx, |app, _| {
+            enter_aurora(app);
+            app.active_id = Some("ses_rail".into());
+            app.panels
+                .open(crate::panels::PanelState::new("ses_rail", "Rail"))
+                .unwrap();
+            app.panels.activate("ses_rail");
+            app.test_workspace_directory = Some("/workspace".into());
+            app.blocks = Arc::new(vec![
+                aurora_block("rail-user-0", BlockKind::User, "First prompt"),
+                aurora_block("rail-assistant-0", BlockKind::Assistant, "First answer"),
+                aurora_block("rail-user-1", BlockKind::User, "Second prompt"),
+                aurora_block("rail-assistant-1", BlockKind::Assistant, "Second answer"),
+                aurora_block("rail-user-2", BlockKind::User, "Third prompt"),
+            ]);
+            let rows = transcript_view::project(&app.blocks, false, "ses_rail", &app.transcript_ui);
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
+            app.transcript_rows = Arc::new(rows);
+            app.revision = 77;
+            app.loading = false;
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |app, _| app.connection = ConnectionState::Ready);
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        let mut previous: Option<Vec<String>> = None;
+        for _frame in 0..6 {
+            draw(cx);
+            let mut snapshot = Vec::new();
+            let (scroll_ix, rail_active, rail_entity, list_offset) =
+                app.read_with(cx, |app, _| {
+                    (
+                        app.transcript_list.logical_scroll_top().item_ix,
+                        app.transcript_ui.prompt_rail_active(),
+                        app.transcript_ui.prompt_rail_entity_id(),
+                        f32::from(app.transcript_list.scroll_px_offset_for_scrollbar().y),
+                    )
+                });
+            snapshot.push(format!(
+                "scroll_ix={scroll_ix} rail_active={rail_active:?} entity={rail_entity:?} offset={list_offset}"
+            ));
+            if let Some(nav) = cx.debug_bounds("prompt-navigator") {
+                assert!(
+                    nav.size.height > px(600.),
+                    "rail was not laid out before the snapshot: {nav:?}"
+                );
+                snapshot.push(format!(
+                    "nav=({}, {}, {}, {})",
+                    f32::from(nav.left()),
+                    f32::from(nav.top()),
+                    f32::from(nav.size.width),
+                    f32::from(nav.size.height)
+                ));
+            }
+            for tick in 0..8 {
+                let selector: &'static str =
+                    Box::leak(format!("prompt-tick-{tick}").into_boxed_str());
+                if let Some(bounds) = cx.debug_bounds(selector) {
+                    snapshot.push(format!(
+                        "tick{tick}=({}, {}, {}, {})",
+                        f32::from(bounds.left()),
+                        f32::from(bounds.top()),
+                        f32::from(bounds.size.width),
+                        f32::from(bounds.size.height)
+                    ));
+                }
+            }
+            if let Some(previous) = &previous {
+                assert_eq!(
+                    previous, &snapshot,
+                    "prompt rail changed on an idle frame"
+                );
+            } else {
+                previous = Some(snapshot);
+            }
+        }
+        runtime.block_on(
+            app.read_with(cx, |app, _| app.engine.clone())
+                .shutdown_and_wait(),
+        );
+    }
+
+    #[gpui::test]
+    fn prompt_rail_reuses_its_entity_when_the_active_prompt_changes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        app.update(cx, |app, _| {
+            enter_aurora(app);
+            app.active_id = Some("ses_rail_active".into());
+            app.panels
+                .open(crate::panels::PanelState::new("ses_rail_active", "Rail"))
+                .unwrap();
+            app.panels.activate("ses_rail_active");
+            app.test_workspace_directory = Some("/workspace".into());
+            let mut blocks = Vec::new();
+            for index in 0..8 {
+                blocks.push(aurora_block(
+                    &format!("rail-active-user-{index}"),
+                    BlockKind::User,
+                    &format!("Prompt number {index}"),
+                ));
+                blocks.push(aurora_block(
+                    &format!("rail-active-assistant-{index}"),
+                    BlockKind::Assistant,
+                    &format!("Answer number {index}\n\nwith enough body text to scroll"),
+                ));
+            }
+            app.blocks = Arc::new(blocks);
+            let rows = transcript_view::project(
+                &app.blocks,
+                false,
+                "ses_rail_active",
+                &app.transcript_ui,
+            );
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
+            app.transcript_rows = Arc::new(rows);
+            app.revision = 78;
+            app.loading = false;
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |app, _| app.connection = ConnectionState::Ready);
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        let (first_entity, first_active) = app.read_with(cx, |app, _| {
+            (
+                app.transcript_ui.prompt_rail_entity_id(),
+                app.transcript_ui.prompt_rail_active(),
+            )
+        });
+        assert!(first_entity.is_some(), "rail entity exists");
+        assert_eq!(first_active, Some(0));
+        app.update(cx, |app, _| {
+            app.transcript_list.scroll_to(ListOffset {
+                item_ix: 4,
+                offset_in_item: px(0.),
+            });
+        });
+        draw(cx);
+        let (second_entity, second_active) = app.read_with(cx, |app, _| {
+            (
+                app.transcript_ui.prompt_rail_entity_id(),
+                app.transcript_ui.prompt_rail_active(),
+            )
+        });
+        assert_ne!(
+            second_active,
+            Some(0),
+            "scrolling advanced the highlight: {second_active:?}"
+        );
+        assert_eq!(
+            first_entity, second_entity,
+            "changing the active prompt must not rebuild the cached rail entity"
+        );
+        runtime.block_on(
+            app.read_with(cx, |app, _| app.engine.clone())
+                .shutdown_and_wait(),
+        );
+    }
+
+
+    fn install_explorer_fixture(app: &mut VelaApp) {
+        app.test_workspace_directory = Some("/workspace".into());
+        app.files = vec![FileEntry {
+            name: "src".into(),
+            rel: "src".into(),
+            is_dir: true,
+            size: 0,
+        }];
+        app.children.insert(
+            "src".into(),
+            vec![
+                FileEntry {
+                    name: "index.html".into(),
+                    rel: "src/index.html".into(),
+                    is_dir: false,
+                    size: 0,
+                },
+                FileEntry {
+                    name: "styles.css".into(),
+                    rel: "src/styles.css".into(),
+                    is_dir: false,
+                    size: 0,
+                },
+            ],
+        );
+        app.expanded.insert("src".into());
+    }
+
+    /// The same four boxes the two shells must agree on: the row itself, its
+    /// disclosure cell, its language glyph and its label.
+    #[derive(Debug)]
+    struct ExplorerRowProbe {
+        row: gpui::Bounds<gpui::Pixels>,
+        disclosure: Option<gpui::Bounds<gpui::Pixels>>,
+        icon: Option<gpui::Bounds<gpui::Pixels>>,
+        label: gpui::Bounds<gpui::Pixels>,
+        drop_area: gpui::Bounds<gpui::Pixels>,
+    }
+
+    fn probe_explorer_directory_row(cx: &mut gpui::VisualTestContext) -> ExplorerRowProbe {
+        ExplorerRowProbe {
+            row: cx.debug_bounds("file-src").expect("src row"),
+            disclosure: cx.debug_bounds("explorer-disclosure:src"),
+            icon: None,
+            label: cx.debug_bounds("explorer-label:src").expect("src label"),
+            drop_area: cx.debug_bounds("explorer-drop-area").expect("drop area"),
+        }
+    }
+
+    fn probe_explorer_file_row(cx: &mut gpui::VisualTestContext) -> ExplorerRowProbe {
+        ExplorerRowProbe {
+            row: cx
+                .debug_bounds("file-src/index.html")
+                .expect("index.html row"),
+            disclosure: None,
+            icon: cx.debug_bounds("explorer-icon:src/index.html"),
+            label: cx
+                .debug_bounds("explorer-label:src/index.html")
+                .expect("index.html label"),
+            drop_area: cx.debug_bounds("explorer-drop-area").expect("drop area"),
+        }
+    }
+
+    #[gpui::test]
+    fn explorer_rows_render_identical_geometry_in_both_shells(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1400.), px(900.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |app, _| app.connection = ConnectionState::Ready);
+            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            theme::set_shell(vela_core::appearance::Shell::Codex);
+            app.ui_shell = UiShell::Default;
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.settings_open = false;
+            app.sidebar_open = true;
+            app.sidebar_tab = SidebarTab::Files;
+            app.active_id = None;
+            install_explorer_fixture(app);
+        });
+        draw(cx);
+        let codex_dir = probe_explorer_directory_row(cx);
+        let codex_file = probe_explorer_file_row(cx);
+
+        app.update(cx, |app, _| {
+            enter_aurora(app);
+            app.sidebar_tab = SidebarTab::Files;
+            install_explorer_fixture(app);
+        });
+        draw(cx);
+        let aurora_dir = probe_explorer_directory_row(cx);
+        let aurora_file = probe_explorer_file_row(cx);
+
+        for (shell, dir) in [("Codex", &codex_dir), ("Aurora", &aurora_dir)] {
+            assert!((f32::from(dir.row.size.height) - 22.0).abs() < 0.5, "{shell} directory row height {:?}", dir.row);
+            assert!(
+                (f32::from(dir.row.size.height) - f32::from(dir.drop_area.size.height)).abs() > 1.0,
+                "{shell} row must not swallow the whole drop area"
+            );
+            let disclosure = dir.disclosure.expect("directory disclosure cell");
+            assert!((f32::from(disclosure.size.width) - 16.0).abs() < 0.5, "{shell} disclosure width {:?}", disclosure);
+            assert!((f32::from(disclosure.size.height) - 16.0).abs() < 0.5, "{shell} disclosure height {:?}", disclosure);
+            // The row spans the full content width, so a selected tint covers
+            // the whole row rather than an inset pill.
+            assert!(
+                (f32::from(dir.drop_area.size.width) - f32::from(dir.row.size.width) - 12.0).abs() < 0.5,
+                "{shell} row must span the drop area's content width: row {:?} drop {:?}",
+                dir.row,
+                dir.drop_area
+            );
+        }
+        for (shell, file) in [("Codex", &codex_file), ("Aurora", &aurora_file)] {
+            assert!((f32::from(file.row.size.height) - 22.0).abs() < 0.5, "{shell} file row height {:?}", file.row);
+            let icon = file.icon.expect("file icon box");
+            assert!((f32::from(icon.size.width) - 14.0).abs() < 0.5, "{shell} icon width {:?}", icon);
+            assert!((f32::from(icon.size.height) - 14.0).abs() < 0.5, "{shell} icon height {:?}", icon);
+            assert!(
+                (f32::from(file.label.size.height) - f32::from(file.row.size.height)).abs() > 1.0,
+                "{shell} label is a text line, not the row"
+            );
+        }
+
+        // The two shells agree on the boxes that define the row rhythm.
+        let near = |a: gpui::Pixels, b: gpui::Pixels, label: &str| {
+            assert!((f32::from(a) - f32::from(b)).abs() < 0.5, "{label}: {a:?} vs {b:?}");
+        };
+        near(codex_dir.row.size.height, aurora_dir.row.size.height, "row height");
+        near(codex_file.row.size.height, aurora_file.row.size.height, "file row height");
+        near(
+            codex_dir.disclosure.expect("codex disclosure").size.width,
+            aurora_dir.disclosure.expect("aurora disclosure").size.width,
+            "disclosure width",
+        );
+        near(
+            codex_file.icon.expect("codex icon").size.width,
+            aurora_file.icon.expect("aurora icon").size.width,
+            "file icon width",
+        );
+        near(
+            codex_file.label.left() - codex_file.row.left(),
+            aurora_file.label.left() - aurora_file.row.left(),
+            "file label inset",
+        );
+        near(
+            codex_dir.label.left() - codex_dir.row.left(),
+            aurora_dir.label.left() - aurora_dir.row.left(),
+            "directory label inset",
+        );
+        // One 15px indentation step from the folder to its files.
+        near(
+            codex_file.label.left() - codex_dir.label.left(),
+            px(15.),
+            "codex indent step",
+        );
+        near(
+            aurora_file.label.left() - aurora_dir.label.left(),
+            px(15.),
+            "aurora indent step",
+        );
+    }
+
+    #[test]
+    fn explorer_resting_rows_are_transparent_and_selection_tints_the_row() {
+        let theme = Theme::default();
+        let resting = explorer::row_fill(&theme, false, false);
+        assert_eq!(resting.a, 0.0, "a resting row paints no pill");
+        let selected = explorer::row_fill(&theme, true, false);
+        assert_ne!(selected, resting, "a selected row is tinted");
+        assert_eq!(selected.a, 1.0);
+        assert_eq!(
+            explorer::row_fill(&theme, false, true),
+            theme.selected,
+            "the active row uses the shared selection token"
+        );
+    }
+
+    #[gpui::test]
+    fn aurora_files_glyph_matches_the_panel_toggle(cx: &mut gpui::TestAppContext) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        app.update(cx, |app, _| enter_aurora(app));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        let toggle = cx.debug_bounds("aurora-sidebar-toggle").expect("left toggle");
+        let files = cx.debug_bounds("aurora-files").expect("files button");
+        assert_eq!(toggle.size, size(px(20.), px(20.)));
+        assert_eq!(files.size, size(px(20.), px(20.)));
+        for (label, button) in [("left toggle", toggle), ("files", files)] {
+            let glyph = cx
+                .debug_bounds(if label == "left toggle" {
+                    "aurora-sidebar-toggle-glyph"
+                } else {
+                    "aurora-files-glyph"
+                })
+                .expect("header glyph box");
+            assert!(
+                (f32::from(glyph.size.width) - 14.0).abs() < 0.5
+                    && (f32::from(glyph.size.height) - 14.0).abs() < 0.5,
+                "{label} glyph must be 14x14, got {:?}",
+                glyph.size
+            );
+            assert!(
+                glyph.left() >= button.left()
+                    && glyph.right() <= button.right()
+                    && glyph.top() >= button.top()
+                    && glyph.bottom() <= button.bottom(),
+                "{label} glyph stays inside its 20px hit area: {glyph:?} / {button:?}"
+            );
+        }
+        let toggle_glyph = cx
+            .debug_bounds("aurora-sidebar-toggle-glyph")
+            .expect("toggle glyph");
+        let files_glyph = cx
+            .debug_bounds("aurora-files-glyph")
+            .expect("files glyph");
+        assert!(
+            (f32::from(files_glyph.center().y) - f32::from(toggle_glyph.center().y)).abs() < 0.5,
+            "both header glyphs share a vertical centre: {:?} / {:?}",
+            files_glyph,
+            toggle_glyph
+        );
+        assert_eq!(
+            files.left() - toggle.right(),
+            px(4.),
+            "the two header buttons keep the 4px cluster gap"
+        );
+    }
+
+    #[gpui::test]
+    fn aurora_top_right_is_one_cluster_of_five_contained_pills(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        app.update(cx, |app, _| enter_aurora(app));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        // The shell resets the counter per mount; a second copy of the cluster
+        // in the same tree would render it twice.
+        assert_eq!(
+            app.read_with(cx, |app, _| app.aurora_cluster_renders.get()),
+            1,
+            "exactly one cluster mounts per shell render"
+        );
+
+        let cluster = cx.debug_bounds("aurora-top-right").expect("cluster");
+        let (left, top, width, height) = f32_bounds(cluster);
+        assert_near(width, 116.0, "cluster width");
+        assert_near(height, 20.0, "cluster height");
+        assert_near(top, 11.5, "cluster top");
+        assert_near(left + width, 1147.0, "cluster right inset");
+        let buttons = [
+            ("aurora-changes", "aurora-changes-glyph"),
+            ("aurora-terminal", "aurora-terminal-glyph"),
+            ("aurora-browser", "aurora-browser-glyph"),
+            ("aurora-settings-button", "aurora-settings-glyph"),
+            ("aurora-agent-panel", "aurora-agent-panel-glyph"),
+        ];
+        for (index, (button, glyph)) in buttons.iter().enumerate() {
+            let bounds = cx.debug_bounds(button).expect("cluster button");
+            assert_eq!(bounds.size, size(px(20.), px(20.)), "{button} hit area");
+            assert_near(
+                f32::from(bounds.left()),
+                left + index as f32 * 24.0,
+                &format!("{button} left"),
+            );
+            let glyph_bounds = cx.debug_bounds(glyph).expect("cluster glyph");
+            assert!(
+                glyph_bounds.left() >= bounds.left()
+                    && glyph_bounds.right() <= bounds.right(),
+                "{glyph} stays in its own pill: {glyph_bounds:?} / {bounds:?}"
+            );
+            if index > 0 {
+                let previous = cx
+                    .debug_bounds(buttons[index - 1].0)
+                    .expect("previous cluster button");
+                assert_eq!(
+                    bounds.left() - previous.right(),
+                    px(4.),
+                    "adjacent pills keep a 4px gap"
+                );
+                let previous_glyph = cx
+                    .debug_bounds(buttons[index - 1].1)
+                    .expect("previous cluster glyph");
+                assert!(
+                    previous_glyph.right() <= bounds.left(),
+                    "a neighbour glyph never reaches into this pill: {previous_glyph:?} / {bounds:?}"
+                );
+            }
+        }
+        for (button, glyph) in buttons {
+            let bounds = cx.debug_bounds(button).expect("cluster button");
+            cx.simulate_mouse_move(
+                bounds.center(),
+                Some(gpui::MouseButton::Left),
+                gpui::Modifiers::default(),
+            );
+            draw(cx);
+            let hovered = cx.debug_bounds(button).expect("hovered button");
+            assert_eq!(hovered, bounds, "{button} keeps its bounds while hovered");
+            let glyph_bounds = cx.debug_bounds(glyph).expect("cluster glyph");
+            assert!(
+                glyph_bounds.left() >= hovered.left()
+                    && glyph_bounds.right() <= hovered.right(),
+                "{button} hover cannot leak past its own pill"
+            );
+        }
+    }
+
+    fn open_aurora_document(
+        app: &gpui::Entity<VelaApp>,
+        cx: &mut gpui::VisualTestContext,
+        rel: &str,
+    ) -> DocumentKey {
+        let key = DocumentKey::in_workspace("workspace".into(), "workspace".into(), rel.into());
+        app.update(cx, |app, _| {
+            app.document_scopes
+                .insert("ses_aurora".into(), "workspace".into());
+            app.documents.borrow_mut().open(1, key.clone(), true);
+            app.documents
+                .borrow_mut()
+                .finish_load(1, &key.rel, Some("<!DOCTYPE html>\n".into()));
+            app.documents.borrow_mut().activate(&key);
+        });
+        key
+    }
+
+    #[gpui::test]
+    fn aurora_editor_reserves_the_traffic_light_strip_with_the_sidebar_closed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        app.update(cx, |app, _| enter_aurora_with_transcript(app));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |app, _| app.connection = ConnectionState::Ready);
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        open_aurora_document(&app, cx, "index.html");
+        app.update(cx, |app, _| app.sidebar_open = false);
+        draw(cx);
+        let strip = gpui::Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(80.), px(40.)),
+        };
+        let breadcrumb = cx
+            .debug_bounds("editor-breadcrumb")
+            .expect("editor breadcrumb");
+        assert!(
+            breadcrumb.left() >= px(80.),
+            "the first editor chrome starts after the traffic lights: {breadcrumb:?}"
+        );
+        for selector in [
+            "editor-breadcrumb",
+            "breadcrumb-chevron-1",
+            "editor-status-menu",
+            "editor-group-split",
+        ] {
+            if let Some(bounds) = cx.debug_bounds(selector) {
+                assert!(
+                    !bounds.intersects(&strip),
+                    "{selector} must not paint over the traffic lights: {bounds:?}"
+                );
+            }
+        }
+        let closed_left = breadcrumb.left();
+        app.update(cx, |app, _| app.sidebar_open = true);
+        draw(cx);
+        let open = cx
+            .debug_bounds("editor-breadcrumb")
+            .expect("breadcrumb with sidebar");
+        assert_near(f32::from(open.left()), 236.0, "breadcrumb with sidebar");
+        app.update(cx, |app, _| app.sidebar_open = false);
+        draw(cx);
+        let closed = cx
+            .debug_bounds("editor-breadcrumb")
+            .expect("breadcrumb with sidebar closed");
+        assert_eq!(
+            closed.left(),
+            closed_left,
+            "closing the sidebar re-applies the traffic-light inset without drift"
+        );
+        assert!(
+            closed.top() == breadcrumb.top(),
+            "the inset must not move the tab strip vertically"
+        );
+    }
+
+    #[gpui::test]
+    fn aurora_agent_panel_toggles_beside_an_open_editor(cx: &mut gpui::TestAppContext) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        app.update(cx, |app, _| enter_aurora_with_transcript(app));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |app, _| app.connection = ConnectionState::Ready);
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        open_aurora_document(&app, cx, "index.html");
+        draw(cx);
+        assert!(
+            cx.debug_bounds("agent-panel-root").is_some(),
+            "the agent panel is reachable beside the editor"
+        );
+        let editor = cx.debug_bounds("aurora-editor").expect("editor");
+        let panel = cx.debug_bounds("agent-panel-root").expect("agent panel");
+        assert!(
+            editor.right() <= panel.left(),
+            "the agent panel sits beside the editor: {editor:?} / {panel:?}"
+        );
+        let toggle = cx
+            .debug_bounds("aurora-agent-panel")
+            .expect("agent panel toggle");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(!app.read_with(cx, |app, _| app.agent_panel_open));
+        assert!(
+            cx.debug_bounds("agent-panel-root").is_none(),
+            "hiding the agent panel removes the column"
+        );
+        let wide = cx.debug_bounds("aurora-editor").expect("editor takes the space");
+        assert!(
+            wide.size.width > editor.size.width,
+            "the editor expands when the agent panel is hidden: {wide:?} vs {editor:?}"
+        );
+        let toggle = cx
+            .debug_bounds("aurora-agent-panel")
+            .expect("agent panel toggle");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("agent-panel-root").is_some());
+    }
+
+    #[gpui::test]
+    fn aurora_split_editor_groups_reserve_the_traffic_light_strip(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        app.update(cx, |app, _| enter_aurora_with_transcript(app));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |app, _| app.connection = ConnectionState::Ready);
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        // Two documents so the split leaves one in each group: the new group
+        // receives a copy of the focused document.
+        open_aurora_document(&app, cx, "index.html");
+        let second = DocumentKey::in_workspace(
+            "workspace".into(),
+            "workspace".into(),
+            "styles.css".into(),
+        );
+        app.update(cx, |app, _| {
+            app.documents.borrow_mut().open(2, second.clone(), true);
+            app.documents
+                .borrow_mut()
+                .finish_load(2, &second.rel, Some("body {}\n".into()));
+            app.documents.borrow_mut().activate(&second);
+        });
+        split_editor_group(&app, cx);
+        app.update(cx, |app, _| app.sidebar_open = false);
+        draw(cx);
+        let primary = cx
+            .debug_bounds("editor-breadcrumb-pane-0")
+            .expect("primary group breadcrumb");
+        assert!(
+            primary.left() >= px(80.),
+            "the top-left group keeps the traffic-light inset: {primary:?}"
+        );
+        let secondary = cx
+            .debug_bounds("editor-breadcrumb-pane-1")
+            .expect("secondary group breadcrumb");
+        assert!(secondary.left() >= px(80.));
+        let strip = gpui::Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(80.), px(40.)),
+        };
+        for selector in ["editor-breadcrumb-pane-0", "editor-breadcrumb-pane-1"] {
+            let bounds = cx.debug_bounds(selector).expect("group breadcrumb");
+            assert!(
+                !bounds.intersects(&strip),
+                "{selector} must not paint over the traffic lights: {bounds:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn aurora_drag_region_spans_the_header_behind_its_controls(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        app.update(cx, |app, _| enter_aurora(app));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        let region = cx
+            .debug_bounds("aurora-drag-region")
+            .expect("aurora drag region");
+        assert_eq!(region.origin, point(px(0.), px(0.)));
+        assert_eq!(
+            region.size,
+            size(px(1155.), px(45.)),
+            "the drag region spans the window and the header height"
+        );
+        for selector in [
+            "aurora-sidebar-toggle",
+            "aurora-files",
+            "aurora-top-right",
+        ] {
+            let control = cx.debug_bounds(selector).expect("header control");
+            assert!(
+                control.left() >= region.left()
+                    && control.right() <= region.right()
+                    && control.top() >= region.top()
+                    && control.bottom() <= region.bottom(),
+                "{selector} sits inside the drag strip: {control:?} / {region:?}"
+            );
+        }
+        // Controls stay above the drag layer: clicking Files swaps the dock and
+        // never reaches the drag handler beneath it. The test platform's window
+        // does not implement `start_window_move` (it panics), so the move
+        // itself is not exercised; this proves the control owns the press.
+        let drags_before = app.read_with(cx, |app, _| app.aurora_drag_begins.get());
+        let files = cx.debug_bounds("aurora-files").expect("files button");
+        cx.simulate_click(files.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(
+            app.read_with(cx, |app, _| app.sidebar_tab == SidebarTab::Files),
+            "the Files control wins over the drag layer"
+        );
+        assert_eq!(
+            app.read_with(cx, |app, _| app.aurora_drag_begins.get()),
+            drags_before,
+            "a header control consumes the press before the drag layer"
+        );
     }
 
 }

@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 vela-core = { workspace = true }
 vela-opencode = { workspace = true }
+vela-dsh = { workspace = true }
 vela-terminal = { workspace = true }
 anyhow = { workspace = true }
 base64 = "0.22"

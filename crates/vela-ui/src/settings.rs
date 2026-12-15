@@ -76,6 +76,7 @@ pub(crate) fn appearance_page(
             move |handle, gutter| {
                 div()
                     .id("appearance-page-scroll")
+                    .debug_selector(|| "appearance-page-scroll".into())
                     .w_full()
                     .h_full()
                     .min_w_0()

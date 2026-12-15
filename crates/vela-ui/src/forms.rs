@@ -75,6 +75,9 @@ impl FormDock {
             for field in &form.fields {
                 let key = state_key(form, field);
                 valid.insert(key.clone());
+                if field.kind == FormKind::Text {
+                    valid.extend(field.options.iter().map(|option| format!("{key}:{}", option.value)));
+                }
                 match field.kind {
                     FormKind::Text | FormKind::Number | FormKind::Integer => {
                         if field.options.is_empty() {
@@ -97,8 +100,12 @@ impl FormDock {
                                 entry.insert(input);
                             }
                         } else {
-                            let default = text_default(field);
-                            state.selections.entry(key).or_insert(default);
+                            let selection = state.selections.entry(key).or_default();
+                            if !field.options.iter().any(|option| option.value == *selection) {
+                                let default = text_default(field);
+                                *selection = field.options.iter().find(|option| option.value == default)
+                                    .map(|option| option.value.clone()).unwrap_or_default();
+                            }
                         }
                     }
                     FormKind::Boolean => {
@@ -343,28 +350,43 @@ impl FormDock {
                     .states
                     .get(&form.id)
                     .and_then(|state| state.selections.get(&key).cloned());
-                body = body.flex().flex_wrap().gap(px(5.));
-                for option in &field.options {
+                body = body.flex().flex_col().gap(px(4.));
+                for (index, option) in field.options.iter().enumerate() {
+                    let id = format!("{key}:{}", option.value);
+                    let focus = self.focus(id.clone(), cx);
+                    let active = selected.as_deref() == Some(option.value.as_str());
                     let value = option.value.clone();
-                    let key = key.clone();
-                    let label = if selected.as_deref() == Some(option.value.as_str()) {
-                        format!("✓ {}", option.label)
-                    } else {
-                        option.label.clone()
-                    };
-                    body = body.child(Self::chip(
-                        format!("{key}:{}", option.value),
-                        label,
-                        selected.as_deref() == Some(option.value.as_str()),
-                        cx,
-                        move |this, _| {
-                            this.states
-                                .entry(form_id_for_state(&key))
-                                .or_default()
-                                .selections
-                                .insert(key.clone(), value.clone());
-                        },
-                    ));
+                    let field_key = key.clone();
+                    let request = form.id.clone();
+                    body = body.child(
+                        div()
+                            .id(SharedString::from(id.clone()))
+                            .debug_selector(move || id.clone())
+                            .role(Role::Button)
+                            .aria_label(option.label.clone())
+                            .aria_selected(active)
+                            .aria_position_in_set(index + 1)
+                            .aria_size_of_set(field.options.len())
+                            .track_focus(&focus)
+                            .w_full().flex().items_center().gap(px(8.))
+                            .rounded(px(6.)).px(px(8.)).py(px(5.))
+                            .border_1().border_color(theme.border)
+                            .bg(if active { theme.selected } else { theme.inset })
+                            .text_size(px(12.)).text_color(theme.text)
+                            .cursor_pointer()
+                            .hover(|row| row.bg(theme.selected))
+                            .focus_visible(|row| row.border_color(theme.accent))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                window.focus(&focus, cx);
+                                this.states.entry(request.clone()).or_default()
+                                    .selections.insert(field_key.clone(), value.clone());
+                                cx.notify();
+                            }))
+                            .child(div().flex_none().text_color(theme.dim).child((index + 1).to_string()))
+                            .child(div().min_w_0().flex().flex_col().child(option.label.clone())
+                                .when_some(option.description.clone(), |label, detail|
+                                    label.child(div().text_size(px(11.)).text_color(theme.dim).child(detail)))),
+                    );
                 }
             }
             FormKind::Text | FormKind::Number | FormKind::Integer => {
@@ -378,6 +400,8 @@ impl FormDock {
                         div()
                             .id(SharedString::from(format!("form-input-wrap-{key}")))
                             .w_full()
+                            .text_size(px(12.))
+                            .line_height(px(17.))
                             .p(px(4.))
                             .rounded(px(5.))
                             .border_1()
@@ -532,6 +556,7 @@ impl Render for FormDock {
             .id("agent-form-dock")
             .role(Role::Region)
             .aria_label("Agent forms")
+            .items_center()
             .w_full()
             .flex_shrink_0()
             .flex()
@@ -558,6 +583,7 @@ impl Render for FormDock {
                 div()
                     .id(SharedString::from(format!("agent-form-{}", form.id)))
                     .w_full()
+                    .max_w(px(super::AGENT_COMPOSER_MAX_WIDTH))
                     .rounded(px(10.))
                     .border_1()
                     .border_color(theme.border_strong)
@@ -577,6 +603,7 @@ impl Render for FormDock {
                     .child(
                         div()
                             .flex()
+                            .justify_end()
                             .items_center()
                             .gap(px(6.))
                             .child(
@@ -665,6 +692,32 @@ mod tests {
             options: Vec::new(),
             default: None,
         }
+    }
+
+    #[gpui::test]
+    fn refreshed_question_preserves_only_a_current_choice(cx: &mut TestAppContext) {
+        let mut choice = field("source", FormKind::Text, true);
+        choice.options = ["garden", "pantry"].map(|v| vela_opencode::FormOption {
+            value: v.into(), label: v.into(), description: None,
+        }).into();
+        let mut question = FormRequest {
+            id: "question".into(), session_id: "ses".into(), title: "Which notes?".into(),
+            fields: vec![choice],
+        };
+        let (dock, cx) = cx.add_window_view(|_, cx| FormDock::new(cx));
+        dock.update(cx, |dock, cx| dock.set_forms(vec![question.clone()], cx));
+        cx.simulate_resize(size(px(500.), px(320.)));
+        cx.draw(point(px(0.), px(0.)), size(px(500.), px(320.)), |_, _| dock.clone().into_any_element());
+        let first = cx.debug_bounds("question:source:garden").unwrap();
+        let second = cx.debug_bounds("question:source:pantry").unwrap();
+        assert!(first.bottom() <= second.top());
+        assert!(!dock.read_with(cx, |dock, cx| dock.complete(&question, cx)));
+        cx.simulate_click(first.center(), Modifiers::default());
+        assert!(dock.read_with(cx, |dock, cx| dock.complete(&question, cx)));
+        assert_eq!(dock.read_with(cx, |dock, cx| dock.answers(&question,cx)["source"].clone()), "garden");
+        question.fields[0].options.remove(0);
+        dock.update(cx, |dock, cx| dock.set_forms(vec![question.clone()], cx));
+        assert!(!dock.read_with(cx, |dock, cx| dock.complete(&question, cx)));
     }
 
     #[gpui::test]

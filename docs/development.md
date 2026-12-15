@@ -179,12 +179,23 @@ and exits after the workload. It does not capture the screen. Native
 scene timing measures the end of GPUI's draw for the frame with the observed
 revision. It does not measure GPU completion or monitor scanout.
 Pass a second argument of `ordinary`, `paragraph`, `fence`, or `table` to
-isolate the final payload. The default `combined` also sends a 1 MiB tool result
+isolate the final payload. Use `VELA_WINDOW_SCREEN=non-main` to place the benchmark on a secondary display.
+The `1 garden 1` workload plays a short synthetic turn with commentary, two
+reads, reasoning and a streamed Markdown table for window-only capture.
+Use `1 layout 1` for a streamed answer with headings, inline paths, a command,
+lists, a table, a quotation and a code block. Set `VELA_BENCH_WIDTH=280`
+for the narrow side panel, another supported width in pixels for a wider
+panel or `full` for Agent Mode. The fixture prints the actual list width and
+exercises the work and command disclosures after the answer settles.
+The default `combined` also sends a 1 MiB tool result
 with the tool disclosure closed. The `tool` case opens that output without the
 oversized Markdown sections.
-Set `VELA_TRANSCRIPT_VISUAL_CHECK=1` with `8 tool 8` to exercise composer
-typing and a wheel event in the fixture window, verify the reading anchor and
-settled tile bounds, and keep the settled window visible for eight seconds.
+Set `VELA_TRANSCRIPT_VISUAL_CHECK=1` with `1 tool 1` to exercise composer
+typing and a wheel event in the fixture window, verify the immediate scroll,
+reading anchor and settled panel bounds, and keep the settled window visible
+for eight seconds. The eight-panel workload requires eight visible transcripts.
+The current focused Agent Mode mounts one and fails that workload's visibility
+check before timing starts.
 
 The `--offline` migration wrapper remains available when the repo-local cache
 exists:

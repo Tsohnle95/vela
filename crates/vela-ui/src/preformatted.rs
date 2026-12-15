@@ -179,12 +179,19 @@ fn paint_selection(
             )
             .chain(std::iter::once(line.len()))
             .collect::<Vec<_>>();
+        // A selection that ends on an earlier line must not be measured against
+        // this one: `range.end - text_start` underflowed and aborted the app.
+        if range.end <= text_start {
+            break;
+        }
         for pair in boundaries.windows(2) {
-            let start = range.start.max(text_start + pair[0]) - text_start;
-            let end = range.end.min(text_start + pair[1]) - text_start;
-            if start >= end {
+            let Some(local) =
+                line_selection(range, text_start + pair[0], text_start + pair[1])
+            else {
                 continue;
-            }
+            };
+            let start = local.start;
+            let end = local.end;
             let (Some(start), Some(end)) = (
                 line.position_for_index(start, layout.line_height),
                 line.position_for_index(end, layout.line_height),
@@ -206,6 +213,23 @@ fn paint_selection(
         top += wrapped_height(line, layout.line_height);
         text_start += line.len() + 1;
     }
+}
+
+/// Clamp a document selection to one wrapped row's byte span, returning offsets
+/// relative to that row. `None` when the selection does not intersect it — the
+/// subtraction that used to run here underflowed when the selection ended on an
+/// earlier line, which aborted the whole app from inside paint.
+fn line_selection(
+    range: &std::ops::Range<usize>,
+    text_start: usize,
+    text_end: usize,
+) -> Option<std::ops::Range<usize>> {
+    let start = range.start.max(text_start);
+    let end = range.end.min(text_end);
+    if start >= end {
+        return None;
+    }
+    Some((start - text_start)..(end - text_start))
 }
 
 fn next_tab_stop(x: Pixels, space: Pixels) -> Pixels {
@@ -549,6 +573,17 @@ impl Element for PreformattedText {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[::core::prelude::v1::test]
+    fn a_selection_before_a_line_is_skipped_instead_of_underflowing() {
+        // Regression: a selection ending on an earlier line was subtracted from
+        // a later line's start, underflowed usize and aborted the app in paint.
+        assert_eq!(line_selection(&(2..5), 10, 20), None);
+        assert_eq!(line_selection(&(30..40), 10, 20), None);
+        assert_eq!(line_selection(&(12..18), 10, 20), Some(2..8));
+        assert_eq!(line_selection(&(0..100), 10, 20), Some(0..10));
+        assert_eq!(line_selection(&(10..10), 10, 20), None);
+    }
+
     #[::core::prelude::v1::test]
     fn css_tabs_use_measured_spaces_and_advance_at_least_half_a_character() {
         assert_eq!(next_tab_stop(px(0.), px(7.5)), px(15.));

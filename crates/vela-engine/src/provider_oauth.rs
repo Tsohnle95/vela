@@ -2,13 +2,11 @@
 //! that arrives after its view closed. No UI timer or current workspace lookup
 //! may retarget polling, code submission or cleanup to another workspace.
 use crate::EngineUpdate;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
-use vela_opencode::{
-    Client,
-    providers::{OAuthAttempt, OAuthStatus},
-};
+use vela_core::runtime::{OAuthAttempt, OAuthStatus, Runtime};
 
 pub struct ProviderOAuthRequest {
     pub flow_id: u64,
@@ -31,7 +29,7 @@ pub(crate) struct Lease {
     pub code: mpsc::UnboundedSender<String>,
 }
 pub(crate) fn spawn(
-    client: Client,
+    client: Arc<dyn Runtime>,
     request: ProviderOAuthRequest,
     cancel: CancellationToken,
     updates: broadcast::Sender<EngineUpdate>,
@@ -146,7 +144,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::sync::{Arc, Mutex};
     use tokio::sync::{Notify, oneshot};
-    use vela_opencode::service::Endpoint;
+    use vela_opencode::{Client, service::Endpoint};
 
     #[derive(Clone, Default)]
     struct Fixture {
@@ -209,7 +207,7 @@ mod tests {
         state.cancels.lock().unwrap().push(attempt);
         axum::http::StatusCode::NO_CONTENT
     }
-    async fn fixture() -> (Client, Fixture) {
+    async fn fixture() -> (Arc<dyn Runtime>, Fixture) {
         let state = Fixture::default();
         let router = Router::new()
             .route("/api/integration/{id}/connect/oauth", post(start))
@@ -227,7 +225,7 @@ mod tests {
         tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
-        (
+        let client: Arc<dyn Runtime> = Arc::new(
             Client::new(Endpoint {
                 url: format!("http://{address}"),
                 auth: None,
@@ -235,11 +233,11 @@ mod tests {
                 pid: None,
             })
             .unwrap(),
-            state,
-        )
+        );
+        (client, state)
     }
     fn begin(
-        client: Client,
+        client: Arc<dyn Runtime>,
         method: &str,
     ) -> (
         Lease,

@@ -1,19 +1,7 @@
 //! Composer command/skill catalog normalization.
 use serde_json::Value;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CommandKind {
-    Builtin,
-    Command,
-    Skill,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommandOption {
-    pub name: String,
-    pub description: Option<String>,
-    pub kind: CommandKind,
-}
+pub use vela_core::runtime::{CommandKind, CommandOption};
 
 pub fn builtins() -> Vec<CommandOption> {
     vec![

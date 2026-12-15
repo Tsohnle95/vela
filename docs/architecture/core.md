@@ -41,9 +41,9 @@ an enforceable architecture rule, not a convention. See
   text uses `#0`); tool/reasoning rows use the part ID; synthetic rows use
   `{message_id}:activity`, `:error`, or `:retry`. Stable IDs let the list
   splices rows instead of resetting, and let layout retain measured heights.
-- **Completed work is reused.** The per-part cache stores byte ranges and
-  projected blocks. If a growing part still matches its previous prefix, only
-  the last block is reparsed. A snapshot replacement reparses that part only.
+- **Completed work is reused.** Each publication parses Markdown boundaries in the changed
+  part so later input can reinterpret a list, fence or table. Unchanged row
+  text shares its previous allocation. Other parts retain their cached blocks.
 - **Text is shared, not copied per row.** Blocks hold `Arc<str>`; cloning the
   block list is pointer-copy work, not character-copy work.
 - **Streaming fences stay plain until settled.** An unclosed Markdown fence is
@@ -77,7 +77,8 @@ semicolon/conditional separators. Presentation classification never authorizes
 execution. Successful unsupported scripts/loops remain in the shared summary;
 known destructive/external operations surface individually with human labels.
 Runtime warnings are diagnostic lines, not arbitrary mentions in file contents.
-Raw commands require explicit disclosure.
+A running local command can supply a bounded single-line preview. Settled
+commands return to category summaries and require disclosure for details.
 
 ## Markdown boundaries
 
@@ -85,7 +86,9 @@ Raw commands require explicit disclosure.
 paragraphs, headings, lists, and fenced code. They never split inside a fence
 and tolerate an unclosed fence while streaming. `PreparedMarkdown` resolves
 references against the original message part, retains exact source separately
-from provisional display repairs, and reuses unchanged syntax. Its limits
+from provisional display repairs, and reuses unchanged syntax. Emphasis repair
+looks only at the unfinished line, ignoring list bullets, escapes and code
+contents. Copy and replay still use the original Markdown. Its limits
 bound retained derived syntax, not raw transcript bytes or process memory.
 The engine prepares snapshots; `vela-ui::markdown_view` owns native styling,
 selection, and geometry. A snapshot miss in a transcript renders shared raw

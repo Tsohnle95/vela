@@ -144,6 +144,10 @@ pub struct TextInput {
     settings_field: bool,
     browser_field: bool,
     sidebar_field: bool,
+    sidebar_field_id: &'static str,
+    /// Rendered-test selector for the input surface and its placeholder layer.
+    /// Surfaces that own a distinct input geometry (the composer) override it.
+    debug_id: &'static str,
     multiline: bool,
     selecting: bool,
     lines: Vec<PaintedLine>,
@@ -221,6 +225,8 @@ impl TextInput {
             settings_field: false,
             browser_field: false,
             sidebar_field: false,
+            sidebar_field_id: "",
+            debug_id: "native-text-input",
             multiline,
             selecting: false,
             lines: vec![],
@@ -275,9 +281,19 @@ impl TextInput {
     /// pill and its placeholder's line box is clipped by the field's own
     /// overflow mask.
     pub fn use_sidebar_field(&mut self) {
+        self.use_inset_field("session-filter-input");
+    }
+    /// A tree row's inline name field. Same geometry as the sidebar inset
+    /// field, but with its own selector: the explorer's create/rename row is
+    /// an editable tree row, not the session filter.
+    pub fn use_tree_field(&mut self) {
+        self.use_inset_field("explorer-entry-input");
+    }
+    fn use_inset_field(&mut self, debug_id: &'static str) {
         self.settings_field = false;
         self.browser_field = false;
         self.sidebar_field = true;
+        self.sidebar_field_id = debug_id;
         self.line_height = px(18.);
     }
     fn displayed_text(&self) -> SharedString {
@@ -356,6 +372,24 @@ impl TextInput {
     }
     pub fn set_placeholder(&mut self, text: &'static str) {
         self.placeholder = text.into();
+    }
+    /// Adopt the line height declared by the containing surface. The input
+    /// measures, paints and spaces its placeholder lines with this value, so a
+    /// wrapper that declares a taller line box must pass it down; otherwise the
+    /// measured surface is shorter than the placeholder's laid-out text and
+    /// `overflow_hidden` clips the last row.
+    pub fn use_line_height(&mut self, line_height: Pixels) {
+        self.line_height = line_height;
+    }
+    /// Attach a rendered-test selector for this input surface and its
+    /// placeholder layer (`{id}-placeholder`).
+    pub fn use_debug_id(&mut self, id: &'static str) {
+        self.debug_id = id;
+    }
+    /// Test-only readback for rendered placeholder assertions.
+    #[cfg(test)]
+    pub(crate) fn placeholder_text(&self) -> &str {
+        &self.placeholder
     }
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.user_edited = true;
@@ -955,8 +989,10 @@ impl Render for TextInput {
         }
         let weak = cx.weak_entity();
         let theme = Theme::default();
+        let debug_id = self.debug_id;
         div()
             .id("native-text-input")
+            .debug_selector(move || debug_id.into())
             .role(if self.secure {
                 Role::PasswordInput
             } else if self.multiline {
@@ -1022,8 +1058,9 @@ impl Render for TextInput {
                     })
             })
             .when(self.sidebar_field, |input| {
+                let field_id = self.sidebar_field_id;
                 input
-                    .debug_selector(|| "session-filter-input".into())
+                    .debug_selector(move || field_id.into())
                     .h_full()
                     .flex()
                     .items_center()
@@ -1096,6 +1133,13 @@ impl Render for TextInput {
                         .absolute()
                         .top_0()
                         .left_0()
+                        // Lay the placeholder out with the input's own line
+                        // metrics. Otherwise it inherits the wrapper's text
+                        // style line height while `InputElement` reserves
+                        // `self.line_height` per row, and the shorter surface
+                        // clips the last placeholder row.
+                        .line_height(self.line_height)
+                        .debug_selector(move || format!("{debug_id}-placeholder"))
                         .when(self.settings_field, |placeholder| {
                             placeholder.top(px(7.)).left(px(9.))
                         })
@@ -1106,7 +1150,12 @@ impl Render for TextInput {
                                 .text_color(rgb(0x757575))
                         })
                         .when(self.sidebar_field, |placeholder| {
-                            placeholder.h_full().flex().items_center()
+                            let field_id = self.sidebar_field_id;
+                            placeholder
+                                .debug_selector(move || format!("{field_id}-placeholder"))
+                                .h_full()
+                                .flex()
+                                .items_center()
                         })
                         .w_full()
                         .text_color(if self.browser_field {

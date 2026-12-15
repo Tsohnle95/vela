@@ -2,43 +2,7 @@
 //! field-by-field so one bad field never hides the rest of a form.
 use serde_json::Value;
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct FormOption {
-    pub value: String,
-    pub label: String,
-    pub description: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum FormKind {
-    Text,
-    Number,
-    Integer,
-    Boolean,
-    MultiSelect,
-    External,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct FormField {
-    pub key: String,
-    pub title: Option<String>,
-    pub description: Option<String>,
-    pub required: bool,
-    pub kind: FormKind,
-    pub placeholder: Option<String>,
-    pub url: Option<String>,
-    pub options: Vec<FormOption>,
-    pub default: Option<Value>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct FormRequest {
-    pub id: String,
-    pub session_id: String,
-    pub title: String,
-    pub fields: Vec<FormField>,
-}
+pub use vela_core::runtime::{FormField, FormKind, FormOption, FormRequest};
 
 fn string(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(str::to_owned)

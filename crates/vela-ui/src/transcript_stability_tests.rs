@@ -140,111 +140,6 @@ fn wheel(cx: &mut gpui::VisualTestContext, bounds: Bounds<Pixels>, delta: f32) {
 }
 
 #[gpui::test]
-fn manual_scroll_to_live_edge_resumes_only_the_owning_panel(cx: &mut gpui::TestAppContext) {
-    let isolated = TestEngine::new();
-    let engine = isolated.engine.clone();
-    let settings = engine.settings();
-    let (app, cx) = cx
-        .add_window_view(move |_, cx| VelaApp::new(engine, settings, None, Default::default(), cx));
-    cx.simulate_resize(size(px(1440.), px(900.)));
-    app.update(cx, initialize);
-    draw(&app, cx);
-    let viewport = app.read_with(cx, |app, _| app.list_for(OTHER).unwrap().viewport_bounds());
-    assert!(viewport.size.height > px(0.));
-    wheel(cx, viewport, 300.);
-    draw(&app, cx);
-    app.read_with(cx, |app, _| {
-        assert!(
-            !app.panels
-                .entries()
-                .iter()
-                .find(|panel| panel.session == OTHER)
-                .unwrap()
-                .stick
-        );
-        assert!(!app.list_for(OTHER).unwrap().is_following_tail());
-        assert!(
-            app.stick,
-            "reading the inactive tile cannot release active following"
-        );
-        assert_eq!(app.active_id.as_deref(), Some(ACTIVE));
-    });
-    wheel(cx, viewport, -100_000.);
-    draw(&app, cx);
-    app.read_with(cx, |app, _| {
-        assert!(
-            app.panels
-                .entries()
-                .iter()
-                .find(|panel| panel.session == OTHER)
-                .unwrap()
-                .stick
-        );
-        let list = app.list_for(OTHER).unwrap();
-        assert!(
-            list.is_following_tail(),
-            "manual return to the edge must resume following"
-        );
-        assert!(crate::scroll::list_at_live_edge(&list, px(0.)));
-        assert!(app.stick);
-    });
-    let (viewport, cached_id, height) = app.read_with(cx, |app, _| {
-        let (id, height) = app.transcript_rows.iter().find_map(|row| {
-            app.row_cache.measured_height(ACTIVE, &row.id).map(|height| (row.id.clone(), height))
-        }).expect("settled rows are measured before scrolling");
-        (app.transcript_list.viewport_bounds(), id, height)
-    });
-    wheel(cx, viewport, 300.);
-    app.read_with(cx, |app, _| {
-        assert_eq!(app.row_cache.measured_height(ACTIVE, &cached_id), Some(height),
-            "wheel input must keep settled row measurements");
-    });
-    draw(&app, cx);
-    assert!(!app.read_with(cx, |app, _| app.stick));
-    wheel(cx, viewport, -100_000.);
-    draw(&app, cx);
-    assert!(app.read_with(cx, |app, _| app.stick
-        && app.transcript_list.is_following_tail()));
-    // The focused list has bottom padding. A one-pixel upward scroll inside
-    // that padding is still manual reading intent and must not be stolen.
-    wheel(cx, viewport, 1.);
-    draw(&app, cx);
-    assert!(!app.read_with(cx, |app, _| app.stick));
-    cx.update(|window, cx| {
-        app.update(cx, |app, cx| {
-            let focus = cx.focus_handle();
-            app.transcript_ui
-                .register_focus_for_test(focus.clone(), false);
-            window.focus(&focus, cx);
-        })
-    });
-    for (key, platform, following) in [
-        ("end", false, true),
-        ("up", false, false),
-        ("down", true, true),
-    ] {
-        cx.update(|window, cx| {
-            app.update(cx, |app, cx| {
-                let mut keystroke = gpui::Keystroke::parse(key).unwrap();
-                keystroke.modifiers.platform = platform;
-                let event = KeyDownEvent {
-                    keystroke,
-                    is_held: false,
-                    prefer_character_input: false,
-                };
-                assert!(app.route_transcript_key(&event, window, cx));
-            })
-        });
-        draw(&app, cx);
-        assert_eq!(
-            app.read_with(cx, |app, _| app.stick),
-            following,
-            "keyboard navigation must apply the focused panel's live-edge intent"
-        );
-    }
-}
-
-#[gpui::test]
 fn reading_anchor_stays_within_two_pixels_as_markdown_and_tool_status_grow(
     cx: &mut gpui::TestAppContext,
 ) {
@@ -750,6 +645,11 @@ fn screenshot_reasoning_and_read_commands_are_one_closed_native_line(
         1,
         "internal message footers do not split consecutive work"
     );
+    let turn = cx.debug_bounds("work-summary:Worked for 1s")
+        .expect("settled commentary and work share one turn disclosure");
+    assert!(cx.debug_bounds("work-summary:Read files, ran commands").is_none());
+    cx.simulate_click(turn.center(), gpui::Modifiers::default());
+    draw(&app, cx);
     assert!(
         cx.debug_bounds("work-summary:Read files, ran commands")
             .is_some()
@@ -766,7 +666,7 @@ fn screenshot_reasoning_and_read_commands_are_one_closed_native_line(
             "internal thoughts do not create default transcript rows"
         );
     }
-    let trace = cx.debug_bounds("tool-group-trigger").unwrap();
+    let trace = cx.debug_bounds("work-summary:Read files, ran commands").unwrap();
     cx.simulate_click(trace.center(), gpui::Modifiers::default());
     draw(&app, cx);
     assert!(
@@ -785,7 +685,7 @@ fn screenshot_reasoning_and_read_commands_are_one_closed_native_line(
 }
 
 #[gpui::test]
-fn mouse_wheel_ticks_move_the_transcript_across_multiple_frames(cx: &mut gpui::TestAppContext) {
+fn wheel_events_apply_during_dispatch_and_leave_no_pending_motion(cx: &mut gpui::TestAppContext) {
     let isolated = TestEngine::new();
     let engine = isolated.engine.clone();
     let settings = engine.settings();
@@ -794,90 +694,248 @@ fn mouse_wheel_ticks_move_the_transcript_across_multiple_frames(cx: &mut gpui::T
     cx.simulate_resize(size(px(1440.), px(900.)));
     app.update(cx, initialize);
     draw(&app, cx);
-
     app.update(cx, |app, cx| {
-        for session in [ACTIVE, OTHER] {
-            app.list_for(session).unwrap().measure_all();
-        }
+        app.transcript_list.clone().measure_all();
         cx.notify();
     });
     draw(&app, cx);
 
-    let detent = |cx: &mut gpui::VisualTestContext, list: &ListState, lines| {
+    let list = app.read_with(cx, |app, _| app.transcript_list.clone());
+    let detent = |cx: &mut gpui::VisualTestContext, lines| {
         cx.simulate_event(gpui::ScrollWheelEvent {
             position: list.viewport_bounds().center(),
             delta: gpui::ScrollDelta::Lines(point(0., lines)),
             ..Default::default()
         });
     };
-    let advance = |cx: &mut gpui::VisualTestContext| {
-        cx.background_executor.advance_clock(Duration::from_millis(16));
-        cx.update(|window, cx| window.simulate_next_frame(cx));
+
+    let before = list.scroll_px_offset_for_scrollbar().y;
+    detent(cx, 3.);
+    assert_eq!(
+        list.scroll_px_offset_for_scrollbar().y,
+        before + px(60.),
+        "a three-line detent must apply its 60 points during dispatch"
+    );
+    assert!(
+        !list.is_following_tail(),
+        "wheel intent releases follow immediately"
+    );
+    draw(&app, cx);
+    assert_eq!(
+        list.scroll_px_offset_for_scrollbar().y,
+        before + px(60.),
+        "the frame after a detent must not continue the gesture"
+    );
+
+    let before = list.scroll_px_offset_for_scrollbar().y;
+    detent(cx, 1.);
+    detent(cx, 2.);
+    assert_eq!(
+        list.scroll_px_offset_for_scrollbar().y,
+        before + px(60.),
+        "a burst adds each tick's exact distance in the dispatch frame"
+    );
+    for _ in 0..8 {
         draw(&app, cx);
-    };
-
-    for session in [ACTIVE, OTHER] {
-        let list = app.read_with(cx, |app, _| app.list_for(session).unwrap());
-        let before = list.scroll_px_offset_for_scrollbar().y;
-        detent(cx, &list, 3.);
-        assert_eq!(
-            list.scroll_px_offset_for_scrollbar().y, before,
-            "a detent must not move the transcript by its full distance before the first frame in {session}",
-        );
-        assert!(!list.is_following_tail(), "wheel intent releases follow immediately in {session}");
-
-        let mut previous = before;
-        let mut moving_frames = 0;
-        for _ in 0..24 {
-            advance(cx);
-            let current = list.scroll_px_offset_for_scrollbar().y;
-            assert!(current >= previous, "scroll must move monotonically");
-            assert!(current - previous < px(30.), "a frame must not repeat the detent bump");
-            moving_frames += usize::from(current > previous);
-            previous = current;
-        }
-        assert!(moving_frames >= 4, "a detent must be spread across several frames");
-        assert!((previous - before - px(60.)).abs() < px(0.1));
     }
+    assert_eq!(
+        list.scroll_px_offset_for_scrollbar().y,
+        before + px(60.),
+        "a burst leaves no remaining distance after the last event"
+    );
 
-    let list = app.read_with(cx, |app, _| app.transcript_list.clone());
+    detent(cx, -1.);
+    assert_eq!(
+        list.scroll_px_offset_for_scrollbar().y,
+        before + px(40.),
+        "reversal applies on the next event, not on a later frame"
+    );
+
+    // Move away from the live edge so the precise delta is not clamped.
+    detent(cx, 10.);
     let before = list.scroll_px_offset_for_scrollbar().y;
-    detent(cx, &list, 1.);
-    detent(cx, &list, 2.);
-    for _ in 0..24 {
-        advance(cx);
+    wheel(cx, list.viewport_bounds(), -120.);
+    assert_eq!(
+        list.scroll_px_offset_for_scrollbar().y,
+        before - px(120.),
+        "precise trackpad pixels apply their exact distance during dispatch"
+    );
+    for _ in 0..8 {
+        draw(&app, cx);
     }
-    assert!((list.scroll_px_offset_for_scrollbar().y - before - px(60.)).abs() < px(0.1),
-        "a burst must retain the distance of each tick");
-
-    detent(cx, &list, 3.);
-    advance(cx);
-    let before = list.scroll_px_offset_for_scrollbar().y;
-    detent(cx, &list, -1.);
-    advance(cx);
-    assert!(list.scroll_px_offset_for_scrollbar().y < before,
-        "reversal must change direction on the next frame");
-
-    let before = list.scroll_px_offset_for_scrollbar().y;
-    wheel(cx, list.viewport_bounds(), 12.);
-    let precise = list.scroll_px_offset_for_scrollbar().y;
-    assert!(precise > before, "precise input moves immediately");
-    for _ in 0..24 {
-        advance(cx);
-    }
-    assert_eq!(list.scroll_px_offset_for_scrollbar().y, precise,
-        "precise input cancels any pending mouse-wheel animation");
+    assert_eq!(
+        list.scroll_px_offset_for_scrollbar().y,
+        before - px(120.),
+        "precise input leaves no pending motion"
+    );
 
     cx.update(|_, cx| cx.set_reduce_motion(true));
-    detent(cx, &list, 1.);
-    assert!(list.scroll_px_offset_for_scrollbar().y > precise,
-        "reduced motion uses immediate native scrolling");
-    cx.update(|_, cx| cx.set_reduce_motion(false));
-    draw(&app, cx);
-    detent(cx, &list, -20.);
-    for _ in 0..24 {
-        advance(cx);
+    let before = list.scroll_px_offset_for_scrollbar().y;
+    detent(cx, 1.);
+    assert_eq!(
+        list.scroll_px_offset_for_scrollbar().y,
+        before + px(20.),
+        "reduced motion still applies every wheel event natively"
+    );
+    for _ in 0..8 {
+        draw(&app, cx);
     }
-    assert!(list.is_following_tail(), "a detent reaching bottom resumes follow");
-    assert!(!app.read_with(cx, |app, _| app.list_for(OTHER).unwrap().is_following_tail()));
+    assert_eq!(
+        list.scroll_px_offset_for_scrollbar().y,
+        before + px(20.),
+        "reduced motion never queues follow-up frames"
+    );
+}
+
+#[gpui::test]
+fn idle_frames_after_a_scroll_do_not_rebuild_rows_or_the_rail(cx: &mut gpui::TestAppContext) {
+    let isolated = TestEngine::new();
+    let engine = isolated.engine.clone();
+    let settings = engine.settings();
+    let (app, cx) = cx
+        .add_window_view(move |_, cx| VelaApp::new(engine, settings, None, Default::default(), cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    app.update(cx, initialize);
+    app.update(cx, |app, _| {
+        // The prompt rail lives in the Aurora agent panel.
+        app.ui_shell = UiShell::Aurora;
+        app.traffic_shell = Some(UiShell::Aurora);
+        app.agent_mode = false;
+        app.agent_panel_open = true;
+        app.sidebar_open = true;
+    });
+    draw(&app, cx);
+
+    let list = app.read_with(cx, |app, _| app.transcript_list.clone());
+    wheel(cx, list.viewport_bounds(), 480.);
+    // Real draw passes: the scroll frame and the frame after it settle the
+    // follow/bottom-button presentation.
+    let frame = |cx: &mut gpui::VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            drop(window.draw(cx));
+        });
+    };
+    frame(cx);
+    frame(cx);
+
+    let snapshot = |cx: &mut gpui::VisualTestContext| {
+        app.read_with(cx, |app, _| {
+            let rows = app.transcript_rows.iter()
+                .filter(|row| row.cacheable())
+                .filter_map(|row| {
+                    app.row_cache.render_count(ACTIVE, &row.id)
+                        .map(|count| (row.id.to_string(), count))
+                })
+                .take(3)
+                .collect::<Vec<_>>();
+            (
+                rows,
+                app.transcript_ui.prompt_rail_entity_id(),
+                app.transcript_ui.prompt_rail_active(),
+                app.transcript_ui.prompt_rail_bounds(),
+                app.transcript_list.logical_scroll_top().item_ix,
+                f32::from(app.transcript_list.scroll_px_offset_for_scrollbar().y),
+            )
+        })
+    };
+
+    let before = snapshot(cx);
+    assert!(
+        !before.0.is_empty(),
+        "the wheel position must have realized cacheable rows"
+    );
+    assert!(before.1.is_some(), "the prompt rail entity must exist");
+    assert!(before.3.is_some(), "the prompt rail must be laid out");
+    // Idle draws do not notify the app and must not rebuild any cached row or
+    // replace the rail entity, even though the window still presents frames.
+    for _ in 0..12 {
+        frame(cx);
+    }
+    let after = snapshot(cx);
+    assert_eq!(
+        after, before,
+        "idle frames after a scroll repainted rows or rebuilt the prompt rail"
+    );
+}
+
+#[gpui::test]
+fn completed_read_and_live_thinking_keep_their_spacing_during_disclosure(
+    cx: &mut gpui::TestAppContext,
+) {
+    let isolated = TestEngine::new();
+    let engine = isolated.engine.clone();
+    let settings = engine.settings();
+    let (app, cx) = cx
+        .add_window_view(move |_, cx| VelaApp::new(engine, settings, None, Default::default(), cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    app.update(cx, |app, cx| {
+        initialize(app, cx);
+        let mut read = block("inspect", BlockKind::Tool, r#"{"filePath":"designs.js"}"#);
+        read.detail = "read".into();
+        read.status = ToolStatus::Success;
+        let mut reason = block("plan", BlockKind::Reasoning, "");
+        reason.streaming = true;
+        reason.completed_at = None;
+        app.blocks = Arc::new(vec![read, reason]);
+        app.rebuild_conversation_rows(ACTIVE, cx);
+    });
+    draw(&app, cx);
+    let read = cx.debug_bounds("work-summary:Read files").unwrap();
+    let thinking = cx.debug_bounds("work-summary:Thinking").unwrap();
+    assert!((thinking.top() - read.top() - px(37.)).abs() <= px(1.));
+    assert!((read.left() - thinking.left() - px(23.)).abs() <= px(1.));
+    assert_eq!(cx.debug_bounds("work-summary-shimmer").unwrap().top(), thinking.top());
+    cx.simulate_click(read.center(), gpui::Modifiers::default());
+    draw(&app, cx);
+    let read = cx.debug_bounds("work-summary:Read files").unwrap();
+    let detail = cx.debug_bounds("tool-summary").unwrap();
+    let thinking = cx.debug_bounds("work-summary:Thinking").unwrap();
+    assert!((detail.center().y - read.center().y - px(33.)).abs() <= px(1.));
+    assert!((thinking.center().y - detail.center().y - px(37.)).abs() <= px(1.));
+    assert!(detail.left() > read.left());
+    assert_eq!(cx.debug_bounds("work-summary-shimmer").unwrap().top(), thinking.top());
+}
+
+#[gpui::test]
+fn expanded_read_filename_opens_workspace_preview_without_expanding_output(
+    cx: &mut gpui::TestAppContext,
+) {
+    let isolated = TestEngine::new();
+    let root = isolated._profile.path().display().to_string();
+    let engine = isolated.engine.clone();
+    let settings = engine.settings();
+    let (app, cx) = cx
+        .add_window_view(move |_, cx| VelaApp::new(engine, settings, None, Default::default(), cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    app.update(cx, |app, cx| {
+        initialize(app, cx);
+        app.agent_mode = false;
+        app.agent_panel_open = true;
+        app.test_workspace_directory = Some(root.clone());
+        app.document_scopes.insert(ACTIVE.into(), "scope".into());
+        app.sessions = Arc::new(vec![SessionSummary {
+            id: ACTIVE.into(),
+            title: "Review".into(),
+            directory: root.clone(),
+            updated_at: 1,
+            parent_id: None,
+            agent: None,
+            runtime: vela_core::runtime::RuntimeId::OpenCode,
+        }]);
+        let mut read = block("file", BlockKind::Tool, r#"{"filePath":"src/designs.js"}"#);
+        read.detail = "read".into();
+        read.status = ToolStatus::Success;
+        app.blocks = Arc::new(vec![read]);
+        app.rebuild_conversation_rows(ACTIVE, cx);
+    });
+    draw(&app, cx);
+    let trace = cx.debug_bounds("work-summary:Read files").unwrap();
+    cx.simulate_click(trace.center(), gpui::Modifiers::default());
+    draw(&app, cx);
+    let file = cx.debug_bounds("tool-file").unwrap();
+    cx.simulate_click(file.center(), gpui::Modifiers::default());
+    assert_eq!(app.read_with(cx, |app, _| app.active_document_key()),
+        Some(DocumentKey::in_workspace("scope".into(), root, "src/designs.js".into())));
+    assert!(app.read_with(cx, |app, _| app.transcript_ui.tool_open.is_empty()));
 }

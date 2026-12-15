@@ -1,20 +1,23 @@
 //! Single-pass text highlight for a transcript work disclosure.
 
-use std::{rc::Rc, sync::Arc, time::Instant};
+use std::{rc::Rc, sync::Arc, time::{Duration, Instant}};
 
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId,
     Pixels, ShapedLine, SharedString, Style, TextRun, TruncateFrom, Window, div, point, prelude::*,
-    px, relative, size,
+    px, size,
 };
 
-const RADIUS: f32 = 25.;
-const SPEED: f32 = 114.;
+const RADIUS: f32 = 21.;
+const SPEED: f32 = 100.;
+const PERIOD: Duration = Duration::from_secs(3);
 const MAX_FRAME_SECONDS: f32 = 1. / 30.;
 
 struct Sweep {
     center: f32,
     last_frame: Option<Instant>,
+    cycle: Option<Instant>,
+    resting: bool,
 }
 
 impl Default for Sweep {
@@ -22,12 +25,23 @@ impl Default for Sweep {
         Self {
             center: -RADIUS,
             last_frame: None,
+            cycle: None,
+            resting: false,
         }
     }
 }
 
 impl Sweep {
-    fn advance(&mut self, now: Instant, width: f32) -> f32 {
+    fn advance(&mut self, now: Instant, width: f32) -> Option<f32> {
+        let start = *self.cycle.get_or_insert(now);
+        if self.resting {
+            if now < start + PERIOD {
+                return None;
+            }
+            self.resting = false;
+            self.last_frame = None;
+            self.cycle = Some(now);
+        }
         let seconds = self.last_frame.replace(now).map_or(0., |previous| {
             now.saturating_duration_since(previous)
                 .as_secs_f32()
@@ -38,8 +52,13 @@ impl Sweep {
         // title change can affect when the sweep ends, never its velocity.
         if self.center >= width + RADIUS {
             self.center = -RADIUS;
+            if now < start + PERIOD {
+                self.resting = true;
+                return None;
+            }
+            self.cycle = Some(now);
         }
-        self.center
+        Some(self.center)
     }
 }
 
@@ -52,7 +71,7 @@ pub(super) fn render(title: &Arc<str>, animate: bool) -> AnyElement {
     let selector = format!("work-summary:{title}");
     div()
         .debug_selector(move || selector.clone())
-        .flex_1()
+        .max_w_full()
         .min_w_0()
         .overflow_hidden()
         .child(
@@ -79,6 +98,7 @@ struct Memo {
     available: Pixels,
     line: Rc<ShapedLine>,
     sweep: Sweep,
+    wake: Option<gpui::Task<()>>,
 }
 
 impl Caption {
@@ -112,11 +132,13 @@ impl Caption {
                     available,
                     line: Rc::new(line),
                     sweep: previous.map_or_else(Sweep::default, |memo| memo.sweep),
+                    wake: None,
                 }
             }
         };
         if !self.animate {
             memo.sweep = Sweep::default();
+            memo.wake = None;
         }
         memo
     }
@@ -149,8 +171,15 @@ impl Element for Caption {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
+        let label = window.text_style();
+        let font_size = label.font_size.to_pixels(window.rem_size());
+        let run = label.to_run(self.title.len());
+        let line = window.text_system().shape_line(self.title.clone(), font_size, &[run], None);
         let style = Style {
-            size: size(relative(1.).into(), px(19.).into()),
+            size: size(line.width().ceil().into(), px(19.).into()),
+            // Lay the shaped line out against the flex allocation. Otherwise
+            // its parent clips the end before prepare() can add an ellipsis.
+            max_size: size(gpui::relative(1.).into(), px(19.).into()),
             ..Default::default()
         };
         (window.request_layout(style, [], cx), ())
@@ -163,19 +192,33 @@ impl Element for Caption {
         bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
         window: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> Self::PrepaintState {
         if bounds.intersect(&window.content_mask().bounds).is_empty() {
             return None;
         }
         window.with_element_state(id.expect("caption has an id"), |previous, window| {
             let mut memo = self.prepare(bounds, previous, window);
-            let center = self.animate.then(|| {
-                memo.sweep.advance(
-                    Instant::now(),
-                    f32::from(memo.line.width().min(memo.available)),
-                )
-            });
+            let center = if self.animate {
+                let now = Instant::now();
+                let width = f32::from(memo.line.width().min(memo.available));
+                let center = memo.sweep.advance(now, width);
+                // A short label is still for most of the cycle. Schedule a
+                // single wake, cancelled when this caption settles or unmounts.
+                if center.is_some() {
+                    memo.wake = None;
+                } else if memo.wake.is_none() {
+                    let delay = (memo.sweep.cycle.unwrap() + PERIOD).saturating_duration_since(now);
+                    let view = window.current_view();
+                    memo.wake = Some(window.spawn(cx, async move |cx| {
+                        cx.background_executor().timer(delay).await;
+                        let _ = cx.update(|_, cx| cx.notify(view));
+                    }));
+                }
+                center
+            } else {
+                None
+            };
             (Some((memo.line.clone(), memo.run.color, center)), memo)
         })
     }
@@ -229,19 +272,19 @@ impl Element for Caption {
 
 #[test]
 fn sweep_survives_title_growth_and_late_frames_without_jumping() {
-    use std::time::Duration;
-
     let start = Instant::now();
     let mut sweep = Sweep::default();
     sweep.advance(start, 60.);
-    let first = sweep.advance(start + Duration::from_millis(16), 60.);
-    let wider = sweep.advance(start + Duration::from_millis(32), 150.);
+    let first = sweep.advance(start + Duration::from_millis(16), 60.).unwrap();
+    let wider = sweep.advance(start + Duration::from_millis(32), 150.).unwrap();
     assert!((wider - first - SPEED * 0.016).abs() < 0.001);
-    let late = sweep.advance(start + Duration::from_secs(1), 150.);
+    let late = sweep.advance(start + Duration::from_secs(1), 150.).unwrap();
     assert!((late - wider - SPEED * MAX_FRAME_SECONDS).abs() < 0.001);
 
     sweep.center = 150. + RADIUS;
-    assert_eq!(sweep.advance(start + Duration::from_secs(1), 150.), -RADIUS);
+    assert_eq!(sweep.advance(start + Duration::from_secs(1), 150.), None);
+    assert_eq!(sweep.advance(start + Duration::from_millis(2999), 60.), None);
+    assert_eq!(sweep.advance(start + PERIOD, 60.), Some(-RADIUS));
     assert_eq!(highlight(-RADIUS, 0.), 0.);
     assert_eq!(highlight(150. + RADIUS, 150.), 0.);
     assert_eq!(highlight(70., 70.), 1.);

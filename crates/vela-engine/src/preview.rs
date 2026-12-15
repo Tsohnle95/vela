@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -114,6 +114,18 @@ impl PreviewProgram {
         }
         Err("Vela's Vite preview tools are missing. Run scripts/setup-preview-toolchain.sh and rebuild the app.".into())
     }
+
+    /// The command-line token that proves a recorded pid is still a preview
+    /// process Vela launched. For the bundled toolchain that is `vite.js`;
+    /// the guard refuses to signal a pid whose command line no longer shows it
+    /// (the pid was reused by an unrelated process).
+    #[cfg(unix)]
+    fn entry_point(&self) -> String {
+        self.arguments
+            .first()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.executable.to_string_lossy().into_owned())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -126,95 +138,329 @@ fn html_file(path: &Path) -> bool {
         extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
     })
 }
-fn target(root: &Path, requested: Option<&str>) -> Result<Target, String> {
-    let root = crate::files::confine(root, "").map_err(|error| error.to_string())?;
-    let page = if let Some(requested) = requested {
-        let page = crate::files::confine(&root, requested).map_err(|error| error.to_string())?;
-        if !page.is_file() || !html_file(&page) {
-            return Err("the Vite preview target must be an existing HTML file".into());
+
+/// Directories Vela never treats as a user project. `.git`, dependency trees,
+/// build output and Vela's own recovery store are absolute exclusions; they
+/// can never be a preview target even when they contain an `index.html`.
+/// `archive/` is the repository's read-only Electron reference tree: it is
+/// history, not something a user runs, so discovery never descends into it and
+/// an explicit request inside it is refused instead of spawning a doomed Vite.
+const EXCLUDED_DIRECTORIES: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "build-junk",
+    ".vela-recovery",
+    "archive",
+];
+
+fn excluded_directory(name: &OsStr) -> bool {
+    EXCLUDED_DIRECTORIES
+        .iter()
+        .any(|excluded| name == OsStr::new(excluded))
+}
+
+/// One `.gitignore` line, evaluated relative to the directory that declared it.
+/// Vela implements the subset that can exclude a preview target: comments,
+/// negation, trailing-slash directory rules, `*`, `?`, `**` and anchored
+/// patterns. Ignored directories are pruned before any HTML is considered, and
+/// ignored HTML files are not offered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IgnoreRule {
+    /// Directory (relative to the workspace root) holding the `.gitignore`.
+    base: PathBuf,
+    pattern: String,
+    anchored: bool,
+    dir_only: bool,
+    negated: bool,
+}
+
+impl IgnoreRule {
+    fn parse(base: &Path, line: &str) -> Option<Self> {
+        let line = line.trim_end();
+        if line.is_empty() || line.starts_with('#') {
+            return None;
         }
-        Some(page)
-    } else if root.join("index.html").is_file() {
-        None
-    } else {
-        find_html(&root)
-    };
-    match page {
-        Some(page) => {
-            let name = page
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or("the HTML entry name is not valid Unicode")?;
-            Ok(Target {
-                directory: page
-                    .parent()
-                    .expect("a workspace file has a parent")
-                    .to_owned(),
-                entry: if name.eq_ignore_ascii_case("index.html") {
-                    String::new()
-                } else {
-                    name.to_owned()
-                },
+        let (negated, line) = match line.strip_prefix('!') {
+            Some(line) => (true, line),
+            None => (false, line),
+        };
+        let dir_only = line.ends_with('/');
+        let line = line.trim_end_matches('/');
+        let leading_slash = line.starts_with('/');
+        let pattern = line.strip_prefix('/').unwrap_or(line);
+        if pattern.is_empty() {
+            return None;
+        }
+        Some(Self {
+            base: base.to_owned(),
+            anchored: leading_slash || pattern.contains('/'),
+            pattern: pattern.to_owned(),
+            dir_only,
+            negated,
+        })
+    }
+
+    fn matches(&self, relative: &Path, is_dir: bool) -> bool {
+        if self.dir_only && !is_dir {
+            return false;
+        }
+        let Ok(local) = relative.strip_prefix(&self.base) else {
+            return false;
+        };
+        if local.as_os_str().is_empty() {
+            return false;
+        }
+        if self.anchored {
+            let pattern = self.pattern.split('/').collect::<Vec<_>>();
+            let path = local
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            glob_path(&pattern, &path)
+        } else {
+            local.components().any(|component| {
+                glob_component(
+                    &self.pattern,
+                    &component.as_os_str().to_string_lossy(),
+                )
             })
         }
-        None => Ok(Target {
-            directory: root,
-            entry: String::new(),
-        }),
     }
 }
-fn find_html(root: &Path) -> Option<PathBuf> {
-    let mut fallback = None;
-    let mut level = vec![root.to_owned()];
-    for _ in 0..=6 {
-        let mut next = Vec::new();
-        for directory in level {
-            let Ok(entries) = std::fs::read_dir(directory) else {
-                continue;
-            };
-            let mut entries = entries.filter_map(Result::ok).collect::<Vec<_>>();
-            // Match Source's case-insensitive `localeCompare` before choosing
-            // the shallowest HTML fallback, so uppercase files cannot win by
-            // byte order.
-            entries.sort_by(|left, right| {
-                preview_order(
-                    &left.file_name().to_string_lossy(),
-                    &right.file_name().to_string_lossy(),
-                )
-            });
-            for entry in entries {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if name.starts_with('.') || name == "node_modules" {
-                    continue;
-                }
-                let Ok(kind) = entry.file_type() else {
-                    continue;
-                };
-                if kind.is_dir() {
-                    next.push(entry.path());
-                } else if kind.is_file() && html_file(&entry.path()) {
-                    if name.eq_ignore_ascii_case("index.html") {
-                        return Some(entry.path());
-                    }
-                    if fallback.is_none() {
-                        fallback = Some(entry.path());
-                    }
-                }
+
+fn glob_component(pattern: &str, text: &str) -> bool {
+    fn matches(pattern: &[u8], text: &[u8]) -> bool {
+        match pattern.split_first() {
+            None => text.is_empty(),
+            Some((b'*', rest)) => matches(rest, text) || (!text.is_empty() && matches(pattern, &text[1..])),
+            Some((b'?', rest)) => !text.is_empty() && matches(rest, &text[1..]),
+            Some((byte, rest)) => text.first() == Some(byte) && matches(rest, &text[1..]),
+        }
+    }
+    matches(pattern.as_bytes(), text.as_bytes())
+}
+
+/// Git treats a `**` component as any number of directory components.
+fn glob_path(pattern: &[&str], path: &[String]) -> bool {
+    match pattern.split_first() {
+        None => path.is_empty(),
+        Some((part, rest)) if *part == "**" => {
+            glob_path(rest, path) || (!path.is_empty() && glob_path(pattern, &path[1..]))
+        }
+        Some((part, rest)) => match path.split_first() {
+            Some((first, remaining)) => glob_component(part, first) && glob_path(rest, remaining),
+            None => false,
+        },
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct IgnoreRules(Vec<IgnoreRule>);
+
+impl IgnoreRules {
+    fn push_file(&mut self, directory: &Path, base: &Path) {
+        let Ok(text) = std::fs::read_to_string(directory.join(".gitignore")) else {
+            return;
+        };
+        for line in text.lines() {
+            if let Some(rule) = IgnoreRule::parse(base, line) {
+                self.0.push(rule);
             }
         }
-        if next.is_empty() {
-            break;
-        }
-        level = next;
     }
-    fallback
+
+    fn matched(&self, relative: &Path, is_dir: bool) -> bool {
+        let mut ignored = false;
+        for rule in &self.0 {
+            if rule.matches(relative, is_dir) {
+                ignored = !rule.negated;
+            }
+        }
+        ignored
+    }
+}
+
+fn relative_label(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Returns the workspace-relative path that makes `page` a non-project page:
+/// an excluded directory name or a `.gitignore` match anywhere below the root.
+fn excluded_target(root: &Path, page: &Path) -> Option<String> {
+    let relative = page.strip_prefix(root).ok()?.to_owned();
+    let mut rules = IgnoreRules::default();
+    rules.push_file(root, Path::new(""));
+    let components = relative.components().collect::<Vec<_>>();
+    let (_, directories) = components.split_last()?;
+    let mut relative_directory = PathBuf::new();
+    let mut directory = root.to_owned();
+    for component in directories {
+        relative_directory.push(component.as_os_str());
+        if excluded_directory(component.as_os_str())
+            || rules.matched(&relative_directory, true)
+        {
+            return Some(relative_directory.to_string_lossy().into_owned());
+        }
+        directory.push(component.as_os_str());
+        rules.push_file(&directory, &relative_directory);
+    }
+    if rules.matched(&relative, false) {
+        return Some(relative.to_string_lossy().into_owned());
+    }
+    None
+}
+
+fn target(root: &Path, requested: Option<&str>) -> Result<Target, String> {
+    let root = crate::files::confine(root, "").map_err(|error| error.to_string())?;
+    match requested {
+        Some(requested) => {
+            let page =
+                crate::files::confine(&root, requested).map_err(|error| error.to_string())?;
+            if !page.is_file() || !html_file(&page) {
+                return Err("the Vite preview target must be an existing HTML file".into());
+            }
+            if let Some(directory) = excluded_target(&root, &page) {
+                return Err(format!(
+                    "{directory} is not a user project directory, so Vela will not serve {}. Git metadata, dependencies, build output, the read-only archive reference tree and .gitignored paths are never preview targets.",
+                    relative_label(&root, &page)
+                ));
+            }
+            target_for(&root, &page)
+        }
+        None => {
+            // Only the workspace root page is selected without searching. Any
+            // deeper choice comes from project-aware discovery below; when
+            // nothing legitimate exists the toggle fails instead of starting
+            // a server the user never asked for.
+            if root.join("index.html").is_file() {
+                return Ok(Target {
+                    directory: root,
+                    entry: String::new(),
+                });
+            }
+            let page = find_html(&root).ok_or_else(|| {
+                "No HTML page was found in a user project directory. Open an HTML file and try again.".to_owned()
+            })?;
+            target_for(&root, &page)
+        }
+    }
+}
+
+fn target_for(root: &Path, page: &Path) -> Result<Target, String> {
+    let name = page
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("the HTML entry name is not valid Unicode")?;
+    Ok(Target {
+        directory: page.parent().unwrap_or(root).to_owned(),
+        entry: if name.eq_ignore_ascii_case("index.html") {
+            String::new()
+        } else {
+            name.to_owned()
+        },
+    })
+}
+
+/// Discovery order: `index.html` pages first (matching the reference), then
+/// proximity to the workspace root (depth), then a stable locale path order.
+/// Alphabetical order is never the primary key, so a shallow real project wins
+/// over a deeper one regardless of its name.
+const HTML_SCAN_DEPTH: usize = 6;
+
+struct Candidate {
+    path: PathBuf,
+    depth: usize,
+    index: bool,
+}
+
+fn find_html(root: &Path) -> Option<PathBuf> {
+    let mut rules = IgnoreRules::default();
+    rules.push_file(root, Path::new(""));
+    let mut candidates = Vec::new();
+    collect_html(root, root, 0, &rules, &mut candidates);
+    candidates.sort_by(|left, right| {
+        (!left.index)
+            .cmp(&(!right.index))
+            .then_with(|| left.depth.cmp(&right.depth))
+            .then_with(|| {
+                preview_order(
+                    &relative_label(root, &left.path),
+                    &relative_label(root, &right.path),
+                )
+            })
+    });
+    candidates
+        .into_iter()
+        .next()
+        .map(|candidate| candidate.path)
+}
+
+fn collect_html(
+    root: &Path,
+    directory: &Path,
+    depth: usize,
+    rules: &IgnoreRules,
+    candidates: &mut Vec<Candidate>,
+) {
+    if depth > HTML_SCAN_DEPTH {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let mut entries = entries.filter_map(Result::ok).collect::<Vec<_>>();
+    // Traversal order only keeps discovery deterministic; the ranking above
+    // decides the target by proximity, never by this order.
+    entries.sort_by(|left, right| {
+        preview_order(
+            &left.file_name().to_string_lossy(),
+            &right.file_name().to_string_lossy(),
+        )
+    });
+    let mut descend = Vec::new();
+    for entry in entries {
+        let name = entry.file_name();
+        let label = name.to_string_lossy().into_owned();
+        if label.starts_with('.') {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        let relative = path.strip_prefix(root).unwrap_or(&path).to_owned();
+        if kind.is_dir() {
+            if excluded_directory(name.as_os_str()) || rules.matched(&relative, true) {
+                continue;
+            }
+            descend.push((path, relative));
+        } else if kind.is_file() && html_file(&path) && !rules.matched(&relative, false) {
+            candidates.push(Candidate {
+                index: label.eq_ignore_ascii_case("index.html"),
+                depth,
+                path,
+            });
+        }
+    }
+    for (path, relative) in descend {
+        let mut nested = rules.clone();
+        nested.push_file(&path, &relative);
+        collect_html(root, &path, depth + 1, &nested, candidates);
+    }
 }
 
 struct Lease {
     server: PreviewServer,
     generation: uuid::Uuid,
     cancel: CancellationToken,
+    /// App-owned process group (the child is its own group leader), so a stop
+    /// signals Vite and every helper it spawned.
+    #[cfg(unix)]
+    group: i32,
 }
 #[derive(Default)]
 struct State {
@@ -268,6 +514,13 @@ impl PreviewManager {
         sort_servers(&mut servers);
         servers
     }
+    /// Cancels a lease and, on Unix, signals its whole process group so the
+    /// strict port is released even when a Vite helper ignores SIGTERM.
+    fn release(&self, lease: &Lease) {
+        lease.cancel.cancel();
+        #[cfg(unix)]
+        self.0.processes.kill(lease.group);
+    }
     async fn notify(&self) {
         (self.0.changed)(self.list().await);
     }
@@ -275,7 +528,7 @@ impl PreviewManager {
         let mut state = self.0.state.lock().await;
         if let Some(lease) = state.servers.remove(id) {
             state.ports.remove(&lease.server.port);
-            lease.cancel.cancel();
+            self.release(&lease);
         }
         drop(state);
         self.notify().await;
@@ -294,23 +547,47 @@ impl PreviewManager {
         for id in ids {
             if let Some(lease) = state.servers.remove(&id) {
                 state.ports.remove(&lease.server.port);
-                lease.cancel.cancel();
+                self.release(&lease);
             }
         }
         drop(state);
         self.notify().await;
     }
+    /// Stops every preview. This is the "Stop all servers" action and the
+    /// engine's shutdown path; the process registry stays open so a later
+    /// toggle can spawn again.
     pub async fn stop_all(&self) {
         let mut state = self.0.state.lock().await;
         for (_, scope) in state.workspaces.drain() {
             scope.cancel();
         }
         for (_, lease) in state.servers.drain() {
-            lease.cancel.cancel();
+            self.release(&lease);
         }
         state.ports.clear();
         drop(state);
         self.notify().await;
+    }
+    /// Reaps preview children left behind by a previous app instance. Runs once
+    /// at engine startup, before any command can start a new preview, so an
+    /// orphan can never keep a strict port busy for this instance.
+    #[cfg(unix)]
+    pub(crate) async fn reap_recorded(&self) {
+        let processes = self.0.processes.clone();
+        let _ = tokio::task::spawn_blocking(move || processes.reap()).await;
+    }
+    #[cfg(unix)]
+    fn forget_child(&self, group: i32) {
+        self.0.processes.forget(group);
+    }
+    #[cfg(all(test, unix))]
+    fn recorded_pids(&self) -> Vec<i32> {
+        self.0
+            .processes
+            .recorded()
+            .iter()
+            .map(|child| child.pid)
+            .collect()
     }
     async fn remove(&self, id: &str, generation: uuid::Uuid) {
         let mut state = self.0.state.lock().await;
@@ -364,12 +641,17 @@ impl PreviewManager {
         }
         if let Some(previous) = state.servers.remove(&id) {
             state.ports.remove(&previous.server.port);
-            previous.cancel.cancel();
+            self.release(&previous);
             drop(state);
             self.notify().await;
             return Ok(None);
         }
         let program = self.0.program.as_ref().map_err(Clone::clone)?;
+        // The command-line token a startup reap must still find before it
+        // signals a recorded pid: the Vite entry point (`vite.js` for the
+        // bundled toolchain, the fixture script in tests).
+        #[cfg(unix)]
+        let entry_point = program.entry_point();
         let mut port = None;
         for offset in 0..20 {
             let Some(candidate) = self.0.first_port.checked_add(offset) else {
@@ -413,7 +695,7 @@ impl PreviewManager {
             command.process_group(0);
         }
         #[cfg(unix)]
-        let child = self.0.processes.spawn(&mut command);
+        let child = self.0.processes.spawn(&mut command, &entry_point);
         #[cfg(not(unix))]
         let child = command.spawn().map(OwnedChild::new);
         let mut child = child.map_err(|error| format!("Could not start Vite: {error}"))?;
@@ -451,6 +733,8 @@ impl PreviewManager {
         };
         let generation = uuid::Uuid::new_v4();
         let cancel = scope.child_token();
+        #[cfg(unix)]
+        let group = child.group;
         state.ports.insert(port);
         state.servers.insert(
             id.clone(),
@@ -458,6 +742,8 @@ impl PreviewManager {
                 server: server.clone(),
                 generation,
                 cancel: cancel.clone(),
+                #[cfg(unix)]
+                group,
             },
         );
         drop(state);
@@ -471,6 +757,8 @@ impl PreviewManager {
         if let Err(error) = ready {
             child.terminate().await;
             finish_reader(reader).await;
+            #[cfg(unix)]
+            self.forget_child(group);
             self.remove(&id, generation).await;
             let bytes = tail
                 .lock()
@@ -479,10 +767,18 @@ impl PreviewManager {
                 .copied()
                 .collect::<Vec<_>>();
             let detail = diagnostics(&String::from_utf8_lossy(&bytes));
-            return Err(if detail.is_empty() {
-                error
+            // A failed start is reported for its own target only: the message
+            // names the directory so the UI can attach it to that toggle, and
+            // the lease removal above never touches a sibling preview.
+            let label = if server.entry.is_empty() {
+                server.directory.clone()
             } else {
-                format!("{error}: {detail}")
+                format!("{}/{}", server.directory, server.entry)
+            };
+            return Err(if detail.is_empty() {
+                format!("Vite could not serve {label}: {error}")
+            } else {
+                format!("Vite could not serve {label}: {error}: {detail}")
             });
         }
         let manager = self.clone();
@@ -493,6 +789,8 @@ impl PreviewManager {
             }
             drop(child);
             finish_reader(reader).await;
+            #[cfg(unix)]
+            manager.forget_child(group);
             manager.remove(&id, generation).await;
         });
         Ok(Some(server))
@@ -593,14 +891,129 @@ impl Drop for OwnedChild {
         unsafe {
             libc::kill(-self.group, libc::SIGKILL);
         }
-        if let Some(groups) = self
+        if let Some(processes) = self
             .processes
             .0
             .lock()
             .expect("preview process lock")
             .as_mut()
         {
-            groups.remove(&self.group);
+            processes.live.remove(&self.group);
+        }
+    }
+}
+
+/// One preview child recorded on disk. The `entry` is the Vite entry point
+/// Vela launched; a startup reap compares it with the live command line so a
+/// recycled pid is never signalled.
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RecordedChild {
+    pid: i32,
+    entry: String,
+}
+
+#[cfg(unix)]
+#[derive(Serialize, Deserialize)]
+struct RecordedFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    children: Vec<RecordedChild>,
+}
+
+#[cfg(unix)]
+const RECORD_FILE: &str = "preview-processes.json";
+
+#[cfg(unix)]
+#[derive(Default)]
+struct ProcessState {
+    live: HashSet<i32>,
+    recorded: Vec<RecordedChild>,
+    path: Option<PathBuf>,
+}
+
+#[cfg(unix)]
+impl ProcessState {
+    /// Best-effort: a preview must still start when the ledger cannot be
+    /// written; the process-group kill still covers this instance's shutdown.
+    fn save(&self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let Some(directory) = path.parent() else {
+            return;
+        };
+        if let Err(error) = std::fs::create_dir_all(directory) {
+            tracing::warn!(error = %error, "could not create the preview state directory");
+            return;
+        }
+        let bytes = match serde_json::to_vec(&RecordedFile {
+            version: 1,
+            children: self.recorded.clone(),
+        }) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(error = %error, "could not encode preview children");
+                return;
+            }
+        };
+        let temporary = directory.join(format!(
+            ".preview-processes-{}.tmp",
+            uuid::Uuid::new_v4()
+        ));
+        if let Err(error) = std::fs::write(&temporary, bytes)
+            .and_then(|()| std::fs::rename(&temporary, path))
+        {
+            tracing::warn!(error = %error, "could not record preview children");
+            let _ = std::fs::remove_file(&temporary);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn process_alive(pid: i32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    // SAFETY: signal 0 only probes existence; it delivers nothing.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(unix)]
+fn command_line_matches(pid: i32, entry: &str) -> bool {
+    if entry.is_empty() {
+        return false;
+    }
+    std::process::Command::new("/bin/ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .output()
+        .is_ok_and(|output| {
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains(entry)
+        })
+}
+
+/// Signals an app-owned process group immediately. A strict port must be free
+/// before a replacement instance can bind it, so shutdown never waits for a
+/// graceful Vite exit.
+#[cfg(unix)]
+fn kill_group(group: i32) {
+    if group <= 1 {
+        return;
+    }
+    // SAFETY: the group id was established by `process_group(0)` on an
+    // app-owned child; a negative id signals that group, never the app's own.
+    unsafe {
+        libc::kill(-group, libc::SIGKILL);
+    }
+    if process_alive(group) {
+        // The leader is not a group leader only after its group collapsed;
+        // the pid still names our child, and it is safe to signal directly.
+        unsafe {
+            libc::kill(group, libc::SIGKILL);
         }
     }
 }
@@ -609,22 +1022,44 @@ impl Drop for OwnedChild {
 /// ownership outside the async actor so its quit hook can terminate process
 /// groups synchronously, within GPUI's 200ms shutdown allowance. Registration
 /// and closing share one lock: a concurrent spawn cannot escape shutdown.
+///
+/// The same lock owns the persisted child ledger. Every spawn records its pid
+/// and entry point before it can become ready; every normal exit forgets it.
+/// A crashed or SIGKILLed app leaves the ledger behind, and the next instance
+/// reaps it at startup.
 #[cfg(unix)]
 #[derive(Clone)]
-pub(crate) struct ProcessGroups(Arc<std::sync::Mutex<Option<HashSet<i32>>>>);
+pub(crate) struct ProcessGroups(Arc<std::sync::Mutex<Option<ProcessState>>>);
 
 #[cfg(unix)]
 impl Default for ProcessGroups {
     fn default() -> Self {
-        Self(Arc::new(std::sync::Mutex::new(Some(HashSet::new()))))
+        Self(Arc::new(std::sync::Mutex::new(Some(ProcessState::default()))))
     }
 }
 
 #[cfg(unix)]
 impl ProcessGroups {
-    fn spawn(&self, command: &mut Command) -> std::io::Result<OwnedChild> {
+    /// Loads the previous instance's child ledger, then leaves reaping to the
+    /// engine's runtime thread once startup begins.
+    pub(crate) fn load(directory: Option<&Path>) -> Self {
+        let mut state = ProcessState::default();
+        if let Some(directory) = directory {
+            let path = directory.join(RECORD_FILE);
+            state.recorded = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<RecordedFile>(&bytes).ok())
+                .filter(|file| file.version == 1)
+                .map(|file| file.children)
+                .unwrap_or_default();
+            state.path = Some(path);
+        }
+        Self(Arc::new(std::sync::Mutex::new(Some(state))))
+    }
+
+    fn spawn(&self, command: &mut Command, entry: &str) -> std::io::Result<OwnedChild> {
         let mut state = self.0.lock().expect("preview process lock");
-        let groups = state.as_mut().ok_or_else(|| {
+        let processes = state.as_mut().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::Interrupted, "Vela is shutting down")
         })?;
         let child = command.spawn()?;
@@ -632,7 +1067,12 @@ impl ProcessGroups {
             .id()
             .and_then(|id| i32::try_from(id).ok())
             .expect("new child has a process ID");
-        groups.insert(group);
+        processes.live.insert(group);
+        processes.recorded.push(RecordedChild {
+            pid: group,
+            entry: entry.to_owned(),
+        });
+        processes.save();
         Ok(OwnedChild {
             child,
             group,
@@ -640,16 +1080,68 @@ impl ProcessGroups {
         })
     }
 
+    /// Kills one app-owned group now; the owning worker still waits and
+    /// cleans its ledger entry afterwards.
+    fn kill(&self, group: i32) {
+        kill_group(group);
+    }
+
+    fn forget(&self, pid: i32) {
+        let mut state = self.0.lock().expect("preview process lock");
+        let Some(processes) = state.as_mut() else {
+            return;
+        };
+        processes.recorded.retain(|child| child.pid != pid);
+        processes.save();
+    }
+
+    /// Reaps children left by a previous app instance. Only a live pid whose
+    /// command line still contains the recorded preview entry point is
+    /// signalled; a dead pid or a reused one is just forgotten. Runs before
+    /// this instance can start a preview, so a recorded orphan can never hold
+    /// its strict port.
+    pub(crate) fn reap(&self) {
+        let mut state = self.0.lock().expect("preview process lock");
+        let Some(processes) = state.as_mut() else {
+            return;
+        };
+        for child in std::mem::take(&mut processes.recorded) {
+            if !process_alive(child.pid) || !command_line_matches(child.pid, &child.entry) {
+                continue;
+            }
+            tracing::warn!(
+                pid = child.pid,
+                entry = %child.entry,
+                "reaping a preview server left behind by a previous Vela instance"
+            );
+            kill_group(child.pid);
+        }
+        processes.save();
+    }
+
+    /// Terminates every live group and clears the ledger. Called from the quit
+    /// hook; after this no spawn can escape shutdown.
     pub(crate) fn close(&self) {
-        if let Some(groups) = self.0.lock().expect("preview process lock").take() {
-            for group in groups {
-                // SAFETY: every group was established by process_group(0) on
-                // an app-owned child. Never signal the application's group.
-                unsafe {
-                    libc::kill(-group, libc::SIGKILL);
-                }
+        if let Some(processes) = self.0.lock().expect("preview process lock").take() {
+            for group in &processes.live {
+                // Every group was established by process_group(0) on an
+                // app-owned child; kill_group never signals the app's group.
+                kill_group(*group);
+            }
+            if let Some(path) = &processes.path {
+                let _ = std::fs::remove_file(path);
             }
         }
+    }
+
+    #[cfg(test)]
+    fn recorded(&self) -> Vec<RecordedChild> {
+        self.0
+            .lock()
+            .expect("preview process lock")
+            .as_ref()
+            .map(|processes| processes.recorded.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -798,6 +1290,16 @@ mod tests {
         assert_eq!(target(root, None).unwrap().entry, "about.htm");
     }
 
+    /// Preview tests run in parallel. Allocating each manager's own high,
+    /// non-ephemeral port range keeps one test from stealing another's
+    /// just-released ephemeral port between Vela's bind and Vite's bind.
+    #[cfg(unix)]
+    fn next_port() -> u16 {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        static NEXT: AtomicU16 = AtomicU16::new(21_000);
+        NEXT.fetch_add(32, Ordering::Relaxed)
+    }
+
     #[cfg(unix)]
     fn fixture(root: &Path, timeout: Duration) -> PreviewManager {
         let script = root.join("fixture-server.py");
@@ -833,7 +1335,7 @@ http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler).serve_forever()
             |_| {},
         );
         let inner = Arc::get_mut(&mut manager.0).unwrap();
-        inner.first_port = 0;
+        inner.first_port = next_port();
         inner.ready_timeout = timeout;
         manager
     }
@@ -913,9 +1415,12 @@ http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler).serve_forever()
         let pending =
             tokio::spawn(async move { background.toggle("ws".into(), directory, None).await });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        let pending_port = loop {
-            if let Some(server) = manager.list().await.first() {
-                break server.port;
+        let pending_pid = loop {
+            if !manager.list().await.is_empty() {
+                break *manager
+                    .recorded_pids()
+                    .last()
+                    .expect("pending child is recorded");
             }
             assert!(tokio::time::Instant::now() < deadline);
             tokio::task::yield_now().await;
@@ -928,7 +1433,9 @@ http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler).serve_forever()
             .unwrap()
             .unwrap();
         assert!(pending.await.unwrap().unwrap_err().contains("canceled"));
-        closed(pending_port).await;
+        // The replacement may reuse the freed strict port, so assert the
+        // canceled child process itself died rather than its old port.
+        gone(pending_pid).await;
         assert_eq!(manager.list().await[0].id, replacement.id);
         manager.stop_all().await;
         closed(replacement.port).await;
@@ -1034,7 +1541,7 @@ http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler).serve_forever()
             CancellationToken::new(),
             |_| {},
         );
-        Arc::get_mut(&mut manager.0).unwrap().first_port = 0;
+        Arc::get_mut(&mut manager.0).unwrap().first_port = next_port();
         let failure = manager
             .toggle("ws".into(), root.to_owned(), None)
             .await
@@ -1053,5 +1560,275 @@ http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler).serve_forever()
             .unwrap();
         manager.0.cancel.cancel();
         closed(running.port).await;
+    }
+
+    #[test]
+    fn discovery_never_offers_reference_dependency_build_or_gitignored_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for directory in [
+            ".git",
+            "node_modules/pkg",
+            "target/debug",
+            "build-junk/vela-target",
+            ".vela-recovery",
+            "archive/vela-electron/chat-comparison",
+        ] {
+            let directory = root.join(directory);
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("index.html"), "not a user project").unwrap();
+        }
+        fs::create_dir_all(root.join("compiled")).unwrap();
+        fs::write(root.join("compiled/index.html"), "gitignored output").unwrap();
+        fs::write(root.join(".gitignore"), "compiled/\n").unwrap();
+        fs::create_dir_all(root.join("projects/portfolio")).unwrap();
+        fs::write(root.join("projects/portfolio/index.html"), "real project").unwrap();
+        assert_eq!(
+            target(&root, None).unwrap(),
+            Target {
+                directory: root.join("projects/portfolio"),
+                entry: String::new()
+            }
+        );
+        // Proximity to the workspace root decides between project pages, not
+        // alphabetical order: `zeta` is shallowest even though `aaa` sorts
+        // first and both are index pages.
+        fs::create_dir_all(root.join("aaa/nested")).unwrap();
+        fs::write(root.join("aaa/nested/index.html"), "deeper page").unwrap();
+        fs::create_dir_all(root.join("zeta")).unwrap();
+        fs::write(root.join("zeta/index.html"), "nearest page").unwrap();
+        assert_eq!(
+            target(&root, None).unwrap(),
+            Target {
+                directory: root.join("zeta"),
+                entry: String::new()
+            }
+        );
+        // An explicit request for a reference/build page fails for that target
+        // instead of spawning Vite in a directory with no installed toolchain.
+        for requested in [
+            "archive/vela-electron/chat-comparison/index.html",
+            "node_modules/pkg/index.html",
+            "target/debug/index.html",
+            "build-junk/vela-target/index.html",
+            "compiled/index.html",
+        ] {
+            let error = target(&root, Some(requested)).unwrap_err();
+            assert!(
+                error.contains("is not a user project directory"),
+                "{requested}: {error}"
+            );
+        }
+        fs::remove_file(root.join(".gitignore")).unwrap();
+        fs::remove_dir_all(root.join("compiled")).unwrap();
+        fs::remove_dir_all(root.join("aaa")).unwrap();
+        fs::remove_dir_all(root.join("zeta")).unwrap();
+        fs::write(root.join("no-target.txt"), "no HTML here").unwrap();
+        fs::remove_dir_all(root.join("projects")).unwrap();
+        let error = target(&root, None).unwrap_err();
+        assert!(error.contains("No HTML page was found"), "{error}");
+    }
+
+    #[cfg(unix)]
+    async fn gone(pid: i32) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while process_alive(pid) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "preview child {pid} survived shutdown"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_failing_target_reports_its_own_error_and_a_sibling_keeps_serving() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for directory in ["broken", "working"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+            fs::write(root.join(directory).join("index.html"), directory).unwrap();
+        }
+        fs::write(root.join("broken/reject-ready"), "").unwrap();
+        let manager = fixture(root, Duration::from_secs(3));
+        let error = manager
+            .toggle(
+                "ws".into(),
+                root.to_owned(),
+                Some("broken/index.html".into()),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("no page was found at /"), "{error}");
+        assert!(error.contains("broken"), "the error names its target: {error}");
+        assert!(!error.contains("working"), "the error is target-scoped: {error}");
+        assert!(manager.list().await.is_empty());
+        let sibling = manager
+            .toggle(
+                "ws".into(),
+                root.to_owned(),
+                Some("working/index.html".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reqwest::get(&sibling.url)
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "working"
+        );
+        // A second failure of the broken target must not disturb the sibling.
+        assert!(
+            manager
+                .toggle(
+                    "ws".into(),
+                    root.to_owned(),
+                    Some("broken/index.html".into())
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(manager.list().await.len(), 1);
+        assert_eq!(
+            reqwest::get(&sibling.url)
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "working"
+        );
+        manager.stop_all().await;
+        closed(sibling.port).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_stop_workspace_and_stop_all_kill_the_preview_process_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("index.html"), "kill fixture").unwrap();
+        // Ignore SIGTERM so only killing the whole process group works.
+        fs::write(root.join("ignore-terminate"), "").unwrap();
+        let manager = fixture(root, Duration::from_secs(3));
+
+        let running = manager
+            .toggle("ws".into(), root.to_owned(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let pid = *manager.recorded_pids().last().expect("child is recorded");
+        manager.stop(&running.id).await;
+        gone(pid).await;
+
+        manager
+            .toggle("ws".into(), root.to_owned(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let pid = *manager.recorded_pids().last().expect("child is recorded");
+        manager.stop_workspace("ws").await;
+        gone(pid).await;
+
+        let running = manager
+            .toggle("ws".into(), root.to_owned(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let pid = *manager.recorded_pids().last().expect("child is recorded");
+        manager.stop_all().await;
+        gone(pid).await;
+        closed(running.port).await;
+
+        // The application-quit path signals the registry synchronously.
+        let running = manager
+            .toggle("ws".into(), root.to_owned(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let pid = *manager.recorded_pids().last().expect("child is recorded");
+        manager.0.processes.close();
+        gone(pid).await;
+        closed(running.port).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_reap_kills_recorded_preview_children_and_ignores_reused_pids() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let entry = temp.path().join("fixture-vite.js");
+        fs::write(&entry, "// command-line token for the fake preview").unwrap();
+        let entry = entry.to_string_lossy().into_owned();
+        let spawn_fake = |marker: &str| {
+            std::process::Command::new("/usr/bin/python3")
+                .args(["-c", "import time; time.sleep(60)"])
+                .arg(marker)
+                .spawn()
+                .unwrap()
+        };
+        let mut reaped = spawn_fake(&entry);
+        let mut reused = spawn_fake("unrelated-long-running-command");
+        let reaped_pid = i32::try_from(reaped.id()).unwrap();
+        let reused_pid = i32::try_from(reused.id()).unwrap();
+        fs::write(
+            data.join(RECORD_FILE),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "children": [
+                    { "pid": reaped_pid, "entry": entry },
+                    { "pid": reused_pid, "entry": "/old/vite/bin/vite.js" },
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let manager = PreviewManager::new(
+            Ok(PreviewProgram {
+                executable: PathBuf::from("/usr/bin/true"),
+                arguments: Vec::new(),
+            }),
+            CancellationToken::new(),
+            |_| {},
+        )
+        .with_processes(ProcessGroups::load(Some(&data)));
+        manager.reap_recorded().await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = reaped.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "startup reaping did not kill the recorded preview child"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(!status.success(), "the recorded child was signalled");
+        gone(reaped_pid).await;
+        assert!(
+            reused.try_wait().unwrap().is_none(),
+            "a reused pid must not be killed"
+        );
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(data.join(RECORD_FILE)).unwrap()).unwrap();
+        assert_eq!(
+            saved["children"].as_array().unwrap().len(),
+            0,
+            "handled records are forgotten"
+        );
+        // SAFETY: test-owned fake process created above.
+        unsafe {
+            libc::kill(reused_pid, libc::SIGKILL);
+        }
+        let _ = reused.wait();
     }
 }

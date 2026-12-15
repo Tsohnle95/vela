@@ -83,7 +83,11 @@ set_env XDG_DATA_HOME "$state/opencode-data"
 set_env XDG_STATE_HOME "$state/opencode-state"
 set_env VELA_QUIT_ON_CLOSE "1"
 
-icon_source="$repo_root/archive/vela-electron/resources/icon.png"
+# Vela's own icon; the archived Electron icon is only a fallback.
+icon_source="$repo_root/apps/vela/resources/icon.png"
+if [[ ! -f "$icon_source" ]]; then
+  icon_source="$repo_root/archive/vela-electron/resources/icon.png"
+fi
 if [[ -f "$icon_source" ]]; then
   icon_tmp="$(mktemp -d)"
   iconset="$icon_tmp/VelaDev.iconset"
@@ -93,10 +97,31 @@ if [[ -f "$icon_source" ]]; then
     double=$((size * 2))
     sips -z "$double" "$double" "$icon_source" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
   done
-  iconutil -c icns "$iconset" -o "$target/Contents/Resources/icon.icns"
+  # Both the source bundle (which dev-app.sh launches) and the installed
+  # copy carry the icon, otherwise the Dock shows a generic app.
+  icon_hash="$(shasum -a 256 "$icon_source" | cut -d' ' -f1)"
+  icon_changed=0
+  lsregister="/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
+  for bundle in "$target" "$source_app"; do
+    [[ -d "$bundle" ]] || continue
+    iconutil -c icns "$iconset" -o "$bundle/Contents/Resources/icon.icns"
+    /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string icon.icns' "$bundle/Contents/Info.plist" >/dev/null 2>&1 || \
+      /usr/libexec/PlistBuddy -c 'Set :CFBundleIconFile icon.icns' "$bundle/Contents/Info.plist" >/dev/null
+    codesign --force --deep --sign - "$bundle" >/dev/null 2>&1 || true
+    # IconServices caches by bundle path: without this the Dock keeps showing
+    # the previous artwork even though Resources/icon.icns changed.
+    marker="$bundle/Contents/Resources/.vela-icon-hash"
+    if [[ "$(cat "$marker" 2>/dev/null)" != "$icon_hash" ]]; then
+      printf '%s' "$icon_hash" > "$marker"
+      icon_changed=1
+      touch "$bundle" "$bundle/Contents/Resources/icon.icns"
+      "$lsregister" -f "$bundle" >/dev/null 2>&1 || true
+    fi
+  done
+  if [[ "$icon_changed" == 1 ]]; then
+    killall Dock >/dev/null 2>&1 || true
+  fi
   rm -rf "$icon_tmp"
-  /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string icon.icns' "$target/Contents/Info.plist" >/dev/null 2>&1 || \
-    /usr/libexec/PlistBuddy -c 'Set :CFBundleIconFile icon.icns' "$target/Contents/Info.plist" >/dev/null
 fi
 codesign --force --deep --sign - "$target" >/dev/null
 echo "Installed: $target"

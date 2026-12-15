@@ -28,6 +28,9 @@ const DEFAULT_WARMUPS: usize = 1;
 const DEFAULT_SCROLL_FRAMES: usize = 120;
 const DEFAULT_SCROLL_DELTA: f32 = 48.0;
 const DEFAULT_TARGET_HZ: f64 = 120.0;
+/// Kept in sync with the native list's line distance so a `Lines` benchmark
+/// event asks for the same number of pixels a real wheel notch does.
+const WHEEL_LINE_PX: f32 = 20.0;
 
 /// One synthetic session in the plan.
 #[derive(Clone, Debug)]
@@ -49,6 +52,38 @@ struct RenderMark {
     session: String,
     first_block: String,
     blocks: usize,
+}
+
+/// One wheel event handed to the native window, with the transcript offset
+/// that was live immediately before it. The first drawn frame whose offset
+/// differs is the frame that painted the event.
+#[derive(Clone, Copy)]
+struct WheelMark {
+    at: Instant,
+    /// Absolute transcript scroll position in pixels before the event.
+    before_px: f32,
+    /// Position immediately after event dispatch returned. A wheel path that
+    /// defers movement (easing) leaves this equal to `before_px`.
+    after_px: f32,
+    /// Position the event asked for: a positive macOS wheel delta scrolls up.
+    target_px: f32,
+}
+
+/// Per-frame transcript offset, sampled after a frame's wheel callbacks and
+/// before its draw. The first sample that differs from the pre-event offset
+/// is the frame that painted the event.
+#[derive(Clone, Copy)]
+struct OffsetSample {
+    at: Instant,
+    px: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WheelMode {
+    /// Trackpad-style precise deltas, applied natively by GPUI.
+    Pixels,
+    /// Discrete wheel lines, applied by the transcript's wheel path.
+    Lines,
 }
 
 struct PerfBench {
@@ -83,6 +118,11 @@ struct Config {
     warmups: usize,
     scroll_frames: usize,
     scroll_delta: Pixels,
+    wheel: WheelMode,
+    wheel_hz: f64,
+    /// Dispatch one wheel event per frame callback (the historical method)
+    /// instead of from a wall-clock input timer.
+    wheel_sync: bool,
     target_hz: f64,
 }
 
@@ -103,6 +143,17 @@ impl Config {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(DEFAULT_SCROLL_DELTA);
+        let wheel = match std::env::var("VELA_PERF_WHEEL").as_deref() {
+            Ok("lines") => WheelMode::Lines,
+            _ => WheelMode::Pixels,
+        };
+        let wheel_hz = std::env::var("VELA_PERF_WHEEL_HZ")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(target_hz);
+        let wheel_sync = std::env::var("VELA_PERF_WHEEL_SYNC")
+            .map(|value| value != "0")
+            .unwrap_or(true);
         Some(Self {
             out,
             cadence: Duration::from_millis(
@@ -112,6 +163,9 @@ impl Config {
             warmups: number("VELA_PERF_WARMUPS", DEFAULT_WARMUPS),
             scroll_frames: number("VELA_PERF_SCROLL_FRAMES", DEFAULT_SCROLL_FRAMES).max(1),
             scroll_delta: px(scroll_delta),
+            wheel,
+            wheel_hz,
+            wheel_sync,
             target_hz,
         })
     }
@@ -148,9 +202,32 @@ pub fn run_native_perf_bench(engine: Engine, plan: BenchPlan) {
         ]);
         theme::initialize_source_font(cx);
         let dimensions = size(px(1680.), px(1050.));
-        let bounds = Bounds::centered(None, dimensions, cx);
+        // Never put the measured window on the user's main display. The
+        // harness records display-rate frames, so it must stay the active
+        // window; it is closed before the process exits.
+        let secondary = matches!(
+            std::env::var("VELA_WINDOW_SCREEN").as_deref(),
+            Ok("non-main") | Ok("secondary")
+        );
+        let display_id = secondary.then(|| {
+            let primary = cx.primary_display().map(|display| display.id());
+            cx.displays()
+                .into_iter()
+                .filter(|display| Some(display.id()) != primary)
+                .max_by(|left, right| {
+                    let left = left.visible_bounds().size;
+                    let right = right.visible_bounds().size;
+                    (f32::from(left.width) * f32::from(left.height))
+                        .total_cmp(&(f32::from(right.width) * f32::from(right.height)))
+                })
+                .expect("a non-main display requested by VELA_WINDOW_SCREEN")
+                .id()
+        });
+        let bounds = Bounds::centered(display_id, dimensions, cx);
         cx.open_window(
             WindowOptions {
+                display_id,
+                focus: true,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(gpui::TitlebarOptions {
                     title: Some("Vela performance benchmark".into()),
@@ -231,6 +308,7 @@ async fn run_bench(
 ) -> Result<Value, String> {
     let first = plan.switches[0].id.clone();
     wait_viewport(cx, owner, &first, timer).await?;
+    ensure_active(cx, timer).await;
 
     // Warm every switch session once through the same `reopen_session` path a
     // sidebar click uses, so the measured phase exercises warm promotion and
@@ -306,6 +384,7 @@ async fn run_bench(
     );
 
     // ---- scroll benchmark -------------------------------------------------
+    ensure_active(cx, timer).await;
     let switch_frames = frames.len();
     let open_started = Instant::now();
     let massive = plan.massive.id.clone();
@@ -341,13 +420,21 @@ async fn run_bench(
     let rows = cx
         .update_root(|_, _, cx| owner.read(cx).transcript_rows.len())
         .map_err(|error| format!("transcript rows failed: {error}"))?;
+    // macOS reports a positive scrolling delta when the gesture moves toward
+    // the beginning of the content, so downward scrolling events are negative.
     let regions = [
-        ("top", 0usize, config.scroll_delta),
-        ("middle", rows / 2, config.scroll_delta),
-        ("bottom", rows.saturating_sub(2), -config.scroll_delta),
+        ("top", 0usize, -config.scroll_delta),
+        ("middle", rows / 2, -config.scroll_delta),
+        // Stay clear of the unmeasured tail and the padded live edge, which
+        // would re-arm tail following and undo an upward scroll.
+        ("bottom", rows * 3 / 4, config.scroll_delta),
+        // The same upward pass after its rows have been measured once, to
+        // separate cold first-time row realization from the wheel path.
+        ("again", rows * 3 / 4, config.scroll_delta),
     ];
     let mut region_reports = Vec::new();
     for (name, item_ix, delta) in regions {
+        ensure_active(cx, timer).await;
         position_transcript(cx, owner, &plan.massive.id, item_ix).await?;
         timer.timer(Duration::from_millis(120)).await;
         // Wait for the repositioning frame so the region window only contains
@@ -366,19 +453,53 @@ async fn run_bench(
             timer.timer(Duration::from_millis(3)).await;
         }
         let region_started = Instant::now();
-        let sent = Rc::new(Cell::new(0usize));
-        let remaining = sent.clone();
-        cx.update_root(|_, window, cx| {
-            dispatch_wheel(
-                window,
-                cx,
-                owner.clone(),
-                delta,
-                config.scroll_frames,
-                remaining,
-            )
-        })
-        .map_err(|error| format!("wheel dispatch failed: {error}"))?;
+        let marks: Rc<RefCell<Vec<WheelMark>>> = Rc::default();
+        let samples: Rc<RefCell<Vec<OffsetSample>>> = Rc::default();
+        if config.wheel_sync {
+            // Historical method: one event per frame callback. Input is
+            // processed by the frame it is counted against, so latency
+            // measures the wheel path plus draw, not the wait for vsync.
+            let sent = Rc::new(Cell::new(0usize));
+            let dispatch_marks = marks.clone();
+            let dispatch_samples = samples.clone();
+            cx.update_root(|_, window, cx| {
+                dispatch_wheel_sync(
+                    window,
+                    cx,
+                    owner.clone(),
+                    delta,
+                    config.scroll_frames,
+                    sent,
+                    config.wheel,
+                    dispatch_marks,
+                    dispatch_samples,
+                )
+            })
+            .map_err(|error| format!("wheel dispatch failed: {error}"))?;
+        } else {
+            // Input arrives from the device on its own clock, not from a
+            // frame callback. A timer also keeps GPUI from applying its
+            // inactive-window 30 Hz throttle to the measured frames.
+            let period = Duration::from_secs_f64(1.0 / config.wheel_hz.max(1.0));
+            for index in 0..config.scroll_frames {
+                sleep_until(timer, region_started + period * index as u32).await;
+                let marks = marks.clone();
+                cx.update_root(|_, window, cx| {
+                    dispatch_wheel_once(window, cx, owner.clone(), delta, config.wheel, marks)
+                })
+                .map_err(|error| format!("wheel dispatch failed: {error}"))?;
+                frames.extend(collector.collect_unseen());
+                if let Ok(position) = cx.update_root(|_, _, cx| {
+                    scroll_position_px(&owner.read(cx).transcript_list)
+                }) {
+                    samples.borrow_mut().push(OffsetSample {
+                        at: Instant::now(),
+                        px: position,
+                    });
+                }
+            }
+        }
+        let last_input_at = marks.borrow().last().map(|mark| mark.at);
         let region_deadline =
             Instant::now() + Duration::from_millis(config.scroll_frames as u64 * 40 + 2_000);
         loop {
@@ -387,13 +508,41 @@ async fn run_bench(
                 .iter()
                 .filter(|frame| frame.draw_start >= region_started)
                 .count();
-            if sent.get() >= config.scroll_frames && drawn >= config.scroll_frames {
+            let last_drawn = last_input_at.is_some_and(|at| {
+                frames
+                    .iter()
+                    .any(|frame| frame.draw_start >= at && frame.draw_end >= at)
+            });
+            if drawn >= config.scroll_frames && last_drawn {
                 break;
             }
             if Instant::now() > region_deadline {
                 break;
             }
             timer.timer(Duration::from_millis(3)).await;
+        }
+        // Keep sampling after the final input until the offset stops moving.
+        // Any movement here is motion that outlived the gesture (easing).
+        let settle_started = Instant::now();
+        let mut stable = 0usize;
+        while stable < 3 && settle_started.elapsed() < Duration::from_millis(750) {
+            timer.timer(Duration::from_millis(5)).await;
+            frames.extend(collector.collect_unseen());
+            let previous = samples.borrow().last().map(|sample| sample.px);
+            let position = cx
+                .update_root(|_, _, cx| {
+                    scroll_position_px(&owner.read(cx).transcript_list)
+                })
+                .map_err(|error| format!("offset sample failed: {error}"))?;
+            samples.borrow_mut().push(OffsetSample {
+                at: Instant::now(),
+                px: position,
+            });
+            stable = if previous.is_some_and(|previous| (previous - position).abs() <= 0.01) {
+                stable + 1
+            } else {
+                0
+            };
         }
         timer.timer(Duration::from_millis(40)).await;
         frames.extend(collector.collect_unseen());
@@ -410,8 +559,11 @@ async fn run_bench(
             f32::from(config.scroll_delta),
             region_started,
             &region_frames,
+            &marks.borrow(),
+            &samples.borrow(),
+            &frames,
             config.target_hz,
-            sent.get(),
+            marks.borrow().len(),
         ));
     }
     gpui::profiler::set_frame_trace_enabled(false);
@@ -431,6 +583,12 @@ async fn run_bench(
             "switch_warmup_cycles": config.warmups,
             "scroll_frames_per_region": config.scroll_frames,
             "scroll_delta_px": config.scroll_delta,
+            "wheel_mode": match config.wheel {
+                WheelMode::Pixels => "pixels",
+                WheelMode::Lines => "lines",
+            },
+            "wheel_hz": config.wheel_hz,
+            "wheel_sync": config.wheel_sync,
         },
         "switch": switch_report,
         "scroll": {
@@ -565,6 +723,9 @@ fn region_report(
     delta_px: f32,
     started: Instant,
     frames: &[FrameTiming],
+    marks: &[WheelMark],
+    samples: &[OffsetSample],
+    all_frames: &[FrameTiming],
     target_hz: f64,
     dispatched: usize,
 ) -> Value {
@@ -579,16 +740,90 @@ fn region_report(
         .map(|frame| ms(frame.draw_duration()))
         .collect();
     let (dropped, slow, observed_hz) = dropped_frames(&intervals, target_hz);
+    let mut latencies = Vec::with_capacity(marks.len());
+    let mut deferred = 0usize;
+    let mut unmapped = 0usize;
+    let requested = delta_px.abs() * marks.len() as f32;
+    let mut moved_at_input_end = 0.0f32;
+    let last_input = marks.last().map(|mark| mark.at);
+    // The frame that contains the sample taken just after the last event.
+    // Synchronous dispatch samples before that frame's draw; asynchronous
+    // dispatch samples between frames, so the fallback picks the next one.
+    let last_frame_end = last_input
+        .and_then(|at| samples.iter().find(|sample| sample.at >= at))
+        .and_then(|sample| frame_containing(all_frames, sample.at))
+        .map(|frame| frame.draw_end);
+    for mark in marks {
+        if (mark.after_px - mark.before_px).abs() <= 0.01 {
+            deferred += 1;
+        }
+        // The first sampled frame at or after this input whose offset has
+        // reached the position the event asked for. Easing reaches it many
+        // frames later; direct application reaches it in the event's frame.
+        let crossing = samples.iter().find(|sample| {
+            sample.at >= mark.at
+                && ((mark.target_px >= mark.before_px && sample.px >= mark.target_px)
+                    || (mark.target_px < mark.before_px && sample.px <= mark.target_px))
+        });
+        let Some(crossing) = crossing else {
+            unmapped += 1;
+            continue;
+        };
+        match frame_containing(all_frames, crossing.at) {
+            Some(frame) => latencies.push(ms(frame.draw_end.duration_since(mark.at))),
+            None => unmapped += 1,
+        }
+    }
+    if let (Some(first), Some(last)) = (
+        marks.first(),
+        last_frame_end.and_then(|end| {
+            samples
+                .iter()
+                .filter(|sample| sample.at <= end)
+                .last()
+        }),
+    ) {
+        moved_at_input_end = last.px - first.before_px;
+    }
+    // Movement that happened after the last input was dispatched. With direct
+    // per-event scrolling this is zero; an easing layer leaves a tail.
+    let mut settle_frames = 0usize;
+    let mut settle_px = 0.0f64;
+    if let Some(last_frame_end) = last_frame_end {
+        let mut last_px = samples
+            .iter()
+            .filter(|sample| sample.at <= last_frame_end)
+            .last()
+            .map(|sample| sample.px);
+        for sample in samples.iter().filter(|sample| sample.at > last_frame_end) {
+            if let Some(previous) = last_px {
+                let delta = (sample.px - previous).abs();
+                if delta > 0.01 {
+                    settle_frames += 1;
+                    settle_px += delta as f64;
+                }
+            }
+            last_px = Some(sample.px);
+        }
+    }
     json!({
         "name": name,
         "start_item": item_ix,
         "wheel_delta_px": delta_px,
-        "direction": if f32::from(delta) >= 0.0 { "down" } else { "up" },
+        "direction": if f32::from(delta) >= 0.0 { "up" } else { "down" },
         "dispatched": dispatched,
         "frames": frames.len(),
         "intervals_ms": intervals,
         "interval_ms": stats(&intervals),
         "frame_draw_ms": stats(&draws),
+        "input_to_frame_ms": stats(&latencies),
+        "deferred_inputs": deferred,
+        "unmapped_inputs": unmapped,
+        "requested_px": requested,
+        "moved_at_input_end_px": moved_at_input_end,
+        "input_end_lag_px": requested - moved_at_input_end.abs(),
+        "settle_frames": settle_frames,
+        "settle_px": settle_px,
         "dropped_frames_target_hz": dropped,
         "slow_frames": slow,
         "observed_frame_hz": observed_hz,
@@ -754,31 +989,78 @@ async fn position_transcript(
     .map_err(|error| format!("transcript positioning failed: {error}"))
 }
 
-/// One wheel event per drawn frame, matching a display-rate trackpad stream.
-/// `on_next_frame` callbacks run before the frame's draw, so the event is part
-/// of the frame it is counted against.
-fn dispatch_wheel(
+/// One wheel event from a display-rate input stream.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_wheel_once(
+    window: &mut Window,
+    cx: &mut App,
+    owner: Entity<VelaApp>,
+    delta: Pixels,
+    mode: WheelMode,
+    marks: Rc<RefCell<Vec<WheelMark>>>,
+) {
+    let list = owner.read(cx).transcript_list.clone();
+    let position = list.viewport_bounds().center();
+    let before_px = scroll_position_px(&list);
+    marks.borrow_mut().push(WheelMark {
+        at: Instant::now(),
+        before_px,
+        after_px: before_px,
+        // A positive wheel delta scrolls toward the start of the content.
+        target_px: before_px - f32::from(delta),
+    });
+    let event_delta = match mode {
+        WheelMode::Pixels => gpui::ScrollDelta::Pixels(point(px(0.), delta)),
+        // A notch is 20 points in the native list.
+        WheelMode::Lines => gpui::ScrollDelta::Lines(point(0., f32::from(delta) / WHEEL_LINE_PX)),
+    };
+    window.dispatch_event(
+        gpui::PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
+            position,
+            delta: event_delta,
+            ..Default::default()
+        }),
+        cx,
+    );
+    let after_px = owner.read_with(cx, |app, _| scroll_position_px(&app.transcript_list));
+    if let Some(mark) = marks.borrow_mut().last_mut() {
+        mark.after_px = after_px;
+    }
+}
+
+/// Absolute pixel position of the transcript's logical scroll top.
+fn scroll_position_px(list: &ListState) -> f32 {
+    let top = list.logical_scroll_top();
+    f32::from(list.offset_for_item(top.item_ix) + top.offset_in_item)
+}
+
+/// One wheel event per frame callback, matching a display-rate input stream
+/// that is processed by the frame it is counted against.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_wheel_sync(
     window: &mut Window,
     cx: &mut App,
     owner: Entity<VelaApp>,
     delta: Pixels,
     total: usize,
     sent: Rc<Cell<usize>>,
+    mode: WheelMode,
+    marks: Rc<RefCell<Vec<WheelMark>>>,
+    samples: Rc<RefCell<Vec<OffsetSample>>>,
 ) {
-    let position = owner.read(cx).transcript_list.viewport_bounds().center();
-    window.dispatch_event(
-        gpui::PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
-            position,
-            delta: gpui::ScrollDelta::Pixels(point(px(0.), delta)),
-            ..Default::default()
-        }),
-        cx,
-    );
+    dispatch_wheel_once(window, cx, owner.clone(), delta, mode, marks.clone());
+    let position = owner.read_with(cx, |app, _| scroll_position_px(&app.transcript_list));
+    samples.borrow_mut().push(OffsetSample {
+        at: Instant::now(),
+        px: position,
+    });
     let next = sent.get() + 1;
     sent.set(next);
     if next < total {
         window.on_next_frame(move |window, cx| {
-            dispatch_wheel(window, cx, owner, delta, total, sent);
+            dispatch_wheel_sync(
+                window, cx, owner, delta, total, sent, mode, marks, samples,
+            );
         });
     }
 }
@@ -788,6 +1070,30 @@ async fn sleep_until(timer: &BackgroundExecutor, at: Instant) {
     if at > now {
         timer.timer(at - now).await;
     }
+}
+
+/// GPUI throttles an inactive window to 30 Hz. The measured window is always
+/// placed on a non-main display, but macOS may hand activation to another app
+/// between phases; re-activate before each measured phase so frame intervals
+/// describe the display, not the throttle.
+async fn ensure_active(cx: &mut gpui::AsyncWindowContext, timer: &BackgroundExecutor) {
+    for _ in 0..100 {
+        let active = cx
+            .update_root(|_, window, cx| {
+                if window.is_window_active() {
+                    return true;
+                }
+                cx.activate(true);
+                window.activate_window();
+                false
+            })
+            .unwrap_or(false);
+        if active {
+            return;
+        }
+        timer.timer(Duration::from_millis(10)).await;
+    }
+    eprintln!("vela perf: warning: the benchmark window never became active");
 }
 
 fn write_report(path: &Path, report: &Value) {

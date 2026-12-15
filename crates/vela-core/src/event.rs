@@ -915,6 +915,8 @@ fn session_summary(value: &Value) -> Option<SessionSummary> {
             .unwrap_or_else(now_millis),
         parent_id: string_at(value, &["parentID"]),
         agent: string_at(value, &["agent"]),
+        // The wire shape parsed here is OpenCode V2's.
+        runtime: crate::runtime::RuntimeId::OpenCode,
     })
 }
 

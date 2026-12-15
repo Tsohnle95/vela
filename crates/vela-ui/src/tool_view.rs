@@ -15,10 +15,12 @@ pub(super) struct Presentation {
     pub kind: Kind,
     pub summary: String,
     pub expandable: bool,
+    pub file: Option<String>,
 }
 pub(super) struct RenderState {
     pub open: bool,
     pub focused: bool,
+    pub workspace: Option<(String, String)>,
 }
 impl Presentation {
     pub fn expandable(&self) -> bool {
@@ -168,11 +170,15 @@ pub(super) fn presentation(block: &Block, workspace: Option<&str>) -> Presentati
         || !block.files.is_empty()
         || !block.sub_calls.is_empty();
     let expandable = expandable || !matches!(block.text.trim(), "" | "{}" | "null");
-    Presentation {
-        kind,
-        summary,
-        expandable,
-    }
+    let file = (matches!(kind, Kind::Read | Kind::Patch)
+        && block.status == ToolStatus::Success
+        && !path.is_empty()
+        && !path.contains(['\n', '\r', '\0'])
+        && !path.contains("://")
+        && std::path::Path::new(&path).components()
+            .all(|part| matches!(part, std::path::Component::Normal(_))))
+        .then_some(path);
+    Presentation { kind, summary, expandable, file }
 }
 
 fn status_label(status: ToolStatus) -> &'static str {
@@ -189,7 +195,7 @@ fn status_label(status: ToolStatus) -> &'static str {
 /// Static indicators deliberately work identically with reduced motion: no
 /// per-character animation, flashing label or animation backlog is needed to
 /// convey a tool's state.
-fn status_indicator(status: ToolStatus, theme: &Theme) -> AnyElement {
+fn status_indicator(status: ToolStatus, kind: Kind, theme: &Theme) -> AnyElement {
     let tertiary = theme.text.opacity(0.46);
     let selector = match status {
         ToolStatus::None => "tool-status-none",
@@ -216,7 +222,14 @@ fn status_indicator(status: ToolStatus, theme: &Theme) -> AnyElement {
             ToolStatus::Running | ToolStatus::Streaming => {
                 glyph("working-spinner", 11., tertiary).into_any_element()
             }
-            ToolStatus::Success => glyph("check", 11., tertiary).into_any_element(),
+            ToolStatus::Success => crate::icons::inherited_glyph(match kind {
+                Kind::Read => "trace-book",
+                Kind::Search | Kind::List => "trace-search",
+                Kind::Exec => "trace-terminal",
+                Kind::Patch => "edit",
+                Kind::Web => "globe",
+                Kind::Generic => "check",
+            }, 16.),
             ToolStatus::Failed => glyph("close", 11., theme.red).into_any_element(),
             ToolStatus::None => div()
                 .size(px(4.))
@@ -386,22 +399,56 @@ pub(super) fn card(block: &Block, theme: &Theme, patch: bool) -> AnyElement {
     card.into_any_element()
 }
 
+struct FileTip(SharedString);
+
+impl Render for FileTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::default();
+        div().max_w(px(320.)).px(px(10.)).py(px(6.)).rounded(px(8.))
+            .bg(theme.editor).border_1().border_color(theme.border_soft)
+            .font(theme::markdown_code_font()).text_size(px(11.)).text_color(theme.text)
+            .child(self.0.clone())
+    }
+}
+
 pub(super) fn render(
     block: &Block,
     model: Presentation,
     button: gpui::Stateful<gpui::Div>,
     state: RenderState,
     theme: &Theme,
-    _cx: &mut Context<VelaApp>,
+    cx: &mut Context<VelaApp>,
 ) -> AnyElement {
-    let RenderState { open, focused } = state;
+    let RenderState { open, focused, workspace } = state;
     let expandable = model.expandable();
     let tertiary = theme.text.opacity(0.46);
     let summary = div()
         .debug_selector(|| "tool-summary".into())
-        .min_w_0()
-        .truncate()
-        .child(model.summary);
+        .min_w_0();
+    let summary = if let Some((path, (session, root))) = model.file.zip(workspace) {
+        let full = SharedString::from(std::path::Path::new(&root).join(&path).display().to_string());
+        let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+        summary.flex().items_center().gap(px(4.))
+            .child(if model.kind == Kind::Read { "Read" } else { "Edited" })
+            .child(div().id("tool-file").debug_selector(|| "tool-file".into())
+                .role(gpui::Role::Link).aria_label(format!("Open {path}"))
+                .min_w_0().truncate().cursor_pointer().hover(|style| style.underline())
+                .tooltip(move |_, cx| cx.new(|_| FileTip(full.clone())).into())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    cx.stop_propagation();
+                    // A cached row must never open its relative path against a
+                    // different session or implicitly close other agent tiles.
+                    if !app.agent_mode && app.active_id.as_deref() == Some(session.as_str())
+                        && app.workspace_directory() == root
+                    {
+                        app.open_file(path.clone(), window, cx);
+                    }
+                }))
+                .child(name))
+    } else {
+        summary.truncate().child(model.summary)
+    };
     let group = SharedString::from(format!("tool-head:{}", block.id));
     let head = button
         .group(group.clone())
@@ -424,7 +471,7 @@ pub(super) fn render(
         .when(!expandable, |head| {
             head.debug_selector(|| "tool-disabled".into())
         })
-        .child(status_indicator(block.status, theme))
+        .child(status_indicator(block.status, model.kind, theme))
         .child(summary)
         .child(
             div()
@@ -433,7 +480,7 @@ pub(super) fn render(
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .opacity(if !expandable { 0. } else if open || focused { 1. } else { 0.48 })
+                .opacity(if expandable && (open || focused) { 1. } else { 0. })
                 .when(expandable, |chevron| {
                     chevron.group_hover(group, |style| style.opacity(1.))
                 })
@@ -584,7 +631,14 @@ mod tests {
             presentation(&block, Some("/fixture/pro")).summary,
             "Read /fixture/project/public/includes/header.php"
         );
-        assert!(presentation(&block, Some("/fixture/project")).expandable());
+        let model = presentation(&block, Some("/fixture/project"));
+        assert!(model.expandable());
+        assert_eq!(model.file.as_deref(), Some("public/includes/header.php"));
+        assert!(presentation(&block, Some("/fixture/pro")).file.is_none());
+        for path in ["../outside", "dir/../file", "file:///other", ".", ""] {
+            block.text = serde_json::json!({"filePath":path}).to_string().into();
+            assert!(presentation(&block, Some("/fixture/project")).file.is_none());
+        }
     }
 
     #[test]
@@ -649,7 +703,7 @@ mod tests {
                 .flex()
                 .flex_col()
                 .items_start()
-                .child(status_indicator(self.block.status, &theme))
+                .child(status_indicator(self.block.status, Kind::Generic, &theme))
                 .child(card(
                     &self.block,
                     &theme,

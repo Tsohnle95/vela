@@ -2,6 +2,10 @@
 use super::*;
 use std::collections::HashSet;
 
+/// The Projects dropdown grows with its rows until this cap; past it the list
+/// scrolls inside the fixed viewport.
+const PROJECTS_SECTION_MAX_HEIGHT: f32 = 162.0;
+
 /// The section whose sessions are being selected. A project header selects only
 /// that project; the Projects header selects sessions across all saved projects.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1009,6 +1013,7 @@ impl VelaApp {
 
     pub(super) fn refresh_session_filter(&mut self) {
         let needle = self.session_filter.trim().to_lowercase();
+        let runtime = self.active_harness();
         let mut recent = Vec::new();
         let mut pinned = Vec::new();
         let open = self
@@ -1018,6 +1023,11 @@ impl VelaApp {
             .map(|panel| panel.session.clone())
             .collect::<HashSet<_>>();
         for (index, session) in self.sessions.iter().enumerate() {
+            // The engine connects one runtime at a time; never merge the
+            // previous runtime's sessions into the active list.
+            if session.runtime != runtime {
+                continue;
+            }
             if !needle.is_empty() && !session.title.to_lowercase().contains(&needle) {
                 continue;
             }
@@ -1040,6 +1050,262 @@ impl VelaApp {
         self.session_list.reset(self.filtered_sessions.len());
         self.pinned_session_list
             .reset(self.filtered_pinned_sessions.len());
+    }
+
+    /// Open or close the harness picker anchored at `position`. The Vela brand
+    /// in the session header is the affordance; it is deliberately not a focus
+    /// target so opening the menu cannot steal focus from the session filter.
+    pub(super) fn toggle_harness_menu(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.saved_workspace_menu = None;
+        self.session_context_menu = None;
+        self.session_bulk_menu = None;
+        self.harness_menu = if self.harness_menu.is_some() {
+            None
+        } else {
+            Some(position)
+        };
+        cx.notify();
+    }
+
+    pub(super) fn render_harness_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(position) = self.harness_menu else {
+            return div().into_any_element();
+        };
+        let theme = Theme::default();
+        let size = window.viewport_size();
+        let active = self.active_harness();
+        let width = px(176.);
+        let height = px(18. + 30. * Harness::ALL.len() as f32);
+        let mut menu = div()
+            .id("session-harness-menu")
+            .debug_selector(|| "session-harness-menu".into())
+            .role(Role::Menu)
+            .absolute()
+            .left(
+                position
+                    .x
+                    .max(px(4.))
+                    .min((size.width - width - px(4.)).max(px(4.))),
+            )
+            .top(
+                (position.y + px(4.))
+                    .min((size.height - height - px(4.)).max(px(4.))),
+            )
+            .w(width)
+            .p(px(4.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.border_strong)
+            .bg(theme.elevated)
+            .shadow(theme.medium_shadow())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col();
+        for harness in Harness::ALL {
+            let selected = harness == active;
+            menu = menu.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "session-harness-menu-{}",
+                        harness.id()
+                    )))
+                    .debug_selector({
+                        let id = harness.id();
+                        move || format!("session-harness-menu-{id}")
+                    })
+                    .role(Role::MenuItem)
+                    .aria_label(if selected {
+                        format!("{} (active harness)", session_harness_name(harness))
+                    } else {
+                        format!("Use {} harness", session_harness_name(harness))
+                    })
+                    .focusable()
+                    .tab_stop(true)
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .text_size(px(11.5))
+                    .text_color(if selected { theme.text } else { theme.dim })
+                    .hover(|style| style.bg(theme.selected).text_color(theme.text))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.harness_menu = None;
+                        // Same engine-owned settings path as Settings >
+                        // Harnesses; there is no UI-side persistence here.
+                        this.select_harness(harness, cx);
+                        this.refresh_session_filter();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(harness_color(harness)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(session_harness_name(harness)),
+                    )
+                    .child(
+                        div()
+                            .w(px(12.))
+                            .flex_shrink_0()
+                            .text_size(px(10.))
+                            .text_color(theme.accent)
+                            .when(selected, |check| {
+                                let id = harness.id();
+                                check.debug_selector(move || {
+                                    format!("session-harness-menu-active-{id}")
+                                })
+                            })
+                            .child(if selected { "✓" } else { "" }),
+                    ),
+            );
+        }
+        div()
+            .id("session-harness-menu-layer")
+            .absolute()
+            .size_full()
+            .occlude()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.harness_menu = None;
+                cx.notify();
+            }))
+            .child(menu)
+            .into_any_element()
+    }
+
+    /// The list belongs to the connected runtime. While a harness switch is in
+    /// flight, or after it failed, the list area itself explains the state so
+    /// an empty list is never the only feedback.
+    pub(super) fn render_session_connection_state(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::default();
+        let active = self.active_harness();
+        let name = session_harness_name(active);
+        let connecting = self.connection == ConnectionState::Connecting;
+        let color = if connecting { theme.yellow } else { theme.red };
+        let title = if connecting {
+            format!("Connecting to {name}…")
+        } else {
+            format!("{name} is not connected")
+        };
+        let detail = if connecting {
+            format!("Vela is starting the {name} runtime. Sessions appear when it connects.")
+        } else {
+            self.error
+                .clone()
+                .or_else(|| self.engine.last_error())
+                .unwrap_or_else(|| {
+                    format!("Vela could not connect to {name}. Retry to try again.")
+                })
+        };
+        let mut card = div()
+            .id("session-connection-status")
+            .debug_selector(move || {
+                if connecting {
+                    "session-connection-connecting".into()
+                } else {
+                    "session-connection-error".into()
+                }
+            })
+            .role(Role::Region)
+            .aria_label(format!("{title} {detail}"))
+            .w_full()
+            .min_w_0()
+            .mx(px(6.))
+            .mt(px(4.))
+            .mb(px(6.))
+            .p(px(9.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(color.opacity(0.45))
+            .bg(color.opacity(0.08))
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color)
+                            .child(SharedString::from(title)),
+                    ),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "session-connection-detail".into())
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(px(10.5))
+                    .line_height(gpui::relative(1.4))
+                    .text_color(theme.dim)
+                    .child(SharedString::from(detail)),
+            );
+        if !connecting {
+            card = card.child(
+                div()
+                    .id("session-connection-retry")
+                    .debug_selector(|| "session-connection-retry".into())
+                    .role(Role::Button)
+                    .aria_label(format!("Retry {name} connection"))
+                    .self_start()
+                    .h(px(22.))
+                    .px(px(9.))
+                    .rounded(px(999.))
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .bg(theme.inset)
+                    .text_size(px(10.))
+                    .text_color(theme.text)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.elevated).text_color(theme.accent))
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.retry_session_harness_connection(cx)),
+                    )
+                    .child("Retry"),
+            );
+        }
+        card.into_any_element()
+    }
+
+    /// Ask the engine to tear down and reconnect the active harness. The
+    /// engine keeps the persisted selection and the session inventory, and
+    /// publishes Connecting/Ready/Disconnected like any connect; this path
+    /// never writes settings.
+    pub(super) fn retry_session_harness_connection(&mut self, cx: &mut Context<Self>) {
+        if self.connection == ConnectionState::Connecting {
+            return;
+        }
+        self.engine.reconnect();
+        cx.notify();
     }
 
     pub(super) fn archive_session(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -1221,10 +1487,23 @@ impl VelaApp {
             .iter()
             .map(|panel| panel.session.clone())
             .collect::<HashSet<_>>();
+        let aurora = theme.is_aurora();
         let mut column = div().px(px(6.0)).flex().flex_col().gap(px(1.0));
-        let project_row_height = if self.is_default_shell() { 30.0 } else { 28.0 };
-        let mut project_height =
-            self.settings.workspaces.len() as f32 * (project_row_height + 1.0);
+        let project_row_height = if aurora {
+            crate::theme::AURORA_SESSION_ROW_HEIGHT
+        } else if self.is_default_shell() {
+            30.0
+        } else {
+            28.0
+        };
+        // The section is exactly its rendered rows plus the 1px gaps between
+        // the column's direct children: every project header is one child and
+        // an expanded project's rows share one child. Deriving the height from
+        // the row count (rather than adding a row plus a gap for every history
+        // entry) keeps the clamp and the scrollbar decision in step with what
+        // is actually laid out, instead of over- or under-reserving space.
+        let mut section_rows = 0usize;
+        let mut section_children = 0usize;
         for (ix, bookmark) in self.settings.workspaces.iter().enumerate() {
             let directory = bookmark.directory.clone();
             let name = bookmark.name.clone();
@@ -1234,12 +1513,15 @@ impl VelaApp {
                 &self.settings.archived_sessions,
                 &open_sessions,
                 &directory,
+                self.active_harness(),
             );
             let history = history_indices
                 .into_iter()
                 .map(|index| &sessions[index])
                 .collect::<Vec<_>>();
             let expanded = self.expanded_session_projects.contains(&directory);
+            section_children += 1;
+            section_rows += 1;
             let toggle_directory = directory.clone();
             let row_toggle_directory = directory.clone();
             let menu_directory = directory.clone();
@@ -1269,15 +1551,26 @@ impl VelaApp {
                         if expanded { "Collapse" } else { "Expand" }
                     )))
                     .track_focus(&focus)
-                    .h(px(if self.is_default_shell() { 30.0 } else { 28.0 }))
+                    .h(px(project_row_height))
                     .px(px(8.0))
-                    .rounded(px(if self.is_default_shell() { 10.0 } else { 999.0 }))
+                    .rounded(px(if aurora {
+                        8.0
+                    } else if self.is_default_shell() {
+                        10.0
+                    } else {
+                        999.0
+                    }))
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .gap(px(7.0))
-                    .text_size(px(13.5))
-                    .text_color(theme.text)
+                    .text_size(px(if aurora { 10.5 } else { 13.5 }))
+                    .font_weight(if aurora {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if aurora { theme.faint } else { theme.text })
                     .hover(|style| style.bg(theme.selected).text_color(theme.text))
                     .on_mouse_down(
                         MouseButton::Right,
@@ -1289,11 +1582,12 @@ impl VelaApp {
                             cx.notify();
                         }),
                     )
-                    .on_click(cx.listener(move |app, event: &gpui::ClickEvent, _, cx| {
+                    .on_click(cx.listener(move |app, _: &gpui::ClickEvent, _, cx| {
+                        // A project header expands or collapses its sessions. It
+                        // is not a launcher: a double click must not open a
+                        // workspace or start a session behind the user's back.
                         let directory = row_toggle_directory.clone();
-                        if event.click_count() >= 2 {
-                            app.open_saved_workspace(directory, cx);
-                        } else if !app.expanded_session_projects.remove(&directory) {
+                        if !app.expanded_session_projects.remove(&directory) {
                             app.expanded_session_projects.insert(directory);
                             cx.notify();
                         } else {
@@ -1313,20 +1607,22 @@ impl VelaApp {
                             .flex()
                             .items_center()
                             .gap(px(7.))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("project-folder-{ix}")))
-                                    .debug_selector({
-                                        let selector = format!("project-folder-{ix}");
-                                        move || selector.clone()
-                                    })
-                                    .flex_shrink_0()
-                                    .font_family("codicon")
-                                    .text_size(px(15.))
-                                    .line_height(px(15.))
-                                    .text_color(theme.dim)
-                                    .child(icon("ea83")),
-                            )
+                            .when(!aurora, |row| {
+                                row.child(
+                                    div()
+                                        .id(SharedString::from(format!("project-folder-{ix}")))
+                                        .debug_selector({
+                                            let selector = format!("project-folder-{ix}");
+                                            move || selector.clone()
+                                        })
+                                        .flex_shrink_0()
+                                        .font_family("codicon")
+                                        .text_size(px(15.))
+                                        .line_height(px(15.))
+                                        .text_color(theme.dim)
+                                        .child(icon("ea83")),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_1()
@@ -1399,7 +1695,7 @@ impl VelaApp {
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .text_color(theme.faint)
-                            .opacity(0.)
+                            .opacity(if aurora { 1. } else { 0. })
                             .group_hover(project_group.clone(), |style| style.opacity(1.))
                             .focus_visible(|style| style.opacity(1.))
                             .cursor_pointer()
@@ -1414,12 +1710,14 @@ impl VelaApp {
                             }))
                             .child("+"),
                     )
-                    .child(self.render_session_bulk_button(
-                        SessionBulkScope::Project(bulk_directory.clone()),
-                        project_group.clone(),
-                        format!("project-{ix}"),
-                        cx,
-                    ))
+                    .when(!aurora, |row| {
+                        row.child(self.render_session_bulk_button(
+                            SessionBulkScope::Project(bulk_directory.clone()),
+                            project_group.clone(),
+                            format!("project-{ix}"),
+                            cx,
+                        ))
+                    })
                     .map(|row| {
                         crate::focus::outline(
                             row,
@@ -1433,8 +1731,12 @@ impl VelaApp {
                     }),
             ));
             if expanded {
-                project_height += history.len() as f32 * (project_row_height + 1.0);
-                let mut children = div().pl(px(23.)).flex().flex_col();
+                section_children += 1;
+                section_rows += history.len();
+                let mut children = div()
+                    .pl(px(if aurora { 0. } else { 23. }))
+                    .flex()
+                    .flex_col();
                 for session in history {
                     let identity = format!("project:{ix}:{}", session.id);
                     let row_focus = self
@@ -1484,24 +1786,54 @@ impl VelaApp {
                 column = column.child(children);
             }
         }
+        let section_content_height = section_rows as f32 * project_row_height
+            + section_children.saturating_sub(1) as f32;
+        // The gutter is a pure function of the height above. It cannot depend
+        // on a measurement the gutter itself changes, so declaring it keeps
+        // the opening frame identical to every following frame; geometry still
+        // corrects a mistaken declaration one frame later.
+        let section_height = section_content_height.min(PROJECTS_SECTION_MAX_HEIGHT);
+        let section_scrolls = section_content_height > PROJECTS_SECTION_MAX_HEIGHT;
         div()
-            .h(px(project_height.min(162.)))
+            .debug_selector(|| "saved-projects-section".into())
+            .h(px(section_height))
             .flex_shrink_0()
-            .child(crate::scroll::AutoScroll::new(
-                self.session_projects_scroll.clone(),
-                move |handle, gutter| {
-                    div()
-                        .id("saved-projects-scroll")
-                        .h_full()
-                        .w_full()
-                        .overflow_y_scroll()
-                        .track_scroll(&handle)
-                        .scrollbar_width(gutter)
-                        .child(column)
-                        .into_any_element()
-                },
-            ))
+            .child(
+                crate::scroll::AutoScroll::new(
+                    self.session_projects_scroll.clone(),
+                    move |handle, gutter| {
+                        div()
+                            .id("saved-projects-scroll")
+                            .debug_selector(|| "saved-projects-scroll".into())
+                            .h_full()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&handle)
+                            .scrollbar_width(gutter)
+                            .child(column)
+                            .into_any_element()
+                    },
+                )
+                .with_gutter(section_scrolls),
+            )
             .into_any_element()
+    }
+}
+
+/// Short header label. `RuntimeId::label()` is the full "DeepSeek Harness",
+/// which is too wide for the compact session header.
+fn session_harness_name(harness: Harness) -> &'static str {
+    match harness {
+        Harness::OpenCode => "OpenCode",
+        Harness::DeepSeek => "DeepSeek",
+    }
+}
+
+fn harness_color(harness: Harness) -> gpui::Rgba {
+    let theme = Theme::default();
+    match harness {
+        Harness::OpenCode => theme.accent,
+        Harness::DeepSeek => theme.green,
     }
 }
 
@@ -1513,12 +1845,14 @@ fn project_history_indices(
     archived: &std::collections::BTreeSet<String>,
     open: &HashSet<String>,
     directory: &str,
+    runtime: vela_core::runtime::RuntimeId,
 ) -> Vec<usize> {
     let mut indices = sessions
         .iter()
         .enumerate()
         .filter(|(_, session)| {
-            session.directory == directory
+            session.runtime == runtime
+                && session.directory == directory
                 && (!archived.contains(&session.id) || open.contains(&session.id))
         })
         .map(|(index, _)| index)
@@ -1566,6 +1900,7 @@ fn session_row(
     weak: gpui::WeakEntity<VelaApp>,
 ) -> AnyElement {
     let theme = Theme::default();
+    let aurora = theme.is_aurora();
     let bulk = bulk_selected.is_some();
     let selected = bulk_selected == Some(true);
     let id = session.id.clone();
@@ -1587,6 +1922,10 @@ fn session_row(
     };
     div()
         .id(SharedString::from(format!("session-{}", session.id)))
+        .debug_selector({
+            let row_id = session.id.clone();
+            move || format!("session-row-{row_id}")
+        })
         .role(Role::Button)
         .aria_label(SharedString::from(title.clone()))
         .tab_index(0)
@@ -1595,22 +1934,58 @@ fn session_row(
         .w_full()
         .flex()
         .items_center()
-        .gap(px(7.))
-        .h(px(if default_shell { 30. } else { 28. }))
+        .gap(px(if aurora { 8. } else { 7. }))
+        .h(px(if aurora {
+            crate::theme::AURORA_SESSION_ROW_HEIGHT
+        } else if default_shell {
+            30.
+        } else {
+            28.
+        }))
         .px(px(8.0))
-        .rounded(px(if default_shell { 10. } else { 999. }))
+        .rounded(px(if aurora {
+            6.
+        } else if default_shell {
+            10.
+        } else {
+            999.
+        }))
         .cursor_pointer()
         .bg(if selected || is_active {
             theme.selected
+        } else if aurora {
+            theme::rgba(0, 0, 0, 0.)
         } else {
             theme.panel
         })
         .when(selected, |row| {
             row.border_1().border_color(theme.accent)
         })
-        .text_size(px(13.0))
+        .text_size(px(if aurora { 11.5 } else { 13.0 }))
         .text_color(if is_active { theme.text } else { theme.dim })
-        .hover(|style| style.bg(theme.selected).text_color(theme.text))
+        .hover(|style| {
+            style
+                .bg(if aurora {
+                    theme.aurora.hover
+                } else {
+                    theme.selected
+                })
+                .text_color(theme.text)
+        })
+        .when(aurora, |row| {
+            row.child(
+                div()
+                    .debug_selector(|| "session-row-bullet".into())
+                    .size(px(4.))
+                    .flex_shrink_0()
+                    .rounded(px(99.))
+                    .bg(if is_active || session.parent_id.is_some() || session.agent.is_some() {
+                        theme.accent
+                    } else {
+                        theme.faint
+                    }),
+            )
+        })
         .when(!bulk, |row| {
             row.on_mouse_down(MouseButton::Right, move |event, window, cx| {
                 cx.stop_propagation();
@@ -1669,7 +2044,7 @@ fn session_row(
                 .child(SharedString::from(title)),
         )
         .when(!bulk, |row| {
-            let visible = is_active || is_pinned;
+            let visible = session_row_actions_visible(is_pinned);
             row.child(
                 div()
                     .flex()
@@ -1780,6 +2155,12 @@ fn session_row(
         .into_any_element()
 }
 
+/// Source's `.sessions-row-pin`/`.sessions-row-close` rest at `opacity: 0` and
+/// only `.sessions-row:hover` (or a pinned pin) reveals them. An active row is
+/// not a hover state, so it keeps its actions hidden.
+fn session_row_actions_visible(is_pinned: bool) -> bool {
+    is_pinned
+}
 
 #[cfg(test)]
 mod tests {
@@ -1793,7 +2174,20 @@ mod tests {
             updated_at,
             parent_id: None,
             agent: None,
+            runtime: vela_core::runtime::RuntimeId::OpenCode,
         }
+    }
+
+    #[test]
+    fn session_row_actions_are_hover_only_except_a_pinned_pin() {
+        assert!(
+            !session_row_actions_visible(false),
+            "Source hides row actions on resting and active rows"
+        );
+        assert!(
+            session_row_actions_visible(true),
+            "a pinned row keeps its pin visible"
+        );
     }
 
     #[test]
@@ -1810,6 +2204,7 @@ mod tests {
             &std::collections::BTreeSet::new(),
             &HashSet::new(),
             "/workspace",
+            vela_core::runtime::RuntimeId::OpenCode,
         );
         assert_eq!(indices.len(), 32, "30 unpinned plus both pinned sessions");
         assert!(indices.contains(&1));
@@ -1831,6 +2226,7 @@ mod tests {
             &archived,
             &HashSet::new(),
             "/workspace",
+            vela_core::runtime::RuntimeId::OpenCode,
         );
         assert!(!indices.contains(&2));
         let open = HashSet::from(["s2".to_string()]);
@@ -1840,6 +2236,7 @@ mod tests {
             &archived,
             &open,
             "/workspace",
+            vela_core::runtime::RuntimeId::OpenCode,
         );
         assert!(indices.contains(&2), "an open archived session stays accessible");
     }

@@ -432,6 +432,7 @@ mod tests {
             updated_at: updated,
             parent_id: Some("parent".into()),
             agent: agent.map(str::to_string),
+            runtime: vela_core::runtime::RuntimeId::OpenCode,
         }
     }
 

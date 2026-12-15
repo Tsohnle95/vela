@@ -43,9 +43,12 @@ documents from its own scope.
   original text. Selection movement alone does not pin.
 - Closing a dirty document requires the close/save coordinator; closing a tab
   does not silently destroy its buffer.
-- Save is explicit (`⌘S`), matching the current reference. Saves are ordered,
-  compare-and-write transactions; a conflict pauses ordinary saves and exposes
-  reload/merge/overwrite controls.
+- Saves are automatic. An edit arms an 800 ms quiet-period timer per document
+  (`AUTOSAVE_IDLE` in `app.rs`); rapid typing coalesces into one write, and
+  active-document, tab/group, panel/session, workspace, and quit transitions
+  flush pending edits immediately. `⌘S` remains an explicit save. Writes stay
+  ordered compare-and-write transactions; a conflict pauses automatic saves
+  and exposes reload/merge/overwrite controls until the user resolves it.
 - Editor groups support up to four panes, source-shaped 2-column/2×2 layouts,
   draggable dividers, tab moves, and next-unassigned-tab targeting.
 

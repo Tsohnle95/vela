@@ -79,6 +79,9 @@ impl TextBuffer {
     pub fn caret(&self) -> usize {
         self.state.caret
     }
+    pub fn anchor(&self) -> usize {
+        self.state.anchor
+    }
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -103,6 +106,13 @@ impl TextBuffer {
         }
         self.state.anchor = anchor;
         self.state.caret = caret;
+    }
+    /// Move the selection without ending the current undo group. Editor views
+    /// that share one buffer use this to overlay their own caret while
+    /// rendering, so switching views never splits typing into per-frame undos.
+    pub fn select_silent(&mut self, anchor: usize, caret: usize) {
+        self.state.anchor = self.boundary(anchor);
+        self.state.caret = self.boundary(caret);
     }
     pub fn move_to(&mut self, offset: usize, extend: bool) {
         self.select(if extend { self.state.anchor } else { offset }, offset);

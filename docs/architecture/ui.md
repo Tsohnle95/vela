@@ -78,10 +78,26 @@ Rendering invariants:
   disclosure. Internal thought headers and commentary copy footers stay out of
   mixed tool lists. Reasoning-only sequences can still be inspected. Headers and
   leaves stay siblings while collapsed; disclosure reveals existing leaf identities.
-  The active summary paints one shaped label with a moving highlight,
-  including between calls in the current work sequence. Changing the caption
-  preserves the sweep position. Completed summaries and reduced motion use
-  the same label without animation.
+  A settled turn with commentary and routine tool activity can fold the work
+  behind a single elapsed-time disclosure. Its trailing answer remains visible.
+  An open detail retains its place, and failed, interrupted, or consequential
+  work stays surfaced. OpenCode and DSH identify completion at settlement.
+  Explicit live reasoning shows Thinking before the first summary characters
+  arrive. After a tool completes, this line sits below its stable disclosure.
+  The next call reuses that disclosure, keeping the original call order.
+  Work headers have 21 px line boxes, 16 px between primary rows and 12 px
+  between expanded details. Collapsed leaves keep a constant zero-height
+  revision while hidden output changes.
+  Single-choice forms render numbered, focusable options. A required choice must
+  still be available after a form refresh before its answer can be submitted.
+  In a focused workspace, clicking a successful read or edit filename in
+  expanded work opens the existing editor preview. Panel tiles keep their
+  disclosure behavior. The link checks session and directory at click time
+  and only passes workspace-relative paths to the editor.
+  The active summary paints one shaped label. Its highlight follows a
+  three-second cycle for short labels. A delayed wake replaces frame
+  requests during the quiet interval. Changing the caption preserves the sweep
+  position. Completed summaries and reduced motion use a static label.
   Successful local work folds; failures, warnings, delegates and consequential
   operations stay surfaced. Distinct unresolved delegates never merge by
   matching descriptions; ambiguous navigation waits for runtime identity.
@@ -94,27 +110,44 @@ Rendering invariants:
   its native list box includes borrowed space, which must never become a
   cached content height after more content arrives.
   The focused transcript reserves a fixed, symmetric scrollbar gutter.
+  The header timer and menu occupy space outside the scroll range.
   Overflow changes thumb visibility without moving or rewrapping the text.
   Wheel and thumb share the padded scroll range. Scrolling preserves settled
   row measurements, and the idle return-to-bottom animation runs on native
-  window frames. Discrete mouse-wheel ticks ease across native frames in the
-  receiving panel. Precise scrolling and reduced motion use GPUI's immediate
-  scroll path. Precise input, keyboard navigation, or a scrollbar gesture
-  supersedes queued wheel motion.
+  window frames. GPUI applies both discrete wheel ticks and precise scrolling
+  during input dispatch. When the list leaves tail follow, the receiving panel
+  records that intent immediately so a simultaneous stream update preserves
+  the reading position. Edge detection and the return-to-bottom button update
+  after GPUI releases its borrow of the list.
   A reader keeps their row and pixel offset where possible. Follow uses GPUI's
-  native tail mode. A matching newly observed canonical prompt gets a temporary
-  viewport reservation that a growing answer consumes; optimistic queue rows
-  cannot start it. Removing or editing a queued prompt disarms pending matches
+  native tail mode. A matching newly observed canonical prompt anchors the
+  beginning of the turn near the top even when its reply grows past the
+  viewport. A reservation supplies the missing space for a short reply.
+  Readers can scroll freely or jump to the latest output to resume following.
+  The prompt and answer column aligns with the composer card in wide panels.
+  The response footer offers direct Markdown copy and the message menu.
+  Copy feedback belongs to a single panel instance and answer.
+  The right-aligned prompt bubble uses the current theme’s accent as a tint.
+  Its action button sits outside the text and appears on hover or focus.
+  Optimistic queue rows cannot start the anchor. Removing or editing a queued prompt disarms pending matches
   for that text in its session, including ambiguous identical queued entries.
   Matching is best effort without a runtime request identifier.
 - Streaming Markdown fences stay plain until settled. Newly appended prose
-  starts legible and fades on the native frame clock. Bursts spread their
-  reveal across a bounded interval. An in-flight fade can finish when the
+  fades in over 133 ms on the native frame clock. A short span brightens
+  together. Large bursts stagger up to four groups over at most 120 ms.
+  Plain prose reuses shaped glyphs, including when a delta extends the last
+  word. An in-flight fade can finish when the
   answer settles. Opacity changes paint only, leaving wrapping, selection,
-  and scroll geometry intact. Reduced motion, replayed prose, and code paint
-  immediately.
+  and scroll geometry intact. Inline code shares the prose fade. Reduced motion,
+  replayed prose and fenced code paint immediately.
 - Display math is a structured native layout, not a styled string. `math_layout.rs` parses the TeX subset into an AST and lays out stacked fractions with spanning rules, radicals, script sizing and offsets, operator limits, stretched delimiters, matrix/aligned grids, accents and braces, with the display block exposed as an accessible `Role::Math` node (readable label plus TeX description). Inline math stays a math-font run inside the inline flow.
 - Inline layout reuses unchanged shaped runs in the same window and element.
+  All panel widths use the same native type scale and block spacing. Lists
+  reserve a marker column, and quotes use a single leading inset. Inline paths
+  stay together when they fit a line. Longer tokens break at Unicode break
+  opportunities, then grapheme boundaries, with padding on each visual line.
+  Tables share available space equally subject to cell minima, with a single
+  header rule and a horizontal viewport when the minimum widths exceed the pane.
   Appends reuse the already-shaped prefix only when the bytes, style, and
   recomputed line-break boundaries still match. The derived cache is bounded
   independently of source and parser retention; offscreen glyphs are not painted.

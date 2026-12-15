@@ -10,6 +10,67 @@ use std::ops::Range;
 
 pub(super) const MAX_COMPLETIONS: usize = 8;
 
+/// One completion row. `insert` replaces the completion range and `caret` is
+/// the byte offset inside `insert` where the caret lands afterwards. Flat
+/// completions keep `insert == label` and put the caret at the end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CompletionItem {
+    pub label: String,
+    pub insert: String,
+    pub caret: usize,
+}
+
+impl CompletionItem {
+    fn flat(label: impl Into<String>) -> Self {
+        let label = label.into();
+        let caret = label.len();
+        Self {
+            insert: label.clone(),
+            label,
+            caret,
+        }
+    }
+
+    fn snippet(label: impl Into<String>, insert: impl Into<String>, caret: usize) -> Self {
+        let insert = insert.into();
+        let caret = caret.min(insert.len());
+        Self {
+            label: label.into(),
+            insert,
+            caret,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn as_str(&self) -> &str {
+        &self.label
+    }
+}
+
+impl PartialEq<str> for CompletionItem {
+    fn eq(&self, other: &str) -> bool {
+        self.label == other
+    }
+}
+
+/// A workspace file or directory offered inside path-bearing attribute values
+/// and CSS `url(...)`. `rel` is relative to the workspace root with `/`
+/// separators.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WorkspacePath {
+    pub rel: String,
+    pub is_dir: bool,
+}
+
+impl WorkspacePath {
+    pub(super) fn new(rel: impl Into<String>, is_dir: bool) -> Self {
+        Self {
+            rel: rel.into(),
+            is_dir,
+        }
+    }
+}
+
 fn word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
@@ -417,16 +478,19 @@ const HTML_TAGS: &[&str] = &[
     "title", "tr", "track", "u", "ul", "var", "video", "wbr",
 ];
 
+// Common attributes first so an empty prefix inside a tag (`<link `) surfaces
+// the ones authors reach for before the long tail of element-specific ones.
 const HTML_ATTRIBUTES: &[&str] = &[
-    "accept", "action", "alt", "aria-hidden", "aria-label", "autocomplete", "autofocus",
-    "checked", "class", "cols", "colspan", "content", "controls", "crossorigin",
+    "class", "id", "style", "href", "src", "rel", "type", "media", "alt", "title",
+    "width", "height", "name", "value", "target", "placeholder", "action", "method",
+    "preload", "crossorigin", "loading", "srcset", "sizes", "integrity",
+    "referrerpolicy", "hreflang", "as", "accept", "aria-hidden", "aria-label",
+    "autocomplete", "autofocus", "checked", "cols", "colspan", "content", "controls",
     "datetime", "decoding", "default", "dir", "disabled", "download", "draggable",
-    "enctype", "for", "form", "headers", "height", "hidden", "href", "id", "ismap",
-    "lang", "loading", "loop", "max", "maxlength", "method", "min", "multiple",
-    "muted", "name", "novalidate", "pattern", "placeholder", "poster", "preload",
-    "readonly", "rel", "required", "role", "rows", "rowspan", "scope", "selected",
-    "size", "spellcheck", "src", "srcset", "step", "style", "tabindex", "target",
-    "title", "type", "usemap", "value", "width", "wrap",
+    "enctype", "for", "form", "headers", "hidden", "ismap", "lang", "loop", "max",
+    "maxlength", "min", "multiple", "muted", "novalidate", "pattern", "poster",
+    "readonly", "required", "role", "rows", "rowspan", "scope", "selected", "size",
+    "spellcheck", "step", "tabindex", "usemap", "wrap",
 ];
 
 const HTML_VOID_TAGS: &[&str] = &[
@@ -485,6 +549,349 @@ fn html_unclosed_tag(text: &str) -> Option<String> {
     stack.pop()
 }
 
+/// True when `caret` sits in a start tag whose `>` has not been typed yet, so
+/// a space should offer attributes. Closing tags, declarations, prose text
+/// after a closed tag, and HTML comments are not start tags.
+/// Extensions where an inline HTML tag is legitimate content: markup files and
+/// Markdown (inline HTML / MDX). Dictionary words must not win inside `<tag`.
+fn tag_completion_language(extension: &str) -> bool {
+    matches!(
+        extension,
+        "html" | "htm" | "xml" | "md" | "markdown" | "mdx"
+    )
+}
+
+/// True when the caret is typing a start tag's name or attributes, so only tag
+/// and attribute completions apply (never document words).
+fn in_html_tag_context(text: &str, caret: usize, extension: &str) -> bool {
+    tag_completion_language(extension) && html_caret_inside_tag(text, caret)
+}
+
+/// Where a caret sits within an unclosed start tag: between the element name
+/// and any attribute value, so an element or attribute name can be completed
+/// here. The exact label is still useful (accepting it inserts `></tag>` or
+/// `=""`), unlike a word already typed in prose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HtmlTagCaret {
+    /// The current token is a non-empty attribute name preceded by
+    /// whitespace, so `=` typed here finishes that name.
+    pub attribute_name: bool,
+}
+
+/// `Some` when the caret is inside an unclosed start tag and not inside a
+/// quoted or unquoted attribute value; `None` in prose, comments, closing
+/// tags, and values. Shared by completion filtering and HTML pair typing.
+pub(super) fn html_tag_caret(text: &str, caret: usize) -> Option<HtmlTagCaret> {
+    let caret = caret.min(text.len());
+    if !html_caret_inside_tag(text, caret) {
+        return None;
+    }
+    let before = &text[..caret];
+    let tag = before.rfind('<')?;
+    let content = &before[tag + 1..];
+    let mut quote = None;
+    let mut token_start = 0;
+    for (index, ch) in content.char_indices() {
+        match quote {
+            Some(open) => {
+                if ch == open {
+                    quote = None;
+                }
+            }
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => token_start = index + ch.len_utf8(),
+            None => {}
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    let token = &content[token_start..];
+    if token.contains('=') {
+        return None;
+    }
+    Some(HtmlTagCaret {
+        attribute_name: token_start > 0 && !token.is_empty(),
+    })
+}
+
+/// Extension-gated [`html_tag_caret`]: only markup and Markdown inline HTML
+/// keep the fully typed element/attribute item in the popup.
+pub(super) fn in_html_name_context(text: &str, caret: usize, rel: &str) -> bool {
+    let extension = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    in_html_tag_context(text, caret, &extension) && html_tag_caret(text, caret).is_some()
+}
+
+pub(super) fn html_caret_inside_tag(text: &str, caret: usize) -> bool {
+    let caret = caret.min(text.len());
+    let before = &text[..caret];
+    let Some(tag) = before.rfind('<') else {
+        return false;
+    };
+    if before[tag..].contains('>') {
+        return false;
+    }
+    if before[..tag]
+        .rfind("<!--")
+        .is_some_and(|open| !before[open..].contains("-->"))
+    {
+        return false;
+    }
+    let raw = &before[tag + 1..];
+    if raw.starts_with(['/', '!', '?']) {
+        return false;
+    }
+    html_tag_name(raw)
+        .is_some_and(|name| name.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic()))
+}
+
+fn html_void_attributes(name: &str) -> &'static [&'static str] {
+    match name.to_ascii_lowercase().as_str() {
+        "area" => &["href", "alt"],
+        "base" => &["href"],
+        "col" => &["span"],
+        "embed" => &["src", "type"],
+        "img" => &["src", "alt"],
+        "input" => &["type", "name"],
+        "link" => &["href", "rel"],
+        "meta" => &["name", "content"],
+        "param" => &["name", "value"],
+        "source" => &["src", "type"],
+        "track" => &["src", "kind"],
+        _ => &[],
+    }
+}
+
+/// Tag-name completion: void elements carry their common attributes as empty
+/// quoted values with the caret in the first value; containers get an empty
+/// body with the caret between the tags.
+fn html_tag_item(name: &str) -> CompletionItem {
+    if HTML_VOID_TAGS
+        .iter()
+        .any(|void| void.eq_ignore_ascii_case(name))
+    {
+        let mut insert = String::from(name);
+        let mut caret = None;
+        for attribute in html_void_attributes(name) {
+            insert.push(' ');
+            insert.push_str(attribute);
+            insert.push('=');
+            insert.push('"');
+            if caret.is_none() {
+                caret = Some(insert.len());
+            }
+            insert.push('"');
+        }
+        insert.push('>');
+        let caret = caret.unwrap_or(insert.len());
+        return CompletionItem::snippet(name, insert, caret);
+    }
+    CompletionItem::snippet(name, format!("{name}></{name}>"), name.len() + 1)
+}
+
+fn html_attribute_item(name: &str) -> CompletionItem {
+    let insert = format!("{name}=\"\"");
+    CompletionItem::snippet(name, insert, name.len() + 2)
+}
+
+fn path_attribute(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "src"
+            | "href"
+            | "srcset"
+            | "poster"
+            | "action"
+            | "formaction"
+            | "cite"
+            | "data"
+            | "background"
+    )
+}
+
+/// Start of the path value prefix currently being typed, when the caret is in
+/// a path-bearing HTML attribute value or a CSS `url(...)`.
+fn path_value_start(text: &str, caret: usize, rel: &str) -> Option<usize> {
+    let caret = caret.min(text.len());
+    let before = &text[..caret];
+    let extension = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match extension.as_str() {
+        "html" | "htm" | "xml" => {
+            let tag = before.rfind('<')?;
+            if before[tag..].contains('>') {
+                return None;
+            }
+            let content = &before[tag + 1..];
+            let attribute = html_attribute_value_context(content)?;
+            if !path_attribute(attribute) {
+                return None;
+            }
+            let equals = content.rfind('=')?;
+            let after = &content[equals + 1..];
+            let mut value = if after.starts_with('"') || after.starts_with('\'') {
+                equals + 2
+            } else {
+                equals + 1
+            };
+            if attribute.eq_ignore_ascii_case("srcset")
+                && let Some(comma) = content[value..].rfind(',')
+            {
+                value += comma + 1;
+                while let Some(ch) = content[value..].chars().next() {
+                    if !ch.is_whitespace() {
+                        break;
+                    }
+                    value += ch.len_utf8();
+                }
+            }
+            Some(tag + 1 + value)
+        }
+        "css" | "scss" | "less" => {
+            let open = before.to_ascii_lowercase().rfind("url(")?;
+            if before[open + 4..].contains(')') {
+                return None;
+            }
+            let mut start = open + 4;
+            if before[start..].starts_with(['"', '\'']) {
+                start += 1;
+            }
+            while let Some(ch) = before[start..].chars().next() {
+                if !ch.is_whitespace() {
+                    break;
+                }
+                start += ch.len_utf8();
+            }
+            Some(start)
+        }
+        _ => None,
+    }
+}
+
+/// Completion range for the current context: the typed path value prefix when
+/// the caret is in a path value, otherwise the language word range.
+pub(super) fn completion_range_at(text: &str, caret: usize, rel: &str) -> Range<usize> {
+    let caret = caret.min(text.len());
+    path_value_start(text, caret, rel).map_or_else(
+        || word_range_at_lang(text, caret, rel),
+        |start| start..caret,
+    )
+}
+
+fn relative_workspace_path(doc_dir: &str, target: &str, is_dir: bool) -> Option<String> {
+    let target = target.trim_matches('/');
+    if target.is_empty() {
+        return None;
+    }
+    let document = doc_dir
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    let target_parts = target
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    let common = document
+        .iter()
+        .zip(&target_parts)
+        .take_while(|(left, right)| left == right)
+        .count();
+    if common == document.len() && common == target_parts.len() {
+        return None;
+    }
+    let mut relative = "../".repeat(document.len() - common);
+    let rest = target_parts[common..].join("/");
+    if rest.is_empty() {
+        return is_dir.then_some(relative);
+    }
+    relative.push_str(&rest);
+    if is_dir {
+        relative.push('/');
+    }
+    Some(relative)
+}
+
+fn path_candidates(
+    paths: &[WorkspacePath],
+    doc_rel: &str,
+    prefix: &str,
+    limit: usize,
+) -> Vec<CompletionItem> {
+    let doc_dir = doc_rel.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let prefix_lower = prefix.to_lowercase();
+    let mut candidates = paths
+        .iter()
+        .filter(|path| path.rel != doc_rel)
+        .filter_map(|path| {
+            let relative = relative_workspace_path(doc_dir, &path.rel, path.is_dir)?;
+            let lower = relative.to_lowercase();
+            let suffix = lower.strip_prefix("../").unwrap_or(&lower);
+            (lower.starts_with(&prefix_lower)
+                || (!prefix_lower.starts_with('.') && suffix.starts_with(&prefix_lower)))
+            .then_some((path.is_dir, relative))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| left.1.to_lowercase().cmp(&right.1.to_lowercase()))
+            .then_with(|| left.1.cmp(&right.1))
+    });
+    candidates
+        .into_iter()
+        .take(limit)
+        .map(|(_, relative)| CompletionItem::flat(relative))
+        .collect()
+}
+
+fn html_semantic_items(text: &str, caret: usize) -> Vec<CompletionItem> {
+    let caret = caret.min(text.len());
+    let before = &text[..caret];
+    let Some(tag) = before.rfind('<') else {
+        return Vec::new();
+    };
+    if before[tag..].contains('>') {
+        if !before.ends_with('>') {
+            return Vec::new();
+        }
+        let content = &before[tag + 1..before.len() - 1];
+        if content.starts_with(['/', '!', '?']) || content.ends_with('/') {
+            return Vec::new();
+        }
+        let Some(name) = html_tag_name(content) else {
+            return Vec::new();
+        };
+        if HTML_VOID_TAGS
+            .iter()
+            .any(|void| void.eq_ignore_ascii_case(name))
+        {
+            return Vec::new();
+        }
+        return vec![CompletionItem::flat(format!("</{name}>"))];
+    }
+    let raw = &before[tag + 1..];
+    if raw.starts_with('/') && !raw.contains('>') {
+        if let Some(unclosed) = html_unclosed_tag(&before[..tag]) {
+            return vec![CompletionItem::flat(format!("{unclosed}>"))];
+        }
+        return HTML_TAGS
+            .iter()
+            .map(|item| CompletionItem::flat(format!("{item}>")))
+            .collect();
+    }
+    let content = raw.trim_start_matches('/');
+    if let Some(attribute) = html_attribute_value_context(content) {
+        return html_attribute_values(attribute)
+            .iter()
+            .map(|item| CompletionItem::flat(*item))
+            .collect();
+    }
+    if content.chars().any(char::is_whitespace) {
+        return HTML_ATTRIBUTES.iter().map(|item| html_attribute_item(item)).collect();
+    }
+    HTML_TAGS.iter().map(|item| html_tag_item(item)).collect()
+}
+
 fn html_attribute_values(attribute: &str) -> &'static [&'static str] {
     match attribute.to_ascii_lowercase().as_str() {
         "autocomplete" => &[
@@ -508,10 +915,10 @@ fn html_attribute_values(attribute: &str) -> &'static [&'static str] {
         "loading" => &["eager", "lazy"],
         "method" => &["get", "post", "dialog"],
         "rel" => &[
-            "alternate", "author", "bookmark", "canonical", "external", "help", "icon",
-            "license", "manifest", "modulepreload", "next", "nofollow", "noopener",
-            "noreferrer", "opener", "pingback", "preconnect", "prefetch", "preload",
-            "prerender", "prev", "search", "stylesheet", "tag",
+            "stylesheet", "preload", "icon", "noopener", "noreferrer", "canonical",
+            "alternate", "author", "bookmark", "external", "help", "license", "manifest",
+            "modulepreload", "next", "nofollow", "opener", "pingback", "preconnect",
+            "prefetch", "prerender", "prev", "search", "tag",
         ],
         "scope" => &["row", "col", "rowgroup", "colgroup"],
         "shape" => &["rect", "circle", "poly", "default"],
@@ -775,7 +1182,25 @@ fn object_literal_keys(text: &str, prefix: &str, ident: &str) -> Vec<String> {
     keys
 }
 
-fn semantic_candidates(text: &str, caret: usize, rel: &str) -> Vec<String> {
+fn semantic_candidates(text: &str, caret: usize, rel: &str) -> Vec<CompletionItem> {
+    let extension = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    if matches!(extension.as_str(), "html" | "htm" | "xml") {
+        return html_semantic_items(text, caret);
+    }
+    // Markdown carries inline HTML; inside an unclosed tag the tag/attribute
+    // vocabulary is the only useful completion.
+    if matches!(extension.as_str(), "md" | "markdown" | "mdx")
+        && html_caret_inside_tag(text, caret)
+    {
+        return html_semantic_items(text, caret);
+    }
+    semantic_labels(text, caret, rel)
+        .into_iter()
+        .map(CompletionItem::flat)
+        .collect()
+}
+
+fn semantic_labels(text: &str, caret: usize, rel: &str) -> Vec<String> {
     let extension = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     let caret = caret.min(text.len());
     let before = &text[..caret];
@@ -849,86 +1274,83 @@ fn semantic_candidates(text: &str, caret: usize, rel: &str) -> Vec<String> {
                 candidates
             }
         }
-        "html" | "htm" | "xml" => {
-            let Some(tag) = before.rfind('<') else {
-                return Vec::new();
-            };
-            if before[tag..].contains('>') {
-                if !before.ends_with('>') {
-                    return Vec::new();
-                }
-                let content = &before[tag + 1..before.len() - 1];
-                if content.starts_with(['/', '!', '?']) || content.ends_with('/') {
-                    return Vec::new();
-                }
-                let Some(name) = html_tag_name(content) else {
-                    return Vec::new();
-                };
-                if HTML_VOID_TAGS
-                    .iter()
-                    .any(|void| void.eq_ignore_ascii_case(name))
-                {
-                    return Vec::new();
-                }
-                return vec![format!("</{name}>")];
-            }
-            let raw = &before[tag + 1..];
-            if raw.starts_with('/') && !raw.contains('>') {
-                if let Some(unclosed) = html_unclosed_tag(&before[..tag]) {
-                    return vec![format!("{unclosed}>")];
-                }
-                return HTML_TAGS
-                    .iter()
-                    .map(|item| format!("{item}>"))
-                    .collect();
-            }
-            let content = raw.trim_start_matches('/');
-            if let Some(attribute) = html_attribute_value_context(content) {
-                return html_attribute_values(attribute)
-                    .iter()
-                    .map(|item| (*item).to_owned())
-                    .collect();
-            }
-            let attributes = content.chars().any(char::is_whitespace);
-            let source = if attributes { HTML_ATTRIBUTES } else { HTML_TAGS };
-            source.iter().map(|item| (*item).to_owned()).collect()
-        }
         _ => Vec::new(),
     }
 }
 
 /// Language-aware completion: CSS properties/values and HTML tags/attributes
 /// from the bounded worker-equivalent sets, followed by document words.
+#[cfg(test)]
 pub(super) fn completions_at(
     text: &str,
     caret: usize,
     prefix: &str,
     limit: usize,
     rel: &str,
-) -> Vec<String> {
+) -> Vec<CompletionItem> {
+    completions_at_with_paths(text, caret, prefix, limit, rel, &[])
+}
+
+/// Same as [`completions_at`], but path-bearing attribute values and CSS
+/// `url(...)` are completed from the workspace snapshot instead of words.
+pub(super) fn completions_at_with_paths(
+    text: &str,
+    caret: usize,
+    prefix: &str,
+    limit: usize,
+    rel: &str,
+    workspace_paths: &[WorkspacePath],
+) -> Vec<CompletionItem> {
     if limit == 0 {
         return Vec::new();
     }
+    if path_value_start(text, caret, rel).is_some() {
+        return path_candidates(workspace_paths, rel, prefix, limit);
+    }
+    let extension = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let html_value = matches!(extension.as_str(), "html" | "htm" | "xml") && {
+        let before = &text[..caret.min(text.len())];
+        before.rfind('<').is_some_and(|tag| {
+            !before[tag..].contains('>')
+                && html_attribute_value_context(&before[tag + 1..]).is_some()
+        })
+    };
     let prefix_lower = prefix.to_lowercase();
     let caret_at_field = text
         .get(..caret.min(text.len()))
         .is_some_and(|head| head.trim_end().ends_with('.'));
+    let in_tag = in_html_tag_context(
+        text,
+        caret,
+        &extension,
+    );
+    // In an element or attribute *name* the exact item is still useful
+    // (`<a` → `a></a>`, `<div class` → `class=""`), unlike a word you have
+    // already typed in prose or a value.
+    let in_name = in_tag && html_tag_caret(text, caret).is_some();
     let mut candidates = semantic_candidates(text, caret, rel);
-    candidates.extend(completions_with(text, prefix, limit, |ch| {
-        word_char_for(ch, rel)
-    }));
-    if !caret_at_field {
-        candidates.extend(keyword_candidates(rel));
+    if !html_value && !in_tag {
+        candidates.extend(
+            completions_with(text, prefix, limit, |ch| word_char_for(ch, rel))
+                .into_iter()
+                .map(CompletionItem::flat),
+        );
+        if !caret_at_field {
+            candidates.extend(keyword_candidates(rel).into_iter().map(CompletionItem::flat));
+        }
     }
     let mut seen = std::collections::HashSet::new();
     candidates
         .into_iter()
-        .filter(|item| seen.insert(item.to_lowercase()))
+        .filter(|item| seen.insert(item.label.to_lowercase()))
         .filter(|item| {
-            prefix_lower.is_empty() || item.to_lowercase().starts_with(&prefix_lower)
+            prefix_lower.is_empty() || item.label.to_lowercase().starts_with(&prefix_lower)
         })
-        // Never offer the word already under the caret.
-        .filter(|item| prefix.is_empty() || !item.eq_ignore_ascii_case(prefix))
+        // Never offer the word already under the caret, except the element
+        // or attribute being typed in a tag name.
+        .filter(|item| {
+            prefix.is_empty() || in_name || !item.label.eq_ignore_ascii_case(prefix)
+        })
         .take(limit)
         .collect()
 }
@@ -984,11 +1406,11 @@ mod tests {
     fn script_keywords_and_local_members_complete() {
         let keyword = "fun";
         let items = completions_at(keyword, keyword.len(), "fun", 8, "x.ts");
-        assert_eq!(items.first().map(String::as_str), Some("function"));
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("function"));
 
         let js = "con";
         let items = completions_at(js, js.len(), "con", 8, "x.js");
-        assert_eq!(items.first().map(String::as_str), Some("const"));
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("const"));
 
         // Type-only keywords stay out of plain JavaScript.
         let js_type = "inter";
@@ -1031,24 +1453,56 @@ mod tests {
     fn css_and_html_semantic_completions_precede_document_words() {
         let css = ".x {\n  dis";
         let items = completions_at(css, css.len(), "dis", 8, "x.css");
-        assert_eq!(items.first().map(String::as_str), Some("display"));
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("display"));
 
         let value = ".x {\n  display: f";
         let items = completions_at(value, value.len(), "f", 8, "x.css");
-        assert_eq!(items.first().map(String::as_str), Some("flex"));
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("flex"));
 
         let tag = "<di";
         let items = completions_at(tag, tag.len(), "di", 8, "x.html");
-        assert_eq!(items.first().map(String::as_str), Some("div"));
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("div"));
 
         let attribute = "<div cla";
         let items = completions_at(attribute, attribute.len(), "cla", 8, "x.html");
-        assert_eq!(items.first().map(String::as_str), Some("class"));
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("class"));
         assert_eq!(
             items.iter().filter(|item| *item == "class").count(),
             1,
             "semantic and document-word candidates deduplicate"
         );
+    }
+
+    #[test]
+    fn fully_typed_html_names_keep_their_completion_and_values_filter() {
+        // The exact element/attribute typed so far is still offered: accepting
+        // it inserts the snippet, unlike a word already typed in prose.
+        for (source, prefix) in [("<div", "div"), ("<div class", "class")] {
+            let items = completions_at(source, source.len(), prefix, 8, "x.html");
+            assert_eq!(
+                items.first().map(CompletionItem::as_str),
+                Some(prefix),
+                "{source}: {items:?}"
+            );
+        }
+        let prose = "div class div class";
+        let items = completions_at(prose, prose.len(), "class", 8, "x.txt");
+        assert!(
+            items.iter().all(|item| item != "class"),
+            "prose still drops the word under the caret: {items:?}"
+        );
+
+        // After an opening quote the value list is caret-relative and filters
+        // on the typed value prefix.
+        let value = "<input type=\"em";
+        let items = completions_at(value, value.len(), "em", 8, "x.html");
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("email"));
+        assert!(items.iter().all(|item| item != "style"), "{items:?}");
+
+        // A quoted value that is already closed is no longer a value context.
+        let closed = "<input type=\"email\" ";
+        let items = completions_at(closed, closed.len(), "", 8, "x.html");
+        assert!(items.iter().any(|item| item == "class"), "{items:?}");
     }
 
     #[test]
@@ -1062,7 +1516,7 @@ mod tests {
         ] {
             let items = completions_at(source, source.len(), prefix, 8, "x.css");
             assert_eq!(
-                items.first().map(String::as_str),
+                items.first().map(CompletionItem::as_str),
                 Some(expected),
                 "{source}"
             );
@@ -1071,7 +1525,7 @@ mod tests {
         let display = ".x { display: f";
         let items = completions_at(display, display.len(), "f", 8, "x.css");
         assert_eq!(
-            items.first().map(String::as_str),
+            items.first().map(CompletionItem::as_str),
             Some("flex"),
             "property-specific keywords still precede functions"
         );
@@ -1089,17 +1543,17 @@ mod tests {
 
         let items = completions_at(text, text.len(), "--br", 8, "x.css");
         assert_eq!(
-            items.first().map(String::as_str),
+            items.first().map(CompletionItem::as_str),
             Some("--brand-color")
         );
 
         let var = ".x { --brand: red; --space: 1rem; color: var(";
         let items = completions_at(var, var.len(), "", 8, "x.css");
-        assert_eq!(items.first().map(String::as_str), Some("--brand"));
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("--brand"));
 
         let property = ".x { --brand: red; --space: 1rem; --sp";
         let items = completions_at(property, property.len(), "--sp", 8, "x.css");
-        assert_eq!(items.first().map(String::as_str), Some("--space"));
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("--space"));
     }
 
     #[test]
@@ -1114,7 +1568,7 @@ mod tests {
         ] {
             let items = completions_at(source, source.len(), prefix, 8, "x.css");
             assert_eq!(
-                items.first().map(String::as_str),
+                items.first().map(CompletionItem::as_str),
                 Some(expected),
                 "{source}"
             );
@@ -1132,7 +1586,7 @@ mod tests {
         ] {
             let items = completions_at(source, source.len(), prefix, 8, "x.css");
             assert_eq!(
-                items.first().map(String::as_str),
+                items.first().map(CompletionItem::as_str),
                 Some(expected),
                 "{source}"
             );
@@ -1147,7 +1601,7 @@ mod tests {
 
         let declaration = ".x { dis";
         let items = completions_at(declaration, declaration.len(), "dis", 8, "x.css");
-        assert_eq!(items.first().map(String::as_str), Some("display"));
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("display"));
     }
 
     #[test]
@@ -1163,7 +1617,7 @@ mod tests {
         ] {
             let items = completions_at(source, source.len(), prefix, 8, "x.css");
             assert_eq!(
-                items.first().map(String::as_str),
+                items.first().map(CompletionItem::as_str),
                 Some(expected),
                 "{source}"
             );
@@ -1171,7 +1625,7 @@ mod tests {
 
         let generic = ".x { color: tr";
         let items = completions_at(generic, generic.len(), "tr", 8, "x.css");
-        assert_eq!(items.first().map(String::as_str), Some("transparent"));
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("transparent"));
 
         for (source, prefix, expected) in [
             (".x { aspec", "aspec", "aspect-ratio"),
@@ -1181,7 +1635,7 @@ mod tests {
         ] {
             let items = completions_at(source, source.len(), prefix, 8, "x.css");
             assert_eq!(
-                items.first().map(String::as_str),
+                items.first().map(CompletionItem::as_str),
                 Some(expected),
                 "{source}"
             );
@@ -1192,23 +1646,23 @@ mod tests {
     fn html_closing_tag_completion_uses_the_unclosed_ancestor() {
         let nested = "<section><div></di";
         let items = completions_at(nested, nested.len(), "di", 8, "x.html");
-        assert_eq!(items.first().map(String::as_str), Some("div>"));
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("div>"));
 
         let span = "<div><span></sp";
         let items = completions_at(span, span.len(), "sp", 8, "x.html");
-        assert_eq!(items.first().map(String::as_str), Some("span>"));
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("span>"));
 
         let self_closing = "<div/><span></sp";
         let items = completions_at(self_closing, self_closing.len(), "sp", 8, "x.html");
-        assert_eq!(items.first().map(String::as_str), Some("span>"));
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("span>"));
 
         let no_ancestor = "</";
         let items = completions_at(no_ancestor, no_ancestor.len(), "", 8, "x.html");
-        assert_eq!(items.first().map(String::as_str), Some("a>"));
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("a>"));
 
         let started = "<div>";
         let items = completions_at(started, started.len(), "", 8, "x.html");
-        assert_eq!(items.first().map(String::as_str), Some("</div>"));
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("</div>"));
 
         let void = "<img>";
         let items = completions_at(void, void.len(), "", 8, "x.html");
@@ -1223,28 +1677,189 @@ mod tests {
     fn html_attribute_value_completions_follow_the_attribute_context() {
         let input_type = "<input type=\"te";
         let items = completions_at(input_type, input_type.len(), "te", 8, "x.html");
-        assert_eq!(items.first().map(String::as_str), Some("tel"));
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("tel"));
         assert!(items.iter().any(|item| item == "text"));
 
         let target = "<a target=\"_b";
         let items = completions_at(target, target.len(), "_b", 8, "x.html");
-        assert_eq!(items.first().map(String::as_str), Some("_blank"));
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("_blank"));
 
         let rel = "<link rel=\"sty";
         let items = completions_at(rel, rel.len(), "sty", 8, "x.html");
-        assert_eq!(items.first().map(String::as_str), Some("stylesheet"));
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("stylesheet"));
 
         let method = "<form method='p";
         let items = completions_at(method, method.len(), "p", 8, "x.html");
-        assert_eq!(items.first().map(String::as_str), Some("post"));
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("post"));
 
         let complete = "<input type=\"text\"";
         let items = completions_at(complete, complete.len(), "ty", 8, "x.html");
-        assert_eq!(items.first().map(String::as_str), Some("type"));
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("type"));
 
         let tag = "<inp";
         let items = completions_at(tag, tag.len(), "inp", 8, "x.html");
-        assert_eq!(items.first().map(String::as_str), Some("input"));
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("input"));
+    }
+
+    #[test]
+    fn a_typed_tag_name_offers_elements_not_document_words() {
+        // Regression: typing `<a` offered the document's words ("and",
+        // "Alberta") instead of the anchor element.
+        let text = "<p>Full stack AI chatbot and Alberta. application</p>\n<a";
+        let caret = text.len();
+        let items = completions_at(text, caret, "a", 8, "x.html");
+        assert_eq!(
+            items.first().map(CompletionItem::as_str),
+            Some("a"),
+            "the anchor element must win: {items:?}"
+        );
+        for word in ["and", "Alberta", "application"] {
+            assert!(
+                !items.iter().any(|item| item == word),
+                "document word {word} leaked into tag completion: {items:?}"
+            );
+        }
+        assert!(
+            items.iter().any(|item| item == "abbr") && items.iter().any(|item| item == "article"),
+            "tag names starting with the prefix must be offered: {items:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_inline_html_offers_elements_inside_a_tag() {
+        // Markdown documents carry inline HTML; inside `<a` the tag vocabulary
+        // applies, while prose words win outside a tag.
+        let text = "Full stack AI chatbot, Alberta and agents.\n<a";
+        let items = completions_at(text, text.len(), "a", 8, "README.md");
+        assert_eq!(
+            items.first().map(CompletionItem::as_str),
+            Some("a"),
+            "the anchor element must win in Markdown: {items:?}"
+        );
+        assert!(
+            !items.iter().any(|item| item == "Alberta" || item == "and"),
+            "document words leaked into a Markdown tag: {items:?}"
+        );
+
+        let prose = "Alberta and agents";
+        let items = completions_at(prose, prose.len(), "a", 8, "README.md");
+        assert!(
+            items.iter().any(|item| item == "Alberta"),
+            "prose word completion still works outside tags: {items:?}"
+        );
+    }
+
+    #[test]
+    fn html_empty_prefix_completions_cover_tags_attributes_and_values() {
+        let bare = "<link ";
+        let items = completions_at(bare, bare.len(), "", 8, "x.html");
+        for expected in ["rel", "href", "type", "media"] {
+            assert!(
+                items.iter().any(|item| item == expected),
+                "{expected} missing from {items:?}"
+            );
+        }
+
+        let equals = "<link rel=";
+        let items = completions_at(equals, equals.len(), "", 8, "x.html");
+        for expected in ["stylesheet", "preload", "icon"] {
+            assert!(
+                items.iter().any(|item| item == expected),
+                "{expected} missing from {items:?}"
+            );
+        }
+
+        let quoted = "<link rel=\"";
+        let items = completions_at(quoted, quoted.len(), "", 8, "x.html");
+        assert!(
+            items.iter().any(|item| item == "stylesheet"),
+            "stylesheet missing from {items:?}"
+        );
+
+        let tag = "<li";
+        let items = completions_at(tag, tag.len(), "li", 8, "x.html");
+        assert!(
+            items.iter().any(|item| item == "link"),
+            "tag names missing from {items:?}"
+        );
+        assert_eq!(
+            items.first().map(CompletionItem::as_str),
+            Some("li"),
+            "the element being typed is offered so accepting it closes the tag: {items:?}"
+        );
+    }
+
+    #[test]
+    fn path_completions_are_relative_to_the_open_document() {
+        let paths = [
+            WorkspacePath::new("css", true),
+            WorkspacePath::new("css/styles.css", false),
+            WorkspacePath::new("images", true),
+            WorkspacePath::new("images/hero.png", false),
+            WorkspacePath::new("index.html", false),
+            WorkspacePath::new("pages", true),
+            WorkspacePath::new("pages/about.html", false),
+        ];
+
+        let src = "<img src=\"im";
+        let items =
+            completions_at_with_paths(src, src.len(), "im", 8, "index.html", &paths);
+        assert_eq!(
+            items.first().map(CompletionItem::as_str),
+            Some("images/"),
+            "directories sort before files"
+        );
+        assert!(
+            items.iter().any(|item| item == "images/hero.png"),
+            "{items:?}"
+        );
+
+        let href = "<link href=\"cs";
+        let items =
+            completions_at_with_paths(href, href.len(), "cs", 8, "index.html", &paths);
+        assert!(
+            items.iter().any(|item| item == "css/styles.css"),
+            "{items:?}"
+        );
+
+        let nested = "<img src=\"../im";
+        let items = completions_at_with_paths(
+            nested,
+            nested.len(),
+            "../im",
+            8,
+            "pages/about.html",
+            &paths,
+        );
+        assert!(
+            items.iter().any(|item| item == "../images/hero.png"),
+            "{items:?}"
+        );
+
+        let bare = "<img src=\"im";
+        let items = completions_at_with_paths(
+            bare,
+            bare.len(),
+            "im",
+            8,
+            "pages/about.html",
+            &paths,
+        );
+        assert!(
+            items.iter().any(|item| item == "../images/hero.png"),
+            "typed basename still offers the relative path: {items:?}"
+        );
+
+        let css = ".x { background: url(im";
+        let items = completions_at_with_paths(css, css.len(), "im", 8, "styles.css", &paths);
+        assert!(
+            items.iter().any(|item| item == "images/hero.png"),
+            "{items:?}"
+        );
+
+        let alt = "<img alt=\"";
+        let items = completions_at_with_paths(alt, alt.len(), "", 8, "index.html", &paths);
+        assert!(items.is_empty(), "alt is not path-bearing: {items:?}");
     }
 
     #[test]

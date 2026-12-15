@@ -501,6 +501,8 @@ fn policy_with_nested(block: &Block, nested_failed: bool) -> ToolPolicy {
             "Command failed".to_owned()
         } else if warning {
             "Command reported a warning".to_owned()
+        } else if running && !mandatory && category != Category::Exploring && !detail.is_empty() {
+            format!("Running {detail}")
         } else {
             match category {
                 Category::Exploring => "Read files",
@@ -862,6 +864,23 @@ mod tests {
             !tool(&call).mandatory,
             "a familiar local check belongs in its summary"
         );
+    }
+
+    #[test]
+    fn command_preview_is_bounded_and_only_appears_during_local_work() {
+        let mut call = block("check", "bash", ToolStatus::Running);
+        call.text = serde_json::json!({"command": format!("node check.js\n{}", "x".repeat(500))})
+            .to_string().into();
+        let preview = tool(&call).summary;
+        assert!(preview.starts_with("Running node check.js "));
+        assert!(preview.chars().count() <= 168);
+        call.status = ToolStatus::Success;
+        call.streaming = false;
+        assert_eq!(tool(&call).summary.as_ref(), "Ran a command");
+        call.status = ToolStatus::Running;
+        call.text = r#"{"command":"git push origin main"}"#.into();
+        assert!(tool(&call).mandatory);
+        assert_eq!(tool(&call).summary.as_ref(), "Push changes to remote");
     }
 
     #[test]

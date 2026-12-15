@@ -43,6 +43,7 @@ Canonical owners:
 - Core/domain: [`docs/architecture/core.md`](docs/architecture/core.md)
 - Adapter/protocol: [`docs/architecture/opencode.md`](docs/architecture/opencode.md)
 - Engine/state/recovery: [`docs/architecture/engine.md`](docs/architecture/engine.md)
+- Token usage accounting: [`docs/architecture/usage.md`](docs/architecture/usage.md)
 - UI shell/agent surfaces: [`docs/architecture/ui.md`](docs/architecture/ui.md)
 - Editor/explorer/language: [`docs/architecture/editor.md`](docs/architecture/editor.md)
 - Setup/verification/parity operations: [`docs/development.md`](docs/development.md)

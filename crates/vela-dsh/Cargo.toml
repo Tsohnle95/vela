@@ -1,0 +1,23 @@
+[package]
+name = "vela-dsh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vela-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures-util = "0.3"
+reqwest = { workspace = true }
+url = "2"
+uuid = { workspace = true }
+libc = { workspace = true }
+
+[dev-dependencies]
+axum = { version = "0.8", features = ["ws"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -1,9 +1,11 @@
-//! Native overflow:auto geometry. GPUI/Taffy reserves scrollbar space for every
-//! Overflow::Scroll node, so an initial full-width measurement decides whether
-//! Vela's eight-point gutter is actually needed. Content/viewport changes probe
-//! again, including removal of the final overflowing form.
+//! Native overflow:auto geometry. Vela reserves its eight-point gutter only
+//! while the content overflows the scrolling axis, and decides that from the
+//! scroll maximum alone: the space the gutter itself reserves must never feed
+//! back into the decision. Callers that already know the content height can
+//! declare it up front with [`AutoScroll::with_gutter`], so the frame that
+//! mounts the content already paints its final layout.
 use gpui::{prelude::*, *};
-use std::{cell::{Cell, RefCell}, rc::Rc, time::Instant};
+use std::{cell::RefCell, rc::Rc, time::Instant};
 
 fn list_scroll_maximum(list: &ListState, padding: Pixels) -> Pixels {
     // GPUI's scrollbar maximum omits padding. Its wheel and scrollbar input
@@ -38,133 +40,50 @@ pub(crate) fn observe_list_scroll(
     cx.defer(move |cx| callback(following, cx));
 }
 
-/// The native list still dispatches wheel input to nested scrollable content.
-/// For a discrete wheel tick, remember the transcript's pre-event anchor so it
-/// can replace the native list's immediate jump before the next frame.
+/// Compatibility wrapper for transcript hosts that used to replace discrete
+/// wheel ticks. Scrolling is applied by the native list during event dispatch,
+/// so the wrapper is now a pass-through; it remains until the last host moves
+/// to the native list's own wheel handling.
 #[derive(Clone, Default)]
-pub(crate) struct TranscriptWheelInput(Rc<Cell<WheelInput>>);
-
-#[derive(Clone, Copy, Default)]
-pub(crate) enum WheelInput {
-    #[default]
-    Native,
-    Tick(WheelTick),
-    // A list callback already deferred this event. Leave follow alone until
-    // the eased movement has reached its actual destination.
-    Queued,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct WheelTick {
-    pub(crate) anchor: ListOffset,
-    pub(crate) distance: Pixels,
-}
+pub(crate) struct TranscriptWheelInput;
 
 impl TranscriptWheelInput {
-    pub(crate) fn claim(&self) -> WheelInput {
-        let input = self.0.get();
-        if matches!(input, WheelInput::Tick(_)) {
-            self.0.set(WheelInput::Queued);
-        }
-        input
-    }
-
-    pub(crate) fn wrap(&self, list: ListState, child: AnyElement) -> impl IntoElement {
-        WheelInputElement {
-            input: self.clone(),
-            list,
-            child,
-        }
+    pub(crate) fn wrap(&self, _list: ListState, child: AnyElement) -> AnyElement {
+        child
     }
 }
 
-struct WheelInputElement {
-    input: TranscriptWheelInput,
-    list: ListState,
-    child: AnyElement,
-}
+/// Velocity decay constant for the editor's wheel glide. A notch's injected
+/// speed decays by 1/e over this interval, and consecutive notches add speed
+/// rather than restarting the motion.
+const WHEEL_TIME_CONSTANT: f32 = 0.1;
+/// A notch injects enough speed to cross its own distance in roughly
+/// two-thirds of the decay constant, so one detent lands in ~110ms instead of
+/// creeping asymptotically toward its target.
+const WHEEL_IMPULSE: f32 = 1.5;
+/// Bound the integrated interval after a missed frame. The exponential is
+/// otherwise exact, but a long window stall would otherwise land as a jump.
+const WHEEL_MAX_FRAME: f32 = 0.032;
+/// Hard ceiling on one frame's movement, independent of how much distance was
+/// queued while the window was unavailable.
+const WHEEL_MAX_STEP: Pixels = px(48.);
+/// Sub-pixel remainder applied as the final step, so an animation cannot keep
+/// scheduling frames forever for a fraction of a point.
+const WHEEL_SETTLE: f32 = 0.01;
 
-impl IntoElement for WheelInputElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
-impl Element for WheelInputElement {
-    type RequestLayoutState = ();
-    type PrepaintState = Hitbox;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        (self.child.request_layout(window, cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Hitbox {
-        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        self.child.prepaint(window, cx);
-        hitbox
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        hitbox: &mut Hitbox,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let hitbox = hitbox.id;
-        let input = self.input.clone();
-        let list = self.list.clone();
-        window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
-            if phase != DispatchPhase::Capture {
-                return;
-            }
-            input.0.set(match event.delta {
-                ScrollDelta::Lines(delta)
-                    if delta.y != 0. && hitbox.should_handle_scroll(window) && !cx.reduce_motion() =>
-                {
-                    // Keep the native list's existing 20-point line distance.
-                    WheelInput::Tick(WheelTick {
-                        anchor: list.logical_scroll_top(),
-                        distance: px(-20. * delta.y),
-                    })
-                }
-                _ => WheelInput::Native,
-            });
-        });
-        self.child.paint(window, cx);
-    }
-}
-
+/// Velocity-based wheel glide used by the native editor. Wheel distance is
+/// integrated against a decaying velocity instead of being eased as a
+/// remaining-distance fraction, so a burst adds momentum and consecutive
+/// notches merge into one continuous motion. The curve is an exponentially
+/// decaying velocity (the critically damped limit): it never reverses, never
+/// overshoots, and its per-frame steps shrink monotonically until the target is
+/// reached.
 #[derive(Default)]
 pub(crate) struct WheelMotion {
+    /// Signed distance still owed to the accumulated target.
     remaining: Pixels,
+    /// Current signed speed in pixels per second.
+    velocity: f32,
     animation: Option<(Rc<()>, Instant)>,
 }
 
@@ -175,14 +94,25 @@ impl WheelMotion {
 
     pub(crate) fn cancel(&mut self) {
         self.remaining = px(0.);
+        self.velocity = 0.;
         self.animation = None;
     }
 
     pub(crate) fn queue(&mut self, distance: Pixels, now: Instant) -> Option<Rc<()>> {
-        if (self.remaining > px(0.)) != (distance > px(0.)) {
+        if distance == px(0.) {
+            return None;
+        }
+        // A tick against the pending direction starts a new glide from the
+        // current offset; it must not first finish the abandoned movement.
+        let reversing = (self.remaining != px(0.)
+            && (self.remaining > px(0.)) != (distance > px(0.)))
+            || (self.velocity != 0. && (self.velocity > 0.) != (distance > px(0.)));
+        if reversing {
             self.remaining = px(0.);
+            self.velocity = 0.;
         }
         self.remaining += distance;
+        self.velocity += f32::from(distance) * WHEEL_IMPULSE / WHEEL_TIME_CONSTANT;
         if self.is_running() {
             return None;
         }
@@ -198,17 +128,28 @@ impl WheelMotion {
         }
         let elapsed = now.saturating_duration_since(*last_frame).as_secs_f32();
         *last_frame = now;
-        // Time-based easing keeps the response consistent across display refresh
-        // rates. Bound the step after a missed frame to avoid a catch-up jump.
-        let fraction = 1. - (-elapsed.min(0.032) / 0.045).exp();
-        let step = self.remaining * fraction;
-        if (self.remaining - step).abs() <= px(0.5) {
+        if elapsed <= 0. {
+            return Some(px(0.));
+        }
+        let elapsed = elapsed.min(WHEEL_MAX_FRAME);
+        let decay = (-elapsed / WHEEL_TIME_CONSTANT).exp();
+        // Exact integral of `velocity * e^(-t / time_constant)` over the
+        // frame, so the glide is frame-rate independent.
+        let travel = self.velocity * WHEEL_TIME_CONSTANT * (1. - decay);
+        let travel = travel.clamp(-f32::from(WHEEL_MAX_STEP), f32::from(WHEEL_MAX_STEP));
+        self.velocity *= decay;
+        let remaining = f32::from(self.remaining);
+        let after = remaining - travel;
+        let finished = after.abs() <= WHEEL_SETTLE
+            || (remaining > 0. && after <= 0.)
+            || (remaining < 0. && after >= 0.);
+        if finished {
             let step = self.remaining;
             self.cancel();
             Some(step)
         } else {
-            self.remaining -= step;
-            Some(step)
+            self.remaining = px(after);
+            Some(px(travel))
         }
     }
 }
@@ -219,42 +160,24 @@ pub(crate) struct AutoScrollHandle(Rc<RefCell<ScrollState>>);
 struct ScrollState {
     scroll: ScrollHandle,
     gutter: bool,
-    applied: bool,
-    measured: Option<(Size<Pixels>, Pixels)>,
     dragging: Option<Pixels>,
     hovered: bool,
 }
 impl ScrollState {
-    fn observe_geometry(&mut self, axis: Axis, viewport: Size<Pixels>, maximum: Pixels) -> bool {
-        let measurement = (viewport, axis.extent(viewport) + maximum);
-        if matches!(axis, Axis::Horizontal) {
-            // This gutter reserves height, so it cannot create the horizontal
-            // overflow being measured. A parent vertical-gutter width probe
-            // must not remove it and restart both containers' layout loops.
-            let needed = maximum > px(0.);
-            let changed = self.gutter != needed;
-            self.gutter = needed;
-            self.applied = false;
-            self.measured = Some(measurement);
-            return changed;
+    /// A gutter is needed exactly when the content overflows the scrolling
+    /// axis. Decide from the scroll maximum alone: the previous comparison
+    /// included the whole viewport size, so the cross-axis space the gutter
+    /// itself reserves read as a content change. That removed the gutter to
+    /// re-probe, the next frame re-added it, and every row re-truncated on the
+    /// way; with a parent probe (or a clamped section) the two states could
+    /// alternate for as long as frames were drawn.
+    fn observe_overflow(&mut self, maximum: Pixels) -> bool {
+        let needed = maximum > px(0.);
+        if self.gutter == needed {
+            return false;
         }
-        if self.applied {
-            self.applied = false;
-            self.measured = Some(measurement);
-        } else if self.measured != Some(measurement) {
-            if self.gutter {
-                self.gutter = false;
-                self.measured = None;
-                return true;
-            } else if maximum > px(0.) {
-                self.gutter = true;
-                self.applied = true;
-                return true;
-            } else {
-                self.measured = Some(measurement);
-            }
-        }
-        false
+        self.gutter = needed;
+        true
     }
 }
 impl AutoScrollHandle {
@@ -262,11 +185,15 @@ impl AutoScrollHandle {
     pub(crate) fn native_handle(&self) -> ScrollHandle {
         self.0.borrow().scroll.clone()
     }
-    pub fn reveal(&self, bounds: Bounds<Pixels>) {
+    /// Reveal a focused control that is not already fully visible.
+    /// Returns whether the offset moved so callers only schedule the follow-up
+    /// frame for a real scroll: a still-visible row must never nudge the list
+    /// on a plain re-render.
+    pub fn reveal(&self, bounds: Bounds<Pixels>) -> bool {
         let state = self.0.borrow();
         let viewport = state.scroll.bounds();
         if bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom() {
-            return;
+            return false;
         }
         // The reference exposes partially visible controls at the nearest edge,
         // and centers wholly hidden controls, clamped to the scroll range.
@@ -278,10 +205,13 @@ impl AutoScrollHandle {
             bounds.bottom() - viewport.bottom()
         };
         let max = state.scroll.max_offset().y;
-        state.scroll.set_offset(point(
-            px(0.),
-            (state.scroll.offset().y - delta).clamp(-max, px(0.)),
-        ));
+        let offset = state.scroll.offset().y;
+        let next = (offset - delta).clamp(-max, px(0.));
+        if next == offset {
+            return false;
+        }
+        state.scroll.set_offset(point(px(0.), next));
+        true
     }
 }
 
@@ -430,8 +360,9 @@ impl Element for FocusReveal {
         let _ = state.0.prepaint(window, cx);
         let mut focus = state.1.borrow_mut();
         let focused = focus.focus.is_focused(window);
-        if focused && !focus.was_focused {
-            self.scroll.reveal(bounds);
+        // Reveal only when focus enters, never on a re-render that merely
+        // recreates the row. A no-op reveal must not schedule another frame.
+        if focused && !focus.was_focused && self.scroll.reveal(bounds) {
             window.on_next_frame(|window, _| window.refresh());
         }
         focus.was_focused = focused;
@@ -749,6 +680,16 @@ impl AutoScroll {
             gutter_changed: None,
         }
     }
+    /// Declare this frame's gutter from content the caller already measures.
+    /// A custom element can only observe overflow after its layout, so a
+    /// section whose content changes on the same frame would otherwise paint
+    /// one frame without a scrollbar and re-truncate everything on the next.
+    /// The geometry check still corrects a wrong declaration one frame later,
+    /// but a decision derived from height alone cannot disagree with itself.
+    pub fn with_gutter(self, gutter: bool) -> Self {
+        self.state.0.borrow_mut().gutter = gutter;
+        self
+    }
     pub fn horizontal(
         state: AutoScrollHandle,
         build: impl FnOnce(ScrollHandle, Pixels) -> AnyElement + 'static,
@@ -806,16 +747,10 @@ impl Element for AutoScroll {
         let mut state = self.state.0.borrow_mut();
         let max = self.axis.coordinate(state.scroll.max_offset());
         if matches!(self.axis, Axis::Horizontal) {
-            tracing::trace!(
-                ?bounds,
-                ?max,
-                gutter = state.gutter,
-                applied = state.applied,
-                "horizontal scroll geometry"
-            );
+            tracing::trace!(?bounds, ?max, gutter = state.gutter, "horizontal scroll geometry");
         }
         let old_gutter = state.gutter;
-        if state.observe_geometry(self.axis, bounds.size, max) {
+        if state.observe_overflow(max) {
             window.on_next_frame(|window, _| window.refresh());
         }
         if old_gutter != state.gutter
@@ -1127,6 +1062,264 @@ mod tests {
         assert_eq!(observed.borrow().last(), Some(&false));
     }
 
+    struct WheelFixture {
+        list: gpui::ListState,
+    }
+
+    impl WheelFixture {
+        fn new(rows: usize) -> Self {
+            Self {
+                list: gpui::ListState::new(rows, gpui::ListAlignment::Top, px(100.))
+                    .measure_all(),
+            }
+        }
+
+        fn offset(&self) -> Pixels {
+            let top = self.list.logical_scroll_top();
+            self.list.offset_for_item(top.item_ix) + top.offset_in_item
+        }
+    }
+
+    impl Render for WheelFixture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let list = self.list.clone();
+            div().size_full().child(
+                gpui::list(list, |index, _, _| {
+                    div()
+                        .h(px(40.))
+                        .child(format!("row {index}"))
+                        .into_any_element()
+                })
+                .size_full(),
+            )
+        }
+    }
+
+    fn wheel_fixture(
+        cx: &mut TestAppContext,
+    ) -> (gpui::Entity<WheelFixture>, &mut gpui::VisualTestContext) {
+        let (view, cx) = cx.add_window_view(|_, _| WheelFixture::new(200));
+        cx.simulate_resize(size(px(300.), px(200.)));
+        draw_wheel(&view, cx);
+        (view, cx)
+    }
+
+    fn wheel_tick(cx: &mut gpui::VisualTestContext, lines: f32) {
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: point(px(150.), px(100.)),
+            delta: gpui::ScrollDelta::Lines(point(0., lines)),
+            ..Default::default()
+        });
+    }
+
+    fn draw_wheel(view: &gpui::Entity<WheelFixture>, cx: &mut gpui::VisualTestContext) {
+        for _ in 0..2 {
+            cx.draw(point(px(0.), px(0.)), size(px(300.), px(200.)), |_, _| {
+                view.clone().into_any_element()
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn wheel_event_moves_the_list_during_dispatch(cx: &mut TestAppContext) {
+        let (view, cx) = wheel_fixture(cx);
+        let before = view.read_with(cx, |view, _| view.offset());
+        wheel_tick(cx, -1.);
+        // The native list's wheel handler runs synchronously during event
+        // dispatch. No frame callback, no deferred catch-up: the offset has
+        // already moved by the time the input returns.
+        assert_eq!(
+            view.read_with(cx, |view, _| view.offset()) - before,
+            px(20.),
+            "one wheel line must move 20 points before any frame is drawn"
+        );
+        wheel_tick(cx, -3.);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.offset()) - before,
+            px(80.),
+            "consecutive ticks add their exact distance during dispatch"
+        );
+        // Idle frames must not continue the gesture.
+        for _ in 0..10 {
+            draw_wheel(&view, cx);
+        }
+        assert_eq!(
+            view.read_with(cx, |view, _| view.offset()),
+            before + px(80.),
+            "a stopped gesture leaves no remaining distance"
+        );
+    }
+
+    #[gpui::test]
+    fn precise_and_reduced_motion_wheel_input_applies_natively(cx: &mut TestAppContext) {
+        let (view, cx) = wheel_fixture(cx);
+        let before = view.read_with(cx, |view, _| view.offset());
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: point(px(150.), px(100.)),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-120.))),
+            ..Default::default()
+        });
+        assert_eq!(
+            view.read_with(cx, |view, _| view.offset()) - before,
+            px(120.),
+            "trackpad pixels apply their exact distance during dispatch"
+        );
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        wheel_tick(cx, -3.);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.offset()) - before,
+            px(180.),
+            "reduced motion keeps per-event native scrolling"
+        );
+        for _ in 0..10 {
+            draw_wheel(&view, cx);
+        }
+        assert_eq!(
+            view.read_with(cx, |view, _| view.offset()),
+            before + px(180.),
+            "reduced motion never queues a follow-up animation"
+        );
+    }
+
+    #[gpui::test]
+    fn wheel_ticks_clamp_at_the_edges_without_bouncing(cx: &mut TestAppContext) {
+        let (view, cx) = wheel_fixture(cx);
+        // At the top, an upward tick is consumed but cannot move.
+        wheel_tick(cx, 3.);
+        assert_eq!(view.read_with(cx, |view, _| view.offset()), px(0.));
+        for _ in 0..4 {
+            draw_wheel(&view, cx);
+        }
+        assert_eq!(view.read_with(cx, |view, _| view.offset()), px(0.));
+
+        let maximum = view.read_with(cx, |view, _| view.list.max_offset_for_scrollbar().y);
+        view.update(cx, |view, cx| {
+            view.list
+                .set_offset_from_scrollbar(point(px(0.), -maximum));
+            cx.notify();
+        });
+        draw_wheel(&view, cx);
+        let bottom = view.read_with(cx, |view, _| view.offset());
+        wheel_tick(cx, -3.);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.offset()),
+            bottom,
+            "the bottom edge clamps in the event frame"
+        );
+        for _ in 0..4 {
+            draw_wheel(&view, cx);
+        }
+        assert_eq!(
+            view.read_with(cx, |view, _| view.offset()),
+            bottom,
+            "a clamped tick leaves no distance to catch up"
+        );
+    }
+
+    #[gpui::test]
+    fn wheel_burst_lands_on_its_sum_in_the_dispatch_frame(cx: &mut TestAppContext) {
+        let (view, cx) = wheel_fixture(cx);
+        let before = view.read_with(cx, |view, _| view.offset());
+        for _ in 0..3 {
+            wheel_tick(cx, -3.);
+        }
+        assert_eq!(
+            view.read_with(cx, |view, _| view.offset()) - before,
+            px(180.),
+            "three ticks apply their 180-point sum synchronously"
+        );
+        for _ in 0..10 {
+            draw_wheel(&view, cx);
+        }
+        assert_eq!(
+            view.read_with(cx, |view, _| view.offset()),
+            before + px(180.),
+            "the burst does not overshoot after the last event"
+        );
+    }
+
+    struct LongScrollFixture {
+        list: gpui::ListState,
+        renders: Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Render for LongScrollFixture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let renders = self.renders.clone();
+            let list = self.list.clone();
+            div().size_full().child(
+                gpui::list(list, move |index, _, _| {
+                    renders.set(renders.get() + 1);
+                    div()
+                        .h(px(40.))
+                        .child(format!("long row {index}"))
+                        .into_any_element()
+                })
+                .size_full(),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn long_transcript_scroll_keeps_per_frame_row_work_bounded(cx: &mut TestAppContext) {
+        let renders = Rc::new(std::cell::Cell::new(0));
+        let counted = renders.clone();
+        let (view, cx) = cx.add_window_view(move |_, _| LongScrollFixture {
+            list: gpui::ListState::new(1_000, gpui::ListAlignment::Top, px(100.))
+                .measure_all(),
+            renders: counted,
+        });
+        cx.simulate_resize(size(px(300.), px(200.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(300.), px(200.)), |_, _| {
+                view.clone().into_any_element()
+            });
+        };
+        let tick = |cx: &mut gpui::VisualTestContext| {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: point(px(150.), px(100.)),
+                delta: gpui::ScrollDelta::Lines(point(0., -1.)),
+                ..Default::default()
+            });
+        };
+        draw(cx);
+        for _ in 0..4 {
+            tick(cx);
+            draws_counted(&view, cx, &renders);
+        }
+        let mut counts = Vec::new();
+        for _ in 0..40 {
+            tick(cx);
+            counts.push(draws_counted(&view, cx, &renders));
+        }
+        assert!(counts.iter().all(|count| *count > 0), "each scroll frame realized rows");
+        let maximum = *counts.iter().max().unwrap();
+        let minimum = *counts.iter().min().unwrap();
+        assert!(
+            maximum <= 20,
+            "a 1,000-row scroll must only realize the viewport, got {maximum} rows in one frame"
+        );
+        assert!(
+            maximum - minimum <= 2,
+            "per-frame row work must stay constant: {minimum}..{maximum} across {counts:?}"
+        );
+        view.read_with(cx, |view, _| {
+            assert!(view.list.max_offset_for_scrollbar().y > px(30_000.));
+        });
+    }
+
+    fn draws_counted(
+        view: &gpui::Entity<LongScrollFixture>,
+        cx: &mut gpui::VisualTestContext,
+        renders: &Rc<std::cell::Cell<usize>>,
+    ) -> usize {
+        renders.set(0);
+        cx.draw(point(px(0.), px(0.)), size(px(300.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        renders.get()
+    }
+
     struct FocusFixture {
         scroll: AutoScrollHandle,
         first: gpui::FocusHandle,
@@ -1316,25 +1509,22 @@ mod tests {
     fn recorded_parent_gutter_probes_do_not_clear_positive_horizontal_overflow() {
         let handle = AutoScrollHandle::default();
         let mut state = handle.0.borrow_mut();
-        // Consecutive live QA measurements from the nested transcript/code
-        // loop. Every width still overflows; only the parent gutter probes it.
+        // Consecutive live QA maxima from the nested transcript/code loop. The
+        // parent gutter probes the viewport's cross axis, but the decision only
+        // reads the scroll maximum, so a still-overflowing axis keeps its
+        // eight-point gutter through every probe.
+        assert!(state.observe_overflow(px(1604.)));
         for _ in 0..3 {
-            for (width, height, maximum) in [
-                (274., 100., 1604.),
-                (282., 108., 1596.),
-                (274., 108., 1604.),
-            ] {
-                state.observe_geometry(
-                    super::Axis::Horizontal,
-                    size(px(width), px(height)),
-                    px(maximum),
-                );
+            for maximum in [1604., 1596., 1604.] {
                 assert!(
-                    state.gutter,
-                    "a positive horizontal extent must retain its gutter at {width}x{height}"
+                    !state.observe_overflow(px(maximum)),
+                    "a positive extent must not churn the gutter at {maximum}"
                 );
+                assert!(state.gutter, "a positive extent must retain its gutter");
             }
         }
+        assert!(state.observe_overflow(px(0.)));
+        assert!(!state.gutter, "a content that fits releases its gutter");
     }
     #[gpui::test]
     fn horizontal_gutter_stays_present_during_parent_width_probes(cx: &mut TestAppContext) {

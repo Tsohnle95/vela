@@ -10,13 +10,18 @@ use tracing::{debug, info, warn};
 
 use vela_core::document::ExternalChange;
 use vela_core::event::{AgentEvent, PermissionRequest, TodoItem};
+use vela_core::runtime::{
+    AgentInfo, CommandOption, FormRequest, InboxItem, ModelInfo, PermissionReply, PromptFile,
+    ProviderIntegration, RuntimeId,
+};
 use vela_core::session::SessionSummary;
 use vela_core::transcript::Transcript;
 use vela_core::warm::WarmEntry;
-use vela_opencode::client::PermissionReply;
-use vela_opencode::{AgentInfo, Client, Endpoint, FormRequest, InboxItem, ModelInfo, PromptFile};
 
-use crate::persist::Settings;
+use crate::persist::{Settings, TangentBoundary};
+use crate::runtime_registry::{
+    ActiveRuntime, RuntimeConnection, RuntimeRegistry, RuntimeShutdown,
+};
 use crate::store::{SessionView, Store};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +96,19 @@ pub enum EngineUpdate {
         request_id: u64,
         cli_version: Option<String>,
         capabilities: crate::runtime::RuntimeCapabilities,
+    },
+    /// Capability manifest for the selected harness, pushed whenever the
+    /// selection changes or connects. Settings/UI gates must not wait for a
+    /// Settings probe, and a disconnected selection publishes the neutral
+    /// manifest instead of the previously connected runtime's.
+    RuntimeCapabilities {
+        capabilities: crate::runtime::RuntimeCapabilities,
+    },
+    /// Probed DeepSeek Harness CLI version. `None` means the CLI is not on
+    /// Vela's PATH (or did not report a version); it is not a runtime error.
+    HarnessInfo {
+        request_id: u64,
+        version: Option<String>,
     },
     SettingsApplied {
         error: Option<String>,
@@ -209,7 +227,7 @@ pub enum EngineUpdate {
     Providers {
         request_id: u64,
         session_id: String,
-        providers: Vec<vela_opencode::providers::ProviderIntegration>,
+        providers: Vec<ProviderIntegration>,
         error: Option<String>,
     },
     ProviderConnected {
@@ -265,6 +283,30 @@ pub enum EngineUpdate {
     RevertStaged {
         session_id: String,
     },
+    /// Confirmation for `BeginTangent`. `boundary` is the boundary now in
+    /// force: a repeated Begin reports the existing anchor rather than moving
+    /// it mid-tangent. `error` is set only for a rejected Begin.
+    TangentStarted {
+        request_id: u64,
+        session_id: String,
+        boundary: Option<TangentBoundary>,
+        error: Option<String>,
+    },
+    /// The tangent boundary changed without a request completing, as on
+    /// success/failure of the recovery performed when a session is opened.
+    /// `boundary: None` means the main transcript is no longer filtered.
+    TangentChanged {
+        session_id: String,
+        boundary: Option<TangentBoundary>,
+    },
+    /// `EndTangent` completed (or was rejected). The side conversation is in
+    /// the runtime's history only when `error` is set; the boundary is then
+    /// retained for a retry.
+    TangentFinished {
+        request_id: u64,
+        session_id: String,
+        error: Option<String>,
+    },
     SlashCommandFinished {
         request_id: u64,
         session_id: String,
@@ -272,7 +314,7 @@ pub enum EngineUpdate {
     },
     CommandCatalog {
         session_id: String,
-        commands: Vec<vela_opencode::CommandOption>,
+        commands: Vec<CommandOption>,
         error: Option<String>,
     },
     References {
@@ -314,6 +356,8 @@ pub struct EngineConfig {
     pub data_dir: Option<PathBuf>,
     pub service_file: Option<PathBuf>,
     pub opencode_binary: Option<PathBuf>,
+    /// DeepSeek Harness launcher. Defaults to PATH/`VELA_DSH_BINARY`.
+    pub dsh_binary: Option<PathBuf>,
 }
 
 impl Default for EngineConfig {
@@ -324,6 +368,7 @@ impl Default for EngineConfig {
             data_dir: None,
             service_file: None,
             opencode_binary: None,
+            dsh_binary: None,
         }
     }
 }
@@ -433,9 +478,16 @@ fn history_delta_overlap(
         .collect()
 }
 
+/// One connected harness. The engine stores the seam trait object and never
+/// names a concrete adapter type; [`RuntimeRegistry`] is the only place that
+/// turns a selection into one.
 struct Inner {
     settings: RwLock<Settings>,
     settings_writer: crate::persist::SettingsWriter,
+    /// Wall-clock millis at engine spawn. A persisted tangent boundary older
+    /// than this was written by a previous process (the app quit or crashed
+    /// mid-tangent) and must be recovered when its session is opened.
+    started_at: i64,
     message_queues: std::sync::Mutex<crate::message_queue::MessageQueues>,
     store: RwLock<Store>,
     updates: broadcast::Sender<EngineUpdate>,
@@ -453,6 +505,8 @@ struct Inner {
     forms: std::sync::Mutex<HashMap<String, Vec<FormRequest>>>,
     validation_cancels: std::sync::Mutex<HashMap<u64, CancellationToken>>,
     mobile: crate::mobile::MobileServer,
+    /// Vela-scoped usage: rows, cumulative snapshots, and open drive windows.
+    usage_ledger: std::sync::Mutex<crate::usage_ledger::UsageLedger>,
 }
 
 #[derive(Clone)]
@@ -508,9 +562,13 @@ enum Command {
     },
     ReconnectFinished {
         attempt: u64,
-        result: Result<(Client, Endpoint, PathBuf), String>,
+        result: Result<(RuntimeConnection, PathBuf), String>,
     },
     LoadRuntimeInfo(u64),
+    LoadHarnessInfo(u64),
+    /// Tear down the active runtime and reconnect the same `Settings`
+    /// selection. Never rewrites settings.
+    Reconnect,
     ApplySettings(Settings),
     /// Recency bookkeeping from a session switch; coalesced in the background.
     RecordSession(String),
@@ -574,6 +632,31 @@ enum Command {
     ClearRevert {
         request_id: u64,
         session_id: String,
+    },
+    BeginTangent {
+        request_id: u64,
+        session_id: String,
+        boundary_message_id: String,
+    },
+    EndTangent {
+        request_id: u64,
+        session_id: String,
+        files: bool,
+    },
+    /// Async result of an `EndTangent` revert, folded back into the command
+    /// loop so the persisted boundary and the request completion are ordered
+    /// with Begin/End instead of racing them.
+    TangentRevertFinished {
+        request_id: u64,
+        session_id: String,
+        boundary_message_id: String,
+        error: Option<String>,
+    },
+    /// Async result of the recovery revert performed before a session opens.
+    TangentRecoveryFinished {
+        session_id: String,
+        boundary_message_id: Option<String>,
+        error: Option<String>,
     },
     Slash {
         request_id: u64,
@@ -751,6 +834,13 @@ enum Command {
     TranscriptEvent(AgentEvent),
 }
 
+/// Result of one spawned connection worker. `attempt` invalidates results from
+/// a superseded harness selection or an older reconnect round.
+struct ConnectionAttempt {
+    attempt: u64,
+    result: Result<RuntimeConnection, String>,
+}
+
 impl Engine {
     pub fn spawn(config: EngineConfig, runtime: &tokio::runtime::Handle) -> Self {
         let (updates, _) = broadcast::channel(1_024);
@@ -773,9 +863,23 @@ impl Engine {
                 }
             },
         );
+        let mut usage_ledger = crate::usage_ledger::UsageLedger::load(config.data_dir.as_deref());
+        // A window persisted by a crashed/quit process is reaped rather than
+        // reconciled: the gap may have been driven by another client, and only
+        // Vela-dispatched turns may produce rows. Already-recorded rows stay,
+        // and the (session, message) key guarantees replay cannot duplicate one.
+        let recovered = usage_ledger.reap_recovered_windows(now());
+        for window in &recovered {
+            warn!(
+                session = %window.session_id,
+                opened_at = window.opened_at_ms,
+                "reaped an in-flight usage window from a previous process; its unfetched tail is not recorded"
+            );
+        }
         let inner = Arc::new(Inner {
             settings: RwLock::new(settings),
             settings_writer,
+            started_at: now(),
             message_queues: std::sync::Mutex::new(crate::message_queue::MessageQueues::load(
                 config.data_dir.as_deref(),
             )),
@@ -786,7 +890,7 @@ impl Engine {
             stopped: CancellationToken::new(),
             observations,
             #[cfg(unix)]
-            preview_processes: crate::preview::ProcessGroups::default(),
+            preview_processes: crate::preview::ProcessGroups::load(config.data_dir.as_deref()),
             config,
             terminals: std::sync::Mutex::new(std::collections::HashMap::new()),
             sass_watches,
@@ -794,6 +898,7 @@ impl Engine {
             forms: std::sync::Mutex::new(HashMap::new()),
             validation_cancels: std::sync::Mutex::new(HashMap::new()),
             mobile: crate::mobile::MobileServer::new(crate::mobile::MobileConfig::detect()),
+            usage_ledger: std::sync::Mutex::new(usage_ledger),
         });
         let engine = Self {
             inner: inner.clone(),
@@ -857,6 +962,127 @@ impl Engine {
         self.read(|store| store.usage.get(session_id).copied())
     }
 
+    // ---- Vela-scoped usage ledger -----------------------------------------
+    //
+    // These read the durable ledger, not `store.usage` (the runtime's
+    // cumulative snapshot). Totals are folded from rows on every read.
+
+    pub fn usage_rows(&self) -> Vec<crate::usage_ledger::UsageRow> {
+        self.inner
+            .usage_ledger
+            .lock()
+            .expect("usage ledger lock")
+            .rows()
+            .to_vec()
+    }
+
+    pub fn usage_totals(&self) -> crate::usage_ledger::Totals {
+        self.inner
+            .usage_ledger
+            .lock()
+            .expect("usage ledger lock")
+            .totals()
+    }
+
+    pub fn usage_totals_by_day(
+        &self,
+        boundary: crate::usage_ledger::DayBoundary,
+    ) -> Vec<crate::usage_ledger::DayTotals> {
+        self.inner
+            .usage_ledger
+            .lock()
+            .expect("usage ledger lock")
+            .totals_by_day(boundary)
+    }
+
+    pub fn usage_totals_by_provider(&self) -> Vec<crate::usage_ledger::GroupTotals> {
+        self.inner
+            .usage_ledger
+            .lock()
+            .expect("usage ledger lock")
+            .totals_by_provider()
+    }
+
+    pub fn usage_totals_by_model(&self) -> Vec<crate::usage_ledger::GroupTotals> {
+        self.inner
+            .usage_ledger
+            .lock()
+            .expect("usage ledger lock")
+            .totals_by_model()
+    }
+
+    pub fn usage_totals_by_agent(&self) -> Vec<crate::usage_ledger::GroupTotals> {
+        self.inner
+            .usage_ledger
+            .lock()
+            .expect("usage ledger lock")
+            .totals_by_agent()
+    }
+
+    pub fn usage_totals_by_session(&self) -> Vec<crate::usage_ledger::SessionTotals> {
+        self.inner
+            .usage_ledger
+            .lock()
+            .expect("usage ledger lock")
+            .totals_by_session()
+    }
+
+    /// Per-agent totals for one session. Child sessions are included only when
+    /// `include_descendants` explicitly asks for the rollup.
+    pub fn usage_totals_by_agent_for(
+        &self,
+        session_id: &str,
+        include_descendants: bool,
+    ) -> Vec<crate::usage_ledger::GroupTotals> {
+        self.inner
+            .usage_ledger
+            .lock()
+            .expect("usage ledger lock")
+            .totals_by_agent_for(session_id, include_descendants)
+    }
+
+    /// Unattributable internal spend =
+    /// `latest cumulative snapshot - first-window baseline - recorded rows`.
+    /// Pre-Vela standalone spend sits at or below the baseline, so it never
+    /// appears here. `None` until a baseline exists: unknown, never a guess.
+    pub fn usage_unattributed(&self, session_id: &str) -> Option<crate::usage_ledger::Unattributed> {
+        self.inner
+            .usage_ledger
+            .lock()
+            .expect("usage ledger lock")
+            .unattributed(session_id)
+    }
+
+    /// Exact driven/measured session coverage for the unattributable figure.
+    /// The UI uses both counts so a measured subtotal is never presented as a
+    /// complete answer.
+    pub fn usage_unattributable_coverage(
+        &self,
+    ) -> crate::usage_ledger::UnattributableCoverage {
+        self.inner
+            .usage_ledger
+            .lock()
+            .expect("usage ledger lock")
+            .unattributable_coverage()
+    }
+
+    pub fn usage_open_windows(&self) -> Vec<crate::usage_ledger::DriveWindow> {
+        self.inner
+            .usage_ledger
+            .lock()
+            .expect("usage ledger lock")
+            .open_windows()
+    }
+
+    pub fn usage_ledger_warnings(&self) -> Vec<String> {
+        self.inner
+            .usage_ledger
+            .lock()
+            .expect("usage ledger lock")
+            .warnings()
+            .to_vec()
+    }
+
     pub fn endpoint(&self) -> Option<String> {
         self.read(|store| store.endpoint.clone())
     }
@@ -912,6 +1138,15 @@ impl Engine {
         self.send(Command::ApplySettings(settings));
     }
 
+    /// Tear down the active runtime and reconnect the same selection without
+    /// touching `Settings`. Safe while a connect is already in flight (the
+    /// request is folded into it) and while disconnected (it retries). A
+    /// failed attempt publishes `Disconnected` with the runtime's error, so a
+    /// later call can retry again.
+    pub fn reconnect(&self) {
+        self.send(Command::Reconnect);
+    }
+
     /// Record the active session without blocking the caller on the settings
     /// file. The engine owns the authoritative copy and coalesces the write.
     pub fn record_session(&self, session_id: impl Into<String>) {
@@ -928,6 +1163,11 @@ impl Engine {
 
     pub fn load_runtime_info(&self, request_id: u64) {
         self.send(Command::LoadRuntimeInfo(request_id));
+    }
+
+    /// Probe the DeepSeek Harness CLI off the render thread.
+    pub fn load_harness_info(&self, request_id: u64) {
+        self.send(Command::LoadHarnessInfo(request_id));
     }
 
     pub fn manage_runtime(&self, request_id: u64, action: crate::runtime::RuntimeAction) {
@@ -1107,6 +1347,37 @@ impl Engine {
             request_id,
             session_id: session_id.into(),
         });
+    }
+
+    /// Start a tangent at `boundary_message_id`. Prompts then go to the same
+    /// session; ending the tangent reverts the runtime's history to this id.
+    pub fn begin_tangent(
+        &self,
+        request_id: u64,
+        session_id: impl Into<String>,
+        boundary_message_id: impl Into<String>,
+    ) {
+        self.send(Command::BeginTangent {
+            request_id,
+            session_id: session_id.into(),
+            boundary_message_id: boundary_message_id.into(),
+        });
+    }
+
+    /// End the tangent on `session_id`, reverting to its boundary. `files:
+    /// false` leaves the tangent's file edits in the working tree.
+    pub fn end_tangent(&self, request_id: u64, session_id: impl Into<String>, files: bool) {
+        self.send(Command::EndTangent {
+            request_id,
+            session_id: session_id.into(),
+            files,
+        });
+    }
+
+    /// The tangent boundary the main transcript must filter after, if any.
+    /// The UI hides messages following this id while a tangent is live.
+    pub fn tangent(&self, session_id: &str) -> Option<TangentBoundary> {
+        self.inner.tangent(session_id)
     }
 
     pub fn run_slash_command(
@@ -1641,25 +1912,25 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
     );
     #[cfg(unix)]
     let previews = previews.with_processes(inner.preview_processes.clone());
+    // An orphan from a killed instance must never keep a strict preview port.
+    // Reap recorded children before the command loop can start a new preview.
+    #[cfg(unix)]
+    previews.reap_recorded().await;
     let program = inner
         .config
         .opencode_binary
         .clone()
         .unwrap_or_else(|| PathBuf::from(crate::runtime::executable()));
+    let dsh_program = inner
+        .config
+        .dsh_binary
+        .clone()
+        .unwrap_or_else(crate::harness::executable);
+    let registry = RuntimeRegistry::new(program.clone(), dsh_program);
     let (connect_tx, mut connect_rx) = mpsc::channel(1);
-    let connect_cancel = inner.cancel.child_token();
-    {
-        let cancel = connect_cancel.clone();
-        let service_file = inner.config.service_file.clone();
-        tokio::spawn(connect_loop(
-            connect_tx,
-            cancel,
-            service_file,
-            program.clone(),
-        ));
-    }
+    let mut connect_cancel = inner.cancel.child_token();
 
-    let mut client: Option<Client> = None;
+    let mut client: Option<ActiveRuntime> = None;
     let mut service_file = inner
         .config
         .service_file
@@ -1667,10 +1938,39 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
         .unwrap_or_else(vela_opencode::service::service_file);
     let mut runtime_operation = None;
     let mut session_deletions = HashMap::new();
-    let mut connecting = true;
+    // EndTangent revert in flight, keyed by session. The request id makes a
+    // superseded completion inert.
+    let mut tangent_reverts: HashMap<String, u64> = HashMap::new();
+    // Startup recovery in flight, and sessions whose one automatic recovery
+    // attempt this process already made (a failed revert is retried by an
+    // explicit EndTangent or the next launch, not by every open loop).
+    let mut tangent_recoveries: HashSet<String> = HashSet::new();
+    let mut tangent_recovery_attempted: HashSet<String> = HashSet::new();
+    // Startup connects the persisted harness selection, not a hard-coded
+    // adapter. A selection without a factory starts explicitly disconnected.
+    let selected = inner.active_runtime();
+    let mut connection_attempt = 0u64;
+    let mut connecting = false;
+    if registry.supports(selected) {
+        connection_attempt = connection_attempt.wrapping_add(1);
+        spawn_connect(
+            registry.clone(),
+            selected,
+            service_file.clone(),
+            connection_attempt,
+            connect_tx.clone(),
+            connect_cancel.clone(),
+        );
+        connecting = true;
+    } else {
+        publish_unavailable(&inner, &registry, selected);
+    }
     let mut reconnecting = false;
     let mut reconnect_attempt = 0u64;
     let mut event_cancel = inner.cancel.child_token();
+    // The concrete adapter behind the trait object, when its teardown owns OS
+    // resources (DSH child/mux). Taken and awaited before the next connect.
+    let mut runtime_shutdown: Option<RuntimeShutdown> = None;
     let mut oauth_flows: HashMap<u64, crate::provider_oauth::Lease> = HashMap::new();
     let mut events: Option<mpsc::Receiver<Value>> = None;
     let mut pending: Vec<Value> = Vec::new();
@@ -1796,17 +2096,18 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                     }
                     Command::ManageRuntime { request_id, action } => {
                         if runtime_operation.is_some() {
-                            inner.emit(EngineUpdate::RuntimeFinished { request_id, result: Err("An OpenCode update or sync is already in progress.".into()) });
+                            inner.emit(EngineUpdate::RuntimeFinished { request_id, result: Err("A runtime update or sync is already in progress.".into()) });
                             continue;
                         }
                         runtime_operation = Some(request_id);
                         let inner = inner.clone();
-                        let program = program.clone();
+                        let registry = registry.clone();
+                        let runtime = inner.active_runtime();
                         let file = service_file.clone();
                         tokio::spawn(async move {
                             let result = tokio::select! {
                                 _ = inner.cancel.cancelled() => return,
-                                result = crate::runtime::manage(&program, action, file) => result,
+                                result = registry.manage(runtime, action, file) => result,
                             };
                             let _ = inner.commands.send(Command::RuntimeFinished { request_id, result });
                         });
@@ -1815,20 +2116,36 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                         if runtime_operation != Some(request_id) { continue; }
                         runtime_operation = None;
                         reconnecting = false;
-                        reconnect_attempt = reconnect_attempt.wrapping_add(1);
+                        let selected = inner.active_runtime();
                         let result = result.and_then(|synced| {
-                            let connected = Client::new(synced.endpoint.clone()).map_err(|error| error.to_string())?;
-                            connect_cancel.cancel();
-                            connecting = false;
-                            event_cancel.cancel();
-                            event_cancel = inner.cancel.child_token();
-                            pending.clear();
-                            for lease in oauth_flows.values() { lease.cancel.cancel(); }
-                            oauth_flows.clear();
-                            events = Some(vela_opencode::spawn_event_stream(connected.clone(), event_cancel.clone()));
-                            client = Some(connected.clone());
                             service_file = synced.service_file;
-                            connected_to(&inner, connected, &synced.endpoint);
+                            // Sync produced an OpenCode endpoint. Construct and
+                            // install its adapter only when OpenCode is still
+                            // the selected runtime; otherwise the sync result is
+                            // reported without silently connecting OpenCode.
+                            let connected = if selected.is_opencode() {
+                                Some(registry.connect_adapter(selected, &synced.endpoint)?)
+                            } else {
+                                None
+                            };
+                            if let Some(connected) = connected {
+                                // This fresh discovery supersedes older
+                                // connection and reconnect work.
+                                reconnect_attempt = reconnect_attempt.wrapping_add(1);
+                                connection_attempt = connection_attempt.wrapping_add(1);
+                                connect_cancel.cancel();
+                                connect_cancel = inner.cancel.child_token();
+                                connecting = false;
+                                event_cancel.cancel();
+                                event_cancel = inner.cancel.child_token();
+                                pending.clear();
+                                for lease in oauth_flows.values() { lease.cancel.cancel(); }
+                                oauth_flows.clear();
+                                runtime_shutdown = None;
+                                events = Some(connected.event_stream(event_cancel.clone()));
+                                client = Some(connected.clone());
+                                connected_to(&inner, connected, Some(&synced.endpoint));
+                            }
                             Ok(crate::runtime::RuntimeResult {
                                 version: synced.version, previous_version: synced.previous_version, cli_updated: synced.cli_updated,
                             })
@@ -1839,18 +2156,27 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                         if attempt != reconnect_attempt { continue; }
                         reconnecting = false;
                         match result {
-                            Ok((connected, endpoint, file)) => {
-                                info!(url = %endpoint.url, "reconnected to OpenCode");
+                            Ok((RuntimeConnection { runtime: connected, endpoint, shutdown }, file)) => {
+                                info!(
+                                    runtime = connected.id().id(),
+                                    url = ?endpoint.as_ref().map(|endpoint| endpoint.url.as_str()),
+                                    "reconnected to runtime"
+                                );
+                                // A reconnect must not resurrect a window that
+                                // was opened before the disconnect: its terminal
+                                // event may be in the lost stream tail.
+                                close_usage_windows_on_disconnect(&inner);
                                 event_cancel.cancel();
                                 event_cancel = inner.cancel.child_token();
                                 pending.clear();
-                                events = Some(vela_opencode::spawn_event_stream(
-                                    connected.clone(),
-                                    event_cancel.clone(),
-                                ));
+                                if let Some(previous) = runtime_shutdown.take() {
+                                    previous.shutdown().await;
+                                }
+                                runtime_shutdown = shutdown;
+                                events = Some(connected.event_stream(event_cancel.clone()));
                                 client = Some(connected.clone());
                                 service_file = file;
-                                connected_to(&inner, connected, &endpoint);
+                                connected_to(&inner, connected, endpoint.as_ref());
                             }
                             Err(error) => {
                                 let mut store = inner.store.write().expect("store lock");
@@ -1866,21 +2192,107 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                     Command::LoadRuntimeInfo(request_id) => {
                         let inner = inner.clone();
                         let program = program.clone();
+                        let registry = registry.clone();
+                        let active = client.clone();
+                        let runtime = inner.active_runtime();
                         tokio::spawn(async move {
                             let cli_version = crate::runtime::installed_version_at(&program).await;
                             let tui = cli_version
                                 .as_deref()
                                 .and_then(vela_opencode::service::normalized_version)
                                 .is_some_and(|version| version.split('.').next() == Some("2"));
+                            // The selection may have changed while the CLI probe
+                            // ran. Never answer an old selection with another
+                            // adapter's manifest.
+                            let current = inner.active_runtime();
+                            let capabilities = if current == runtime {
+                                active
+                                    .as_ref()
+                                    .filter(|active| active.id() == runtime)
+                                    .map_or_else(|| registry.capabilities(runtime, tui), |active| active.capabilities(tui))
+                            } else {
+                                registry.capabilities(current, tui)
+                            };
                             inner.emit(EngineUpdate::RuntimeInfo {
                                 request_id,
                                 cli_version,
-                                capabilities: crate::runtime::RuntimeCapabilities::opencode(tui),
+                                capabilities,
                             });
                         });
                     }
+                    Command::LoadHarnessInfo(request_id) => {
+                        let inner = inner.clone();
+                        tokio::spawn(async move {
+                            let version = crate::harness::installed_version().await;
+                            inner.emit(EngineUpdate::HarnessInfo { request_id, version });
+                        });
+                    }
+                    Command::Reconnect => {
+                        // A connect for this selection is already in flight.
+                        // Tearing it down to start an identical one would open a
+                        // second stream for no benefit, so fold the request in.
+                        if connecting {
+                            continue;
+                        }
+                        let selected = inner.active_runtime();
+                        // Same teardown order as a harness switch: invalidate
+                        // connect/reconnect workers, stop the event stream,
+                        // drop buffered frames, await the old adapter's
+                        // shutdown, then replace the published endpoint. Only
+                        // the selection is preserved; Settings is untouched.
+                        connection_attempt = connection_attempt.wrapping_add(1);
+                        reconnect_attempt = reconnect_attempt.wrapping_add(1);
+                        reconnecting = false;
+                        connect_cancel.cancel();
+                        connect_cancel = inner.cancel.child_token();
+                        event_cancel.cancel();
+                        event_cancel = inner.cancel.child_token();
+                        events = None;
+                        pending.clear();
+                        for lease in oauth_flows.values() { lease.cancel.cancel(); }
+                        oauth_flows.clear();
+                        // Reap an owned child/mux before the same selection is
+                        // constructed again. Taking it makes a second call a
+                        // no-op instead of a double shutdown.
+                        if let Some(previous) = runtime_shutdown.take() {
+                            previous.shutdown().await;
+                        }
+                        client = None;
+                        close_usage_windows_on_disconnect(&inner);
+                        let supported = registry.supports(selected);
+                        {
+                            let mut store = inner.store.write().expect("store lock");
+                            store.endpoint = None;
+                            store.opencode_auth = None;
+                            store.last_error = (!supported)
+                                .then(|| RuntimeRegistry::unavailable_message(selected));
+                            store.connection = if supported {
+                                ConnectionState::Connecting
+                            } else {
+                                ConnectionState::Disconnected
+                            };
+                        }
+                        inner.emit(EngineUpdate::Connection);
+                        inner.emit(EngineUpdate::RuntimeCapabilities {
+                            capabilities: registry.capabilities(selected, false),
+                        });
+                        if supported {
+                            connection_attempt = connection_attempt.wrapping_add(1);
+                            spawn_connect(
+                                registry.clone(),
+                                selected,
+                                service_file.clone(),
+                                connection_attempt,
+                                connect_tx.clone(),
+                                connect_cancel.clone(),
+                            );
+                            connecting = true;
+                        }
+                        info!(runtime = selected.id(), "runtime reconnect requested");
+                    }
                     Command::ApplySettings(settings) => {
                         let settings = settings.normalized();
+                        let previous = inner.active_runtime();
                         *inner.settings.write().expect("settings lock") = settings.clone();
                         {
                             let mut store = inner.store.write().expect("store lock");
@@ -1889,6 +2301,61 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                                 .set_limits(settings.warm_sessions, settings.warm_bytes);
                         }
                         inner.settings_writer.apply(settings);
+                        let selected = inner.active_runtime();
+                        if selected == previous { continue; }
+                        // Teardown order matters: invalidate connection and
+                        // reconnect workers first, stop the old event stream,
+                        // drop buffered frames and the adapter, then detach the
+                        // published endpoint before publishing the new state.
+                        connection_attempt = connection_attempt.wrapping_add(1);
+                        reconnect_attempt = reconnect_attempt.wrapping_add(1);
+                        reconnecting = false;
+                        connecting = false;
+                        connect_cancel.cancel();
+                        connect_cancel = inner.cancel.child_token();
+                        event_cancel.cancel();
+                        event_cancel = inner.cancel.child_token();
+                        events = None;
+                        pending.clear();
+                        for lease in oauth_flows.values() { lease.cancel.cancel(); }
+                        oauth_flows.clear();
+                        // The old adapter may own a child/mux: reap it before
+                        // the new selection starts connecting.
+                        if let Some(previous) = runtime_shutdown.take() {
+                            previous.shutdown().await;
+                        }
+                        client = None;
+                        close_usage_windows_on_disconnect(&inner);
+                        let supported = registry.supports(selected);
+                        {
+                            let mut store = inner.store.write().expect("store lock");
+                            store.endpoint = None;
+                            store.opencode_auth = None;
+                            store.last_error = (!supported)
+                                .then(|| RuntimeRegistry::unavailable_message(selected));
+                            store.connection = if supported {
+                                ConnectionState::Connecting
+                            } else {
+                                ConnectionState::Disconnected
+                            };
+                        }
+                        inner.emit(EngineUpdate::Connection);
+                        inner.emit(EngineUpdate::RuntimeCapabilities {
+                            capabilities: registry.capabilities(selected, false),
+                        });
+                        if supported {
+                            connection_attempt = connection_attempt.wrapping_add(1);
+                            spawn_connect(
+                                registry.clone(),
+                                selected,
+                                service_file.clone(),
+                                connection_attempt,
+                                connect_tx.clone(),
+                                connect_cancel.clone(),
+                            );
+                            connecting = true;
+                        }
+                        info!(runtime = selected.id(), "harness selection changed");
                     }
                     Command::RecordSession(session_id) => {
                         let settings = {
@@ -1919,7 +2386,7 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                             oauth_flows.insert(flow_id, lease);
                         } else {
                             inner.emit(EngineUpdate::ProviderOAuth { flow_id, session_id: request.session_id, integration_id: request.integration_id,
-                                state: crate::ProviderOAuthState::Failed(if workspace_matches { "OpenCode is not connected" } else { "The workspace changed before starting provider authorization." }.into()) });
+                                state: crate::ProviderOAuthState::Failed(if workspace_matches { not_connected(&inner) } else { "The workspace changed before starting provider authorization.".to_owned() }) });
                         }
                     }
                     Command::ProviderOAuthCode { flow_id, code } => {
@@ -1952,7 +2419,7 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                     }
                     Command::RefreshCommands { session_id } => {
                         let Some(active) = client.clone() else {
-                            inner.emit(EngineUpdate::CommandCatalog { session_id, commands: Vec::new(), error: Some("OpenCode is not connected.".into()) });
+                            inner.emit(EngineUpdate::CommandCatalog { session_id, commands: Vec::new(), error: Some(format!("{}.", not_connected(&inner))) });
                             continue;
                         };
                         let Some(directory) = session_directory(&inner, &session_id).and_then(|path| path.to_str().map(str::to_owned)) else {
@@ -1969,7 +2436,7 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                     }
                     Command::FindReferences { request_id, session_id, query } => {
                         let Some(active) = client.clone() else {
-                            inner.emit(EngineUpdate::References { request_id, session_id, files: Vec::new(), error: Some("OpenCode is not connected.".into()) });
+                            inner.emit(EngineUpdate::References { request_id, session_id, files: Vec::new(), error: Some(format!("{}.", not_connected(&inner))) });
                             continue;
                         };
                         let Some(directory) = session_directory(&inner, &session_id).and_then(|path| path.to_str().map(str::to_owned)) else {
@@ -2125,7 +2592,7 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                                 }
                             });
                         } else {
-                            inner.emit(EngineUpdate::FormFinished { request_id, session_id, form_id, error: Some("OpenCode is not connected.".into()) });
+                            inner.emit(EngineUpdate::FormFinished { request_id, session_id, form_id, error: Some(format!("{}.", not_connected(&inner))) });
                         }
                     }
                     Command::CancelForm { request_id, session_id, form_session_id, form_id } => {
@@ -2152,7 +2619,7 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                                 }
                             });
                         } else {
-                            inner.emit(EngineUpdate::FormFinished { request_id, session_id, form_id, error: Some("OpenCode is not connected.".into()) });
+                            inner.emit(EngineUpdate::FormFinished { request_id, session_id, form_id, error: Some(format!("{}.", not_connected(&inner))) });
                         }
                     }
                     Command::CancelInbox { session_id, inbox_id } => {
@@ -2224,7 +2691,7 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                         tokio::spawn(async move {
                             let error = match (active, workspace_matches) {
                                 (Some(active), true) => active.connect_provider_key(&request.directory, &request.integration_id, request.key, request.label, request.answers).await.err().map(|e| e.to_string()),
-                                (None, _) => Some("OpenCode is not connected".into()),
+                                (None, _) => Some(not_connected(&inner)),
                                 (_, false) => Some("The workspace changed before connecting the provider.".into()),
                             };
                             inner.emit(EngineUpdate::ProviderConnected { request_id: request.request_id, session_id: request.session_id, integration_id: request.integration_id, error });
@@ -2237,7 +2704,7 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                         tokio::spawn(async move {
                             let error = match (active, workspace_matches) {
                                 (Some(active), true) => active.remove_provider_credential(&request.directory, &request.integration_id, &request.credential_id).await.err().map(|e| e.to_string()),
-                                (None, _) => Some("OpenCode is not connected".into()),
+                                (None, _) => Some(not_connected(&inner)),
                                 (_, false) => Some("The workspace changed before removing the provider credential.".into()),
                             };
                             inner.emit(EngineUpdate::ProviderCredentialRemoved { request_id: request.request_id, session_id: request.session_id, integration_id: request.integration_id, credential_id: request.credential_id, error });
@@ -2250,7 +2717,7 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                         tokio::spawn(async move {
                             let result = match (active, directory) {
                                 (Some(active), Some(directory)) => active.list_provider_integrations(&directory).await.map_err(|e| e.to_string()),
-                                (None, _) => Err("OpenCode is not connected".to_owned()),
+                                (None, _) => Err(not_connected(&inner)),
                                 (_, None) => Err("Open a workspace to connect model providers.".to_owned()),
                             };
                             let (providers, error) = match result { Ok(providers) => (providers, None), Err(error) => (Vec::new(), Some(error)) };
@@ -2472,11 +2939,16 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                         if let Some(active) = client.clone() {
                             spawn_open_directory(&inner, active, directory);
                         } else {
-                            set_error(&inner, "OpenCode is not connected yet");
+                            set_error(&inner, &not_connected(&inner));
                         }
                     }
                     Command::OpenDraftWorkspace(directory) => {
                         let id = format!("draft_{}", uuid::Uuid::new_v4());
+                        let runtime = inner
+                            .settings
+                            .read()
+                            .expect("settings lock")
+                            .active_runtime();
                         let summary = SessionSummary {
                             id: id.clone(),
                             title: "New session".into(),
@@ -2484,6 +2956,7 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                             updated_at: 0,
                             parent_id: None,
                             agent: None,
+                            runtime,
                         };
                         inner
                             .store
@@ -2498,49 +2971,35 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                     Command::OpenFileWorkspace { file, reply } => {
                         if let Some(active) = client.clone() {
                             spawn_open_file_workspace(&inner, active, file, reply);
-                        } else { let _ = reply.send(Err("OpenCode is not connected yet".into())); }
+                        } else { let _ = reply.send(Err(not_connected(&inner))); }
                     }
                     Command::OpenById(id) => {
                         if inner.read(|store| store.retired_sessions.contains(&id)) { continue; }
-                        // Warm navigation: a retained view is promoted and shown
-                        // immediately. Network reconciliation happens in the
-                        // background and never gates the first frame.
-                        if let Some(view) = inner.read_view(&id) {
-                            view.touch();
-                            {
-                                let mut store = inner.store.write().expect("store lock");
-                                store.active_session = Some(id.clone());
-                            }
-                            inner.emit(EngineUpdate::Session(id.clone()));
-                        } else {
-                            let warmed = inner.store.write().expect("store lock").warm.remove(&id);
-                            let promoted = warmed.map(|entry| {
-                                // Deriving a warm Markdown snapshot must not hold the global store.
-                                let view = std::sync::Arc::new(SessionView::from_warm(entry));
-                                inner.store.write().expect("store lock").insert_view(view.clone());
-                                view
-                            });
-                            if promoted.is_none() {
-                                let summary = inner.read(|store| {
-                                    store.sessions.iter().find(|item| item.id == id).cloned()
-                                });
-                                if let Some(summary) = summary {
-                                    let view = std::sync::Arc::new(SessionView::new(summary));
-                                    let mut store = inner.store.write().expect("store lock");
-                                    store.insert_view(view);
-                                }
-                            }
-                            inner.emit(EngineUpdate::Session(id.clone()));
-                            if let Some(active) = client.clone() {
-                                spawn_open(&inner, active, id.clone());
-                            } else {
-                                set_error(&inner, "OpenCode is not connected yet");
-                            }
+                        // A boundary written by a previous process means the
+                        // app quit or crashed mid-tangent. Complete the revert
+                        // before the transcript is read so the side conversation
+                        // never appears in the reopened session.
+                        if inner.stale_tangent(&id).is_some()
+                            && !tangent_recovery_attempted.contains(&id)
+                        {
+                            if tangent_recoveries.contains(&id) { continue; }
+                            let Some(active) = client.clone() else {
+                                // Nothing to revert through yet. Open normally so
+                                // the cached view is usable, then say the tangent
+                                // could not be restored; the boundary stays and a
+                                // later open (once connected) recovers it.
+                                open_session_now(&inner, client.clone(), id.clone(), false);
+                                set_error(
+                                    &inner,
+                                    &format!("Could not restore the main conversation: {}.", not_connected(&inner)),
+                                );
+                                continue;
+                            };
+                            tangent_recoveries.insert(id.clone());
+                            spawn_tangent_recovery(inner.clone(), active, id);
+                            continue;
                         }
-                        if let Some(view) = inner.read_view(&id) {
-                            register_sass_context(&inner, &view.summary());
-                        }
-                        evict_views(&inner);
+                        open_session_now(&inner, client.clone(), id, false);
                     }
                     Command::DeleteSession { request_id, session_id } => {
                         if session_deletions.contains_key(&session_id) {
@@ -2553,7 +3012,7 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                         tokio::spawn(async move {
                             let error = if inner.read(|store| store.retired_sessions.contains(&session_id)) { None }
                             else if let Some(active) = active { active.delete_session(&session_id).await.err().map(|error| error.to_string()) }
-                            else { Some("OpenCode is not connected.".into()) };
+                            else { Some(format!("{}.", not_connected(&inner))) };
                             let _ = inner.commands.send(Command::SessionDeletionFinished { request_id, session_id, error });
                         });
                     }
@@ -2561,6 +3020,10 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                         if session_deletions.get(&session_id) != Some(&request_id) { continue; }
                         session_deletions.remove(&session_id);
                         if error.is_none() {
+                            // A deleted session can never be opened again, so a
+                            // lingering tangent boundary would retry a revert
+                            // forever on the next launches.
+                            store_tangent(&inner, &session_id, None);
                             retire_session(&inner, &session_id);
                             if let Err(error) = stream_journal.remove_session(session_id.clone()).await { set_error(&inner, &error); }
                             seeded_sessions.remove(&session_id);
@@ -2691,6 +3154,66 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                         if inner.read(|store| store.retired_sessions.contains(&session_id)) { continue; }
                         let directory = retry.as_ref().map(|(directory, _)| directory.clone())
                             .or_else(|| inner.read_view(&session_id).map(|view| view.summary().directory));
+                        // The drive window opens here: Vela is the client that
+                        // dispatched this prompt. Nothing outside it will be
+                        // recorded for this session.
+                        let usage_opened_at = now();
+                        let usage_parent = inner.read(|store| {
+                            store.sessions.iter()
+                                .find(|session| session.id == session_id)
+                                .and_then(|session| session.parent_id.clone())
+                        });
+                        // A new user turn proves the previous turn ended. Close
+                        // that window before opening the next one, without
+                        // reconciling: reconcile bounds would then include the
+                        // gap between turns, which is not attributable spend.
+                        // Without this a lost idle/terminal event would leave the
+                        // old window open and absorb the new turn's tail.
+                        let usage_previous = {
+                            let mut ledger =
+                                inner.usage_ledger.lock().expect("usage ledger lock");
+                            ledger.close_window_for_new_prompt(&session_id, usage_opened_at)
+                        };
+                        if let Some(window) = usage_previous {
+                            debug!(
+                                session = %window.session_id,
+                                opened_at = window.opened_at_ms,
+                                closed_at = usage_opened_at,
+                                "closed the previous usage window on a new prompt; its tail is not reconciled"
+                            );
+                        }
+                        // Baseline the session's cumulative counters the first
+                        // time Vela drives it: everything already in them came
+                        // from standalone OpenCode, not from Vela. The known
+                        // snapshot is used when Vela has seen one; otherwise a
+                        // client fetch runs off this thread (never on GPUI).
+                        let usage_known = inner.read(|store| store.usage.get(&session_id).copied());
+                        let usage_fetch_baseline = {
+                            let mut ledger =
+                                inner.usage_ledger.lock().expect("usage ledger lock");
+                            let first_window = !ledger.has_baseline(&session_id);
+                            ledger.open_window(&session_id, usage_parent, usage_opened_at);
+                            if first_window
+                                && let Some(usage) = usage_known
+                            {
+                                ledger.set_baseline(crate::usage_ledger::UsageSnapshot {
+                                    session_id: session_id.clone(),
+                                    received_at_ms: usage_opened_at,
+                                    usage,
+                                });
+                            }
+                            first_window && usage_known.is_none()
+                        };
+                        if usage_fetch_baseline
+                            && let Some(active) = client.clone()
+                        {
+                            spawn_usage_baseline(
+                                &inner,
+                                active,
+                                session_id.clone(),
+                                usage_opened_at,
+                            );
+                        }
                         // Vela appends the submitted prompt before awaiting
                         // either immediate or queued delivery. Canonical replay
                         // reconciles this optimistic user row by text.
@@ -2720,7 +3243,7 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                                 let result = match &active {
                                     Some(active) => active.prompt(&session_id, &text, &files, delivery.as_deref())
                                         .await.map_err(|error| error.to_string()),
-                                    None => Err("OpenCode is not connected yet".into()),
+                                    None => Err(not_connected(&inner)),
                                 };
                                 match result {
                                     Ok(_) => {
@@ -2754,6 +3277,10 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                                                 }));
                                         inner.emit(EngineUpdate::Session(session_id.clone()));
                                         set_error(&inner, &error);
+                                        // No turn started, so close only the
+                                        // window this dispatch opened.
+                                        inner.usage_ledger.lock().expect("usage ledger lock")
+                                            .close_window_opened_at(&session_id, usage_opened_at, now());
                                     }
                                 }
                             });
@@ -2771,7 +3298,7 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                     }
                     Command::RevertSession { request_id, session_id, message_id } => {
                         let Some(active) = client.clone() else {
-                            inner.emit(EngineUpdate::RevertFinished { request_id, session_id, error: Some("OpenCode is not connected.".into()) });
+                            inner.emit(EngineUpdate::RevertFinished { request_id, session_id, error: Some(format!("{}.", not_connected(&inner))) });
                             continue;
                         };
                         let inner = inner.clone();
@@ -2798,7 +3325,7 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                     }
                     Command::CommitRevert { request_id, session_id } => {
                         let Some(active) = client.clone() else {
-                            inner.emit(EngineUpdate::RevertFinished { request_id, session_id, error: Some("OpenCode is not connected.".into()) });
+                            inner.emit(EngineUpdate::RevertFinished { request_id, session_id, error: Some(format!("{}.", not_connected(&inner))) });
                             continue;
                         };
                         let inner = inner.clone();
@@ -2814,7 +3341,7 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                     }
                     Command::ClearRevert { request_id, session_id } => {
                         let Some(active) = client.clone() else {
-                            inner.emit(EngineUpdate::RevertFinished { request_id, session_id, error: Some("OpenCode is not connected.".into()) });
+                            inner.emit(EngineUpdate::RevertFinished { request_id, session_id, error: Some(format!("{}.", not_connected(&inner))) });
                             continue;
                         };
                         let inner = inner.clone();
@@ -2823,9 +3350,158 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                             inner.emit(EngineUpdate::RevertFinished { request_id, session_id, error });
                         });
                     }
+                    Command::BeginTangent { request_id, session_id, boundary_message_id } => {
+                        if inner.read(|store| store.retired_sessions.contains(&session_id)) { continue; }
+                        if tangent_recoveries.contains(&session_id) {
+                            inner.emit(EngineUpdate::TangentStarted {
+                                request_id,
+                                session_id,
+                                boundary: None,
+                                error: Some("The previous tangent is still being restored. Try again when it finishes.".into()),
+                            });
+                            continue;
+                        }
+                        // Idempotent: an existing boundary stays the anchor. A
+                        // second Begin must never move it mid-tangent, or the
+                        // messages already sent would escape the revert.
+                        if let Some(boundary) = inner.tangent(&session_id) {
+                            inner.emit(EngineUpdate::TangentStarted {
+                                request_id,
+                                session_id,
+                                boundary: Some(boundary),
+                                error: None,
+                            });
+                            continue;
+                        }
+                        if boundary_message_id.trim().is_empty() {
+                            inner.emit(EngineUpdate::TangentStarted {
+                                request_id,
+                                session_id,
+                                boundary: None,
+                                error: Some("A tangent needs the message it branches from.".into()),
+                            });
+                            continue;
+                        }
+                        let boundary = TangentBoundary {
+                            session_id: session_id.clone(),
+                            boundary_message_id,
+                            started_at: now(),
+                            files: false,
+                        };
+                        store_tangent(&inner, &session_id, Some(boundary.clone()));
+                        info!(session = %session_id, boundary = %boundary.boundary_message_id, "tangent started");
+                        inner.emit(EngineUpdate::TangentStarted {
+                            request_id,
+                            session_id,
+                            boundary: Some(boundary),
+                            error: None,
+                        });
+                    }
+                    Command::EndTangent { request_id, session_id, files } => {
+                        if tangent_recoveries.contains(&session_id) {
+                            inner.emit(EngineUpdate::TangentFinished {
+                                request_id,
+                                session_id,
+                                error: Some("The previous tangent is still being restored. Try again when it finishes.".into()),
+                            });
+                            continue;
+                        }
+                        // Idempotent: nothing to discard is already the desired
+                        // end state, so report success without touching history.
+                        let Some(boundary) = inner.tangent(&session_id) else {
+                            inner.emit(EngineUpdate::TangentFinished { request_id, session_id, error: None });
+                            continue;
+                        };
+                        if tangent_reverts.contains_key(&session_id) {
+                            inner.emit(EngineUpdate::TangentFinished {
+                                request_id,
+                                session_id,
+                                error: Some("A tangent revert is already in progress.".into()),
+                            });
+                            continue;
+                        }
+                        // Busy policy: reject rather than revert mid-stream. A
+                        // revert while the runtime is producing a turn would
+                        // tear history out from under the stream; the boundary
+                        // is kept so the caller can retry once the session is
+                        // idle (the UI can disable the control from `phase()`).
+                        if inner.read_view(&session_id).is_some_and(|view| view.phase().is_active()) {
+                            inner.emit(EngineUpdate::TangentFinished {
+                                request_id,
+                                session_id,
+                                error: Some("The session is busy. End the tangent when the current turn finishes.".into()),
+                            });
+                            continue;
+                        }
+                        let Some(active) = client.clone() else {
+                            inner.emit(EngineUpdate::TangentFinished {
+                                request_id,
+                                session_id,
+                                error: Some(format!("{}.", not_connected(&inner))),
+                            });
+                            continue;
+                        };
+                        tangent_reverts.insert(session_id.clone(), request_id);
+                        let boundary_message_id = boundary.boundary_message_id;
+                        let inner = inner.clone();
+                        tokio::spawn(async move {
+                            let error = async {
+                                active.stage_revert(&session_id, &boundary_message_id, files).await
+                                    .map_err(|error| error.to_string())?;
+                                active.commit_revert(&session_id).await
+                                    .map_err(|error| error.to_string())
+                            }.await.err();
+                            let _ = inner.commands.send(Command::TangentRevertFinished {
+                                request_id,
+                                session_id,
+                                boundary_message_id,
+                                error,
+                            });
+                        });
+                    }
+                    Command::TangentRevertFinished { request_id, session_id, boundary_message_id, error } => {
+                        if tangent_reverts.get(&session_id) != Some(&request_id) { continue; }
+                        tangent_reverts.remove(&session_id);
+                        match error {
+                            // Keep the boundary: the side conversation is still
+                            // in history and the caller can retry EndTangent.
+                            Some(error) => {
+                                inner.emit(EngineUpdate::TangentFinished { request_id, session_id, error: Some(error) });
+                            }
+                            None => {
+                                clear_tangent(&inner, &session_id, &boundary_message_id);
+                                info!(session = %session_id, "tangent ended; runtime history reverted");
+                                inner.emit(EngineUpdate::TangentFinished { request_id, session_id: session_id.clone(), error: None });
+                                if let Some(active) = client.clone() {
+                                    spawn_open(&inner, active, session_id);
+                                }
+                            }
+                        }
+                    }
+                    Command::TangentRecoveryFinished { session_id, boundary_message_id, error } => {
+                        tangent_recoveries.remove(&session_id);
+                        // One automatic attempt per launch. A failure keeps the
+                        // boundary for an explicit retry or the next launch
+                        // instead of looping on every open.
+                        tangent_recovery_attempted.insert(session_id.clone());
+                        match (error, boundary_message_id) {
+                            (Some(error), _) => {
+                                set_error(&inner, &format!("Could not restore the main conversation: {error}"));
+                                if let Some(boundary) = inner.tangent(&session_id) {
+                                    inner.emit(EngineUpdate::TangentChanged { session_id: session_id.clone(), boundary: Some(boundary) });
+                                }
+                            }
+                            (None, Some(boundary_message_id)) => {
+                                clear_tangent(&inner, &session_id, &boundary_message_id);
+                                info!(session = %session_id, "recovered an unfinished tangent");
+                            }
+                            (None, None) => {}
+                        }
+                        open_session_now(&inner, client.clone(), session_id, true);
+                    }
                     Command::Slash { request_id, session_id, name, args } => {
                         let Some(active) = client.clone() else {
-                            inner.emit(EngineUpdate::SlashCommandFinished { request_id, session_id, error: Some("OpenCode is not connected.".into()) });
+                            inner.emit(EngineUpdate::SlashCommandFinished { request_id, session_id, error: Some(format!("{}.", not_connected(&inner))) });
                             continue;
                         };
                         let Some(directory) = session_directory(&inner, &session_id).and_then(|path| path.to_str().map(str::to_owned)) else {
@@ -2901,20 +3577,50 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                 }
             }
             connection = connect_rx.recv(), if connecting => {
-                connecting = false;
-                if let Some((connected, endpoint)) = connection {
-                    info!(url = %endpoint.url, "connected to OpenCode");
-                    reconnecting = false;
-                    reconnect_attempt = reconnect_attempt.wrapping_add(1);
-                    events = Some(vela_opencode::spawn_event_stream(connected.clone(), event_cancel.clone()));
-                    client = Some(connected.clone());
-                    connected_to(&inner, connected, &endpoint);
-                } else {
-                    let mut store = inner.store.write().expect("store lock");
-                    store.connection = ConnectionState::Error;
-                    store.last_error = Some("Could not connect to OpenCode V2".into());
-                    drop(store);
-                    inner.emit(EngineUpdate::Connection);
+                match connection {
+                    Some(ConnectionAttempt { attempt, result }) if attempt == connection_attempt => {
+                        connecting = false;
+                        match result {
+                            Ok(RuntimeConnection { runtime: connected, endpoint, shutdown }) => {
+                                info!(
+                                    runtime = connected.id().id(),
+                                    url = ?endpoint.as_ref().map(|endpoint| endpoint.url.as_str()),
+                                    "connected to runtime"
+                                );
+                                reconnecting = false;
+                                reconnect_attempt = reconnect_attempt.wrapping_add(1);
+                                event_cancel.cancel();
+                                event_cancel = inner.cancel.child_token();
+                                pending.clear();
+                                runtime_shutdown = shutdown;
+                                events = Some(connected.event_stream(event_cancel.clone()));
+                                client = Some(connected.clone());
+                                connected_to(&inner, connected, endpoint.as_ref());
+                            }
+                            Err(error) => {
+                                let mut store = inner.store.write().expect("store lock");
+                                store.connection = ConnectionState::Disconnected;
+                                store.last_error = Some(error);
+                                store.endpoint = None;
+                                store.opencode_auth = None;
+                                drop(store);
+                                inner.emit(EngineUpdate::Connection);
+                            }
+                        }
+                    }
+                    // A result from a superseded selection: never install it.
+                    Some(_) => continue,
+                    None => {
+                        connecting = false;
+                        let mut store = inner.store.write().expect("store lock");
+                        store.connection = ConnectionState::Error;
+                        store.last_error = Some(format!(
+                            "Could not connect to {}",
+                            inner.active_runtime().label()
+                        ));
+                        drop(store);
+                        inner.emit(EngineUpdate::Connection);
+                    }
                 }
             }
             _ = flush.tick(), if !pending.is_empty() => {
@@ -2938,16 +3644,29 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                                 drop(store);
                             }
                             inner.emit(EngineUpdate::Connection);
-                            spawn_reconnect(inner.clone(), attempt, service_file.clone());
+                            close_usage_windows_on_disconnect(&inner);
+                            spawn_reconnect(
+                                inner.clone(),
+                                attempt,
+                                registry.clone(),
+                                inner.active_runtime(),
+                                service_file.clone(),
+                                connect_cancel.child_token(),
+                            );
                         }
                         continue;
                     }
                     pending.push(raw);
                 } else {
+                    // The stream ended without an explicit `server.disconnected`
+                    // frame. Treat it like a disconnect for usage scope: a lost
+                    // terminal event must not leave a window open.
+                    close_usage_windows_on_disconnect(&inner);
                     events = None;
                 }
             }
             _ = settlement.tick() => {
+                close_stale_usage_windows(&inner);
                 if let Some(id) = inner.read(|store| store.active_session.clone())
                     && let Some(view) = inner.read_view(&id)
                 {
@@ -2969,19 +3688,47 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
     kill_all_terminals(&inner);
     previews.stop_all().await;
     flush_pending(&inner, &mut pending, &mut client, &mut stream_activity, &mut stream_log, &mut stream_journal, &mut seeded_sessions).await;
+    // Reap an owned runtime child (DSH) before the process exits. Bounded by
+    // the adapter's own SIGTERM timeout.
+    if let Some(handle) = runtime_shutdown.take() {
+        handle.shutdown().await;
+    }
     if let Err(error) = stream_journal.sync().await { set_error(&inner, &error); }
     info!("engine stopped");
 }
 
-fn connected_to(inner: &Arc<Inner>, client: Client, endpoint: &vela_opencode::Endpoint) {
+/// Publish the explicit, non-fatal state for a selection with no factory.
+fn publish_unavailable(inner: &Arc<Inner>, registry: &RuntimeRegistry, runtime: RuntimeId) {
+    {
+        let mut store = inner.store.write().expect("store lock");
+        store.connection = ConnectionState::Disconnected;
+        store.last_error = Some(RuntimeRegistry::unavailable_message(runtime));
+        store.endpoint = None;
+        store.opencode_auth = None;
+    }
+    inner.emit(EngineUpdate::Connection);
+    inner.emit(EngineUpdate::RuntimeCapabilities {
+        capabilities: registry.capabilities(runtime, false),
+    });
+}
+
+fn connected_to(
+    inner: &Arc<Inner>,
+    client: ActiveRuntime,
+    endpoint: Option<&vela_opencode::Endpoint>,
+) {
+    let capabilities = client.capabilities(false);
     {
         let mut store = inner.store.write().expect("store lock");
         store.connection = ConnectionState::Ready;
         store.last_error = None;
-        store.endpoint = Some(endpoint.url.clone());
-        store.opencode_auth = endpoint.auth.clone();
+        store.endpoint = endpoint.map(|endpoint| endpoint.url.clone());
+        store.opencode_auth = endpoint.and_then(|endpoint| endpoint.auth.clone());
     }
     inner.emit(EngineUpdate::Connection);
+    // Follow the connected adapter's manifest immediately instead of waiting
+    // for a Settings probe (which only refreshes the `tui` capability).
+    inner.emit(EngineUpdate::RuntimeCapabilities { capabilities });
     spawn_refresh_sessions(inner, client.clone());
     spawn_refresh_permissions(inner, client.clone());
     for id in inner.read(|store| store.views.keys().cloned().collect::<Vec<_>>()) {
@@ -2999,7 +3746,7 @@ async fn next_event(events: &mut Option<mpsc::Receiver<Value>>) -> Option<Value>
 async fn flush_pending(
     inner: &Arc<Inner>,
     pending: &mut Vec<Value>,
-    client: &mut Option<Client>,
+    client: &mut Option<ActiveRuntime>,
     stream_activity: &mut HashMap<String, Instant>,
     stream_log: &mut vela_core::run_log::EventLog,
     stream_journal: &mut crate::stream_journal::StreamJournal,
@@ -3007,6 +3754,9 @@ async fn flush_pending(
 ) {
     let batch = std::mem::take(pending);
     if stream_journal.is_failed() { return; }
+    // Sessions synthesized from live events belong to the runtime that sent
+    // them; summaries delivered by the runtime are tagged by the adapter.
+    let runtime_id = client.as_ref().map(|active| active.id()).unwrap_or_default();
     let mut normalized = Vec::with_capacity(batch.len());
     for raw in batch {
         let Some(envelope) = vela_core::event::EventEnvelope::parse_at(&raw, now()) else { continue; };
@@ -3123,14 +3873,46 @@ async fn flush_pending(
                 inner.emit(EngineUpdate::Todo(session_id.clone()));
             }
             AgentEvent::UsageUpdated { session_id, usage } => {
-                let mut store = inner.store.write().expect("store lock");
-                store.usage.insert(session_id.clone(), *usage);
+                {
+                    let mut store = inner.store.write().expect("store lock");
+                    store.usage.insert(session_id.clone(), *usage);
+                }
+                // Cumulative session snapshot, never a delta: it is stored with
+                // its receipt time only to expose unattributable internal spend.
+                inner.usage_ledger.lock().expect("usage ledger lock").record_snapshot(
+                    crate::usage_ledger::UsageSnapshot {
+                        session_id: session_id.clone(),
+                        received_at_ms: now(),
+                        usage: *usage,
+                    },
+                );
             }
             AgentEvent::Unknown { event_type } => {
                 let mut store = inner.store.write().expect("store lock");
                 *store.protocol_drift.entry(event_type.clone()).or_default() += 1;
             }
             _ => {}
+        }
+        record_live_usage(inner, &event);
+        if let Some(terminal_at) = turn_terminal_at(&event)
+            && let Some(session_id) = event.session_id()
+        {
+            match close_usage_window_for_terminal(inner, session_id, terminal_at) {
+                crate::usage_ledger::TerminalClose::Closed(window) => {
+                    // Reconcile from the runtime's own history: reconnects do
+                    // not replay missed events, so the close is the recovery
+                    // point.
+                    if let Some(active) = client.clone() {
+                        spawn_usage_reconcile(inner, active, window);
+                    }
+                }
+                crate::usage_ledger::TerminalClose::Stale => debug!(
+                    session = %session_id,
+                    terminal_at,
+                    "ignored a terminal stamped before the open drive window; it belongs to an earlier turn"
+                ),
+                crate::usage_ledger::TerminalClose::NoWindow => {}
+            }
         }
         if let Some(session_id) = event.session_id()
             && !matches!(
@@ -3169,6 +3951,7 @@ async fn flush_pending(
                             updated_at: 0,
                             parent_id: None,
                             agent: None,
+                            runtime: runtime_id,
                         });
                         let view = Arc::new(SessionView::new(summary));
                         store.views.insert(session_id.to_string(), view.clone());
@@ -3234,6 +4017,345 @@ async fn persist_stream_log(
     }
 }
 
+// ---- usage ledger wiring -------------------------------------------------
+//
+// Rows are recorded from two places only: a live `message.updated` that
+// reports usage while the session's drive window is open (or while an ancestor
+// session is driving, for subagents), and the reconcile re-read that runs when
+// the window closes. Session hydration (`spawn_open`, `Command::Loaded`) never
+// records: viewing a session is not driving it.
+
+fn usage_parent(inner: &Arc<Inner>, session_id: &str) -> Option<String> {
+    inner.read(|store| {
+        store
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .and_then(|session| session.parent_id.clone())
+    })
+}
+
+/// `session_id` followed by its runtime ancestors. Bounded so a malformed
+/// parent cycle cannot loop. Used to attribute a child session's messages to
+/// the parent's open drive window.
+fn usage_ancestors(inner: &Arc<Inner>, session_id: &str) -> Vec<String> {
+    let sessions = inner.read(|store| store.sessions.clone());
+    let mut chain = vec![session_id.to_string()];
+    let mut cursor = session_id.to_string();
+    for _ in 0..64 {
+        let Some(parent) = sessions
+            .iter()
+            .find(|session| session.id == cursor)
+            .and_then(|session| session.parent_id.clone())
+        else {
+            break;
+        };
+        if chain.iter().any(|id| id == &parent) {
+            break;
+        }
+        chain.push(parent.clone());
+        cursor = parent;
+    }
+    chain
+}
+
+/// The window that owns this session's live messages: either its own drive
+/// window, or the window of an ancestor Vela is currently driving. Subagent
+/// sessions never get a window of their own; the parent's turn produced them.
+fn usage_open_window_for(
+    inner: &Arc<Inner>,
+    session_id: &str,
+) -> Option<crate::usage_ledger::DriveWindow> {
+    let (direct, open) = {
+        let ledger = inner.usage_ledger.lock().expect("usage ledger lock");
+        (ledger.window(session_id).cloned(), ledger.open_windows())
+    };
+    if direct.is_some() {
+        return direct;
+    }
+    if open.is_empty() {
+        return None;
+    }
+    let ancestors = usage_ancestors(inner, session_id);
+    open.into_iter()
+        .find(|window| window.session_id != session_id && ancestors.contains(&window.session_id))
+}
+
+/// Offer a runtime terminal to the session's open drive window.
+///
+/// The ledger decides whether the terminal belongs to that window's turn; the
+/// engine only supplies the runtime's emission stamp and the receipt time. A
+/// stale terminal must not close the window, because the window's own turn has
+/// not ended yet.
+fn close_usage_window_for_terminal(
+    inner: &Arc<Inner>,
+    session_id: &str,
+    terminal_at_ms: i64,
+) -> crate::usage_ledger::TerminalClose {
+    inner
+        .usage_ledger
+        .lock()
+        .expect("usage ledger lock")
+        .close_window_for_terminal(session_id, terminal_at_ms, now())
+}
+
+/// Close every open drive window without reconciling.
+///
+/// A runtime disconnect can drop the terminal event for a turn in flight. The
+/// conservative scope choice is to close the window: leaving it open would
+/// record later same-session messages as Vela spend. The price is that the
+/// turn's unfetched tail is not recorded, which is stated in the warning.
+/// Disconnect closes are not turn-scoped: every event the runtime could still
+/// send is gone with the connection.
+fn close_usage_windows_on_disconnect(inner: &Arc<Inner>) {
+    let closed = inner
+        .usage_ledger
+        .lock()
+        .expect("usage ledger lock")
+        .close_all_windows(now());
+    if !closed.is_empty() {
+        warn!(
+            windows = closed.len(),
+            sessions = ?closed.iter().map(|window| window.session_id.as_str()).collect::<Vec<_>>(),
+            "runtime disconnected with open usage windows; closed without reconcile, so each turn's tail may be unrecorded"
+        );
+    }
+}
+
+/// Age backstop for a lost terminal event, run from the periodic settlement
+/// tick. Closes windows older than [`crate::usage_ledger::WINDOW_MAX_AGE_MS`]
+/// without reconciling and warns that the tail may be unrecorded.
+fn close_stale_usage_windows(inner: &Arc<Inner>) {
+    let at = now();
+    let closed = inner
+        .usage_ledger
+        .lock()
+        .expect("usage ledger lock")
+        .close_stale_windows(at, crate::usage_ledger::WINDOW_MAX_AGE_MS);
+    for window in &closed {
+        warn!(
+            session = %window.session_id,
+            opened_at = window.opened_at_ms,
+            age_ms = at.saturating_sub(window.opened_at_ms),
+            "closed a stale usage window without reconcile; its terminal event was lost, so the tail may be unrecorded"
+        );
+    }
+}
+
+fn usage_row(
+    session_id: &str,
+    parent_session_id: Option<String>,
+    message: &vela_core::transcript::Message,
+    usage: &vela_core::transcript::MessageUsage,
+) -> crate::usage_ledger::UsageRow {
+    crate::usage_ledger::UsageRow {
+        session_id: session_id.to_string(),
+        parent_session_id,
+        message_id: message.id.clone(),
+        provider: usage.provider.clone().unwrap_or_default(),
+        model: message.model.clone().unwrap_or_default(),
+        agent: message.agent.clone().unwrap_or_default(),
+        created_at_ms: message.created_at,
+        recorded_at_ms: now(),
+        input: usage.input,
+        output: usage.output,
+        reasoning: usage.reasoning,
+        cache_read: usage.cache_read,
+        cache_write: usage.cache_write,
+        cost: usage.cost,
+        finish: message.finish.clone(),
+    }
+}
+
+/// A turn reaches a terminal state when the runtime reports idle/failure, and
+/// the runtime's emission stamp is the only turn identity it carries. This is
+/// the only place a drive window can close on an event, and it goes through
+/// [`crate::usage_ledger::UsageLedger::close_window_for_terminal`], which
+/// refuses a terminal stamped before the window opened.
+fn turn_terminal_at(event: &AgentEvent) -> Option<i64> {
+    match event {
+        AgentEvent::Idle { at, .. } => Some(*at),
+        AgentEvent::SessionStatus { phase, at, .. } if !phase.is_active() => Some(*at),
+        AgentEvent::ExecutionSucceeded { at, .. } | AgentEvent::ExecutionFailed { at, .. } => {
+            Some(*at)
+        }
+        _ => None,
+    }
+}
+
+fn record_live_usage(inner: &Arc<Inner>, event: &AgentEvent) {
+    let AgentEvent::MessageUpsert { session_id, message } = event else {
+        return;
+    };
+    if message.role != vela_core::transcript::Role::Assistant {
+        return;
+    }
+    let Some(usage) = message.usage.as_ref() else {
+        return;
+    };
+    // Read the parent and the owning window before taking the ledger lock:
+    // never nest store inside it.
+    let Some(window) = usage_open_window_for(inner, session_id) else {
+        return;
+    };
+    let parent = usage_parent(inner, session_id);
+    let row = usage_row(session_id, parent, message, usage);
+    let mut ledger = inner.usage_ledger.lock().expect("usage ledger lock");
+    if row.session_id == window.session_id {
+        ledger.record_windowed(row, &window);
+    } else {
+        // A subagent session's message: the parent's drive window owns it.
+        // The child session does not get its own window, so scope the row to
+        // the parent's open bounds instead of requiring session equality.
+        let end = window.closed_at_ms.unwrap_or_else(now);
+        ledger.record_in_bounds(row, window.opened_at_ms, end);
+    }
+}
+
+/// Child sessions produced by a Vela-driven turn. Their rows are recorded under
+/// the child session id with `parent_session_id` pointing at the parent; they
+/// are folded into parent totals only by an explicit rollup.
+fn usage_descendants_in(sessions: &[SessionSummary], root: &str) -> Vec<(String, Option<String>)> {
+    let mut found: Vec<(String, Option<String>)> = Vec::new();
+    let mut frontier = vec![root.to_string()];
+    while let Some(parent) = frontier.pop() {
+        for session in sessions {
+            if session.parent_id.as_deref() != Some(parent.as_str()) {
+                continue;
+            }
+            if found.iter().any(|(id, _)| id == &session.id) {
+                continue;
+            }
+            found.push((session.id.clone(), Some(parent.clone())));
+            frontier.push(session.id.clone());
+        }
+    }
+    found
+}
+
+/// Descendants discovered when the window closes. The live store only knows
+/// child sessions the runtime already announced; a turn can create children
+/// that are missing from it (no `session.created` reached Vela). Refresh the
+/// inventory first so reconciliation sees them, merging rather than replacing
+/// so directory-scoped state and retired ids are not disturbed.
+async fn usage_descendants_at_close(
+    inner: &Arc<Inner>,
+    client: &ActiveRuntime,
+    root: &str,
+) -> Vec<(String, Option<String>)> {
+    let mut sessions = inner.read(|store| store.sessions.clone());
+    match client.list_sessions(None).await {
+        Ok(listed) => {
+            for session in listed {
+                match sessions
+                    .iter_mut()
+                    .find(|existing| existing.id == session.id)
+                {
+                    Some(existing) => {
+                        if existing.parent_id.is_none() {
+                            existing.parent_id = session.parent_id;
+                        }
+                    }
+                    None => sessions.push(session),
+                }
+            }
+        }
+        Err(error) => {
+            warn!(%error, "usage reconcile could not refresh the session inventory");
+        }
+    }
+    usage_descendants_in(&sessions, root)
+}
+
+/// Capture the first window's baseline from the runtime when Vela has not seen
+/// a cumulative snapshot yet. Runs on the Tokio runtime, never on GPUI; the
+/// window is already open, so rows recorded while this is in flight stay in
+/// the ledger and the baseline remains the conservative (possibly later)
+/// cumulative value.
+fn spawn_usage_baseline(
+    inner: &Arc<Inner>,
+    client: ActiveRuntime,
+    session_id: String,
+    captured_at_ms: i64,
+) {
+    let inner = inner.clone();
+    tokio::spawn(async move {
+        match client.session_usage(&session_id).await {
+            Ok(Some(usage)) => {
+                let mut ledger = inner.usage_ledger.lock().expect("usage ledger lock");
+                ledger.set_baseline(crate::usage_ledger::UsageSnapshot {
+                    session_id,
+                    received_at_ms: captured_at_ms,
+                    usage,
+                });
+            }
+            Ok(None) => {
+                debug!(session = %session_id, "runtime reported no baseline usage");
+            }
+            Err(error) => {
+                warn!(session = %session_id, %error, "usage baseline fetch failed");
+            }
+        }
+    });
+}
+
+fn spawn_usage_reconcile(
+    inner: &Arc<Inner>,
+    client: ActiveRuntime,
+    window: crate::usage_ledger::DriveWindow,
+) {
+    let inner = inner.clone();
+    tokio::spawn(async move {
+        reconcile_usage_window(&inner, &client, &window).await;
+    });
+}
+
+/// Re-read the closed window's session (and its descendants) once and upsert
+/// every assistant message that reports usage inside the window bounds. This is
+/// the recovery point for stream gaps and for messages whose live event raced
+/// the close; the `(session, message)` key keeps it idempotent.
+async fn reconcile_usage_window(
+    inner: &Arc<Inner>,
+    client: &ActiveRuntime,
+    window: &crate::usage_ledger::DriveWindow,
+) {
+    let end = window.closed_at_ms.unwrap_or_else(now);
+    let mut targets = vec![(window.session_id.clone(), usage_parent(inner, &window.session_id))];
+    targets.extend(usage_descendants_at_close(inner, client, &window.session_id).await);
+    for (session_id, parent) in targets {
+        let value = match client.load_messages(&session_id).await {
+            Ok(value) => value,
+            Err(error) => {
+                warn!(session = %session_id, %error, "usage reconcile could not re-read session");
+                continue;
+            }
+        };
+        let messages = value.as_array().cloned().unwrap_or_default();
+        let mut added = 0usize;
+        {
+            let mut ledger = inner.usage_ledger.lock().expect("usage ledger lock");
+            for raw in messages {
+                let Some(message) = vela_core::transcript::message_from_json(&raw) else {
+                    continue;
+                };
+                if message.role != vela_core::transcript::Role::Assistant {
+                    continue;
+                }
+                let Some(usage) = message.usage.as_ref() else {
+                    continue;
+                };
+                let row = usage_row(&session_id, parent.clone(), &message, usage);
+                if ledger.record_in_bounds(row, window.opened_at_ms, end) {
+                    added += 1;
+                }
+            }
+        }
+        if added > 0 {
+            debug!(session = %session_id, rows = added, "usage reconcile recovered missed messages");
+        }
+    }
+}
+
 fn seed_stream_session(
     inner: &Arc<Inner>, session: &str, seeded: &mut HashSet<String>,
     log: &mut vela_core::run_log::EventLog,
@@ -3250,6 +4372,15 @@ fn seed_stream_session(
 }
 
 impl Inner {
+    /// The persisted harness selection. Both startup and every harness change
+    /// read the runtime here rather than assuming OpenCode.
+    fn active_runtime(&self) -> RuntimeId {
+        self.settings
+            .read()
+            .expect("settings lock")
+            .active_runtime()
+    }
+
     fn read<R>(&self, read: impl FnOnce(&Store) -> R) -> R {
         let store = self.store.read().expect("store lock");
         read(&store)
@@ -3262,6 +4393,25 @@ impl Inner {
             .views
             .get(id)
             .cloned()
+    }
+
+    /// Boundary of the tangent currently open on `id`, if any. Settings are
+    /// authoritative so a warm/evicted view can never hold a stale copy.
+    fn tangent(&self, id: &str) -> Option<TangentBoundary> {
+        self.settings
+            .read()
+            .expect("settings lock")
+            .tangents
+            .get(id)
+            .cloned()
+    }
+
+    /// A boundary persisted before this process started. Live tangents are
+    /// excluded: their boundary must not be reverted just because the user
+    /// reopened the session.
+    fn stale_tangent(&self, id: &str) -> Option<TangentBoundary> {
+        self.tangent(id)
+            .filter(|boundary| boundary.started_at < self.started_at)
     }
 
     fn emit(&self, update: EngineUpdate) {
@@ -3459,7 +4609,137 @@ fn evict_views(inner: &Arc<Inner>) {
     }
 }
 
-fn spawn_open(inner: &Arc<Inner>, client: Client, session_id: String) {
+/// Warm navigation: a retained view is promoted and shown immediately. Network
+/// reconciliation happens in the background and never gates the first frame.
+fn open_session_now(
+    inner: &Arc<Inner>,
+    client: Option<ActiveRuntime>,
+    id: String,
+    reconcile: bool,
+) {
+    if let Some(view) = inner.read_view(&id) {
+        view.touch();
+        {
+            let mut store = inner.store.write().expect("store lock");
+            store.active_session = Some(id.clone());
+        }
+        inner.emit(EngineUpdate::Session(id.clone()));
+        // Recovery cleared a boundary the view may already have read into its
+        // transcript, so that caller forces a re-read instead of trusting the
+        // warm frame. Ordinary warm navigation stays network-free.
+        if reconcile && let Some(active) = client {
+            spawn_open(inner, active, id.clone());
+        }
+        if let Some(view) = inner.read_view(&id) {
+            register_sass_context(inner, &view.summary());
+        }
+        evict_views(inner);
+        return;
+    }
+    let warmed = inner.store.write().expect("store lock").warm.remove(&id);
+    let promoted = warmed.map(|entry| {
+        // Deriving a warm Markdown snapshot must not hold the global store.
+        let view = std::sync::Arc::new(SessionView::from_warm(entry));
+        inner.store.write().expect("store lock").insert_view(view.clone());
+        view
+    });
+    if promoted.is_none() {
+        let summary = inner.read(|store| {
+            store.sessions.iter().find(|item| item.id == id).cloned()
+        });
+        if let Some(summary) = summary {
+            let view = std::sync::Arc::new(SessionView::new(summary));
+            let mut store = inner.store.write().expect("store lock");
+            store.insert_view(view);
+        }
+    }
+    inner.emit(EngineUpdate::Session(id.clone()));
+    if let Some(active) = client {
+        spawn_open(inner, active, id.clone());
+    } else {
+        set_error(inner, &not_connected(inner));
+    }
+    if let Some(view) = inner.read_view(&id) {
+        register_sass_context(inner, &view.summary());
+    }
+    evict_views(inner);
+}
+
+/// Record or clear a tangent boundary and persist it through the same coalesced
+/// settings writer as the other session-keyed runtime state.
+fn store_tangent(inner: &Arc<Inner>, session_id: &str, boundary: Option<TangentBoundary>) {
+    let snapshot = {
+        let mut settings = inner.settings.write().expect("settings lock");
+        match boundary {
+            Some(boundary) => {
+                settings.tangents.insert(session_id.to_owned(), boundary);
+            }
+            None => {
+                settings.tangents.remove(session_id);
+            }
+        }
+        settings.clone()
+    };
+    inner.settings_writer.queue(snapshot);
+}
+
+/// Clear the boundary only if it is still the one the caller reverted. A newer
+/// Begin (which cannot replace an existing boundary, but may race a recovery)
+/// keeps its own anchor. Emits the transcript-filter change on success.
+fn clear_tangent(inner: &Arc<Inner>, session_id: &str, boundary_message_id: &str) {
+    let snapshot = {
+        let mut settings = inner.settings.write().expect("settings lock");
+        let matches = settings
+            .tangents
+            .get(session_id)
+            .is_some_and(|boundary| boundary.boundary_message_id == boundary_message_id);
+        if !matches {
+            return;
+        }
+        settings.tangents.remove(session_id);
+        settings.clone()
+    };
+    inner.settings_writer.queue(snapshot);
+    inner.emit(EngineUpdate::TangentChanged {
+        session_id: session_id.to_owned(),
+        boundary: None,
+    });
+}
+
+/// Revert an interrupted tangent before its session is read. Like `EndTangent`,
+/// this is stage + commit at the boundary with the boundary's file policy
+/// (`files: false` for tangents).
+fn spawn_tangent_recovery(inner: Arc<Inner>, client: ActiveRuntime, session_id: String) {
+    tokio::spawn(async move {
+        let Some(boundary) = inner.tangent(&session_id) else {
+            let _ = inner.commands.send(Command::TangentRecoveryFinished {
+                session_id,
+                boundary_message_id: None,
+                error: None,
+            });
+            return;
+        };
+        let error = async {
+            client
+                .stage_revert(&session_id, &boundary.boundary_message_id, boundary.files)
+                .await
+                .map_err(|error| error.to_string())?;
+            client
+                .commit_revert(&session_id)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        .await
+        .err();
+        let _ = inner.commands.send(Command::TangentRecoveryFinished {
+            session_id,
+            boundary_message_id: Some(boundary.boundary_message_id),
+            error,
+        });
+    });
+}
+
+fn spawn_open(inner: &Arc<Inner>, client: ActiveRuntime, session_id: String) {
     let generation = uuid::Uuid::new_v4();
     inner
         .session_loads
@@ -3491,7 +4771,7 @@ fn spawn_open(inner: &Arc<Inner>, client: Client, session_id: String) {
     });
 }
 
-fn spawn_open_directory(inner: &Arc<Inner>, client: Client, directory: String) {
+fn spawn_open_directory(inner: &Arc<Inner>, client: ActiveRuntime, directory: String) {
     let inner = inner.clone();
     tokio::spawn(async move {
         match client.create_session(&directory).await {
@@ -3611,7 +4891,7 @@ fn spawn_load_recovery(inner: &Arc<Inner>, session_id: String) {
 
 fn spawn_open_file_workspace(
     inner: &Arc<Inner>,
-    client: Client,
+    client: ActiveRuntime,
     file: String,
     reply: tokio::sync::oneshot::Sender<Result<crate::FileWorkspace, String>>,
 ) {
@@ -3661,7 +4941,7 @@ fn spawn_open_file_workspace(
     });
 }
 
-fn spawn_refresh_sessions(inner: &Arc<Inner>, client: Client) {
+fn spawn_refresh_sessions(inner: &Arc<Inner>, client: ActiveRuntime) {
     let inner = inner.clone();
     tokio::spawn(async move {
         match client.list_sessions(None).await {
@@ -3679,7 +4959,7 @@ fn spawn_refresh_sessions(inner: &Arc<Inner>, client: Client) {
     });
 }
 
-fn spawn_refresh_permissions(inner: &Arc<Inner>, client: Client) {
+fn spawn_refresh_permissions(inner: &Arc<Inner>, client: ActiveRuntime) {
     let inner = inner.clone();
     tokio::spawn(async move {
         match client.list_permissions(None).await {
@@ -3704,68 +4984,99 @@ fn spawn_refresh_permissions(inner: &Arc<Inner>, client: Client) {
     });
 }
 
-/// Keep re-resolving the shared registration until a healthy service returns.
-/// A stopped daemon may be restarted much later; the engine stays connected to
-/// the window and rehydrates when the new endpoint appears instead of giving up
-/// after one timeout.
-fn spawn_reconnect(inner: Arc<Inner>, attempt: u64, service_file: PathBuf) {
+/// Keep re-resolving the selected runtime's registration until a healthy
+/// service returns. A stopped daemon may be restarted much later; the engine
+/// stays connected to the window and rehydrates when the new endpoint appears
+/// instead of giving up after one timeout.
+fn spawn_reconnect(
+    inner: Arc<Inner>,
+    attempt: u64,
+    registry: RuntimeRegistry,
+    runtime: RuntimeId,
+    service_file: PathBuf,
+    cancel: CancellationToken,
+) {
     tokio::spawn(async move {
         loop {
-            if inner.cancel.is_cancelled() {
+            if inner.cancel.is_cancelled() || cancel.is_cancelled() {
                 return;
             }
-            if let Some(endpoint) = vela_opencode::service::discover_at(&service_file).await {
-                let result = Client::new(endpoint.clone())
-                    .map(|client| (client, endpoint, service_file.clone()))
-                    .map_err(|error| format!("Could not reconnect to OpenCode: {error}"));
+            if let Some(result) = registry.reconnect(runtime, &service_file).await {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let result = result
+                    .map(|connection| (connection, service_file.clone()))
+                    .map_err(|error| {
+                        format!("Could not reconnect to {}: {error}", runtime.label())
+                    });
                 let _ = inner
                     .commands
                     .send(Command::ReconnectFinished { attempt, result });
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
         }
     });
 }
 
-async fn connect_loop(
-    tx: mpsc::Sender<(Client, vela_opencode::Endpoint)>,
+/// Connect the selected runtime, retrying service startup failures. Results
+/// carry the selection `attempt` so a superseded harness can never install a
+/// late connection.
+fn spawn_connect(
+    registry: RuntimeRegistry,
+    runtime: RuntimeId,
+    service_file: PathBuf,
+    attempt: u64,
+    tx: mpsc::Sender<ConnectionAttempt>,
     cancel: CancellationToken,
-    service_file: Option<PathBuf>,
-    program: PathBuf,
 ) {
-    loop {
-        if cancel.is_cancelled() {
+    tokio::spawn(async move {
+        let Some(factory) = crate::runtime_registry::factory(runtime) else {
+            let _ = tx
+                .send(ConnectionAttempt {
+                    attempt,
+                    result: Err(RuntimeRegistry::unavailable_message(runtime)),
+                })
+                .await;
             return;
-        }
-        let connecting = async {
-            let file = service_file
-                .clone()
-                .unwrap_or_else(vela_opencode::service::service_file);
-            vela_opencode::service::connect_at_with_program(&file, &program).await
         };
-        let result = tokio::select! {
-            _ = cancel.cancelled() => return,
-            result = tokio::time::timeout(Duration::from_secs(70), connecting) => result,
-        };
-        match result {
-            Ok(Ok(connection)) => {
-                if tx.send(connection).await.is_ok() {
-                    return;
-                }
+        loop {
+            if cancel.is_cancelled() {
                 return;
             }
-            Ok(Err(error)) => warn!(%error, "OpenCode connection failed; retrying"),
-            Err(_) => warn!("OpenCode connection timed out; retrying"),
+            let result = tokio::select! {
+                _ = cancel.cancelled() => return,
+                result = registry.connect(runtime, &service_file) => result,
+            };
+            match result {
+                Ok(connection) => {
+                    let _ = tx.send(ConnectionAttempt{ attempt, result: Ok(connection) }).await;
+                    return;
+                }
+                // DSH owns its child: a spawn/auth failure is a terminal,
+                // user-visible disconnected state instead of an infinite retry.
+                Err(error) if !factory.retries_connect() => {
+                    let _ = tx.send(ConnectionAttempt { attempt, result: Err(error) }).await;
+                    return;
+                }
+                Err(error) if !cancel.is_cancelled() => {
+                    warn!(runtime = runtime.id(), %error, "runtime connection failed; retrying");
+                }
+                Err(_) => return,
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
         }
-        tokio::select! {
-            _ = cancel.cancelled() => return,
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-        }
-    }
+    });
 }
 
-fn spawn_inbox_refresh(inner: &Arc<Inner>, client: Client, session_id: String) {
+fn spawn_inbox_refresh(inner: &Arc<Inner>, client: ActiveRuntime, session_id: String) {
     let inner = inner.clone();
     tokio::spawn(async move {
         match client.list_inbox(&session_id).await {
@@ -3783,7 +5094,7 @@ fn spawn_inbox_refresh(inner: &Arc<Inner>, client: Client, session_id: String) {
     });
 }
 
-fn spawn_forms_refresh(inner: &Arc<Inner>, client: Client, session_id: String) {
+fn spawn_forms_refresh(inner: &Arc<Inner>, client: ActiveRuntime, session_id: String) {
     let directory = session_directory(inner, &session_id).and_then(|path| path.to_str().map(str::to_owned));
     let inner = inner.clone();
     tokio::spawn(async move {
@@ -4113,7 +5424,7 @@ fn finish_sass_lines(
     }
 }
 
-fn spawn_catalog(inner: &Arc<Inner>, client: Client, session_id: String) {
+fn spawn_catalog(inner: &Arc<Inner>, client: ActiveRuntime, session_id: String) {
     let inner = inner.clone();
     tokio::spawn(async move {
         let Some(directory) = inner
@@ -4181,7 +5492,7 @@ fn spawn_catalog(inner: &Arc<Inner>, client: Client, session_id: String) {
     });
 }
 
-fn spawn_global_catalog(inner: &Arc<Inner>, client: Client, directory: String) {
+fn spawn_global_catalog(inner: &Arc<Inner>, client: ActiveRuntime, directory: String) {
     let inner = inner.clone();
     tokio::spawn(async move {
         let (models, default_model, agents) = tokio::join!(
@@ -4420,6 +5731,15 @@ fn kill_all_terminals(inner: &Arc<Inner>) {
         for (_, session) in terminals.drain() {
             session.kill();
         }
+    }
+}
+
+/// Truthful disconnected error for command paths that raced the gate. It names
+/// the selected harness instead of always claiming OpenCode.
+fn not_connected(inner: &Inner) -> String {
+    match inner.active_runtime() {
+        RuntimeId::OpenCode => "OpenCode is not connected".to_owned(),
+        runtime => RuntimeRegistry::unavailable_message(runtime),
     }
 }
 

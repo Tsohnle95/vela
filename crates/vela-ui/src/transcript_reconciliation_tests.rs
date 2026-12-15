@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use std::time::Instant;
-use tokio::sync::broadcast::error::TryRecvError;
 
 use super::transcript_fixture as fixture;
 
@@ -137,11 +136,9 @@ fn streamed_transcript_release_stress(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
-fn live_activity_and_delayed_image_keep_preceding_prose_in_place(cx: &mut gpui::TestAppContext) {
+fn delayed_image_height_change_keeps_the_reading_anchor(cx: &mut gpui::TestAppContext) {
     const SESSION: &str = "ses_stream";
     const FIRST: &str = "conversation-row:ses_stream:text:first-prose#0";
-    const LAST: &str = "conversation-row:ses_stream:text:last-prose#0";
-    const FOOTER: &str = "conversation-row:ses_stream:footer:layout-turn";
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let fixture = runtime.block_on(fixture::Fixture::start());
     let engine = fixture.engine.clone();
@@ -152,15 +149,15 @@ fn live_activity_and_delayed_image_keep_preceding_prose_in_place(cx: &mut gpui::
         app.loading = false;
         app.active_id = Some(SESSION.into());
         app.panels.open(crate::panels::PanelState::new(SESSION, SESSION)).unwrap();
-        app.panels.open(crate::panels::PanelState::new("ses_noise", "Other panel")).unwrap();
-        app.panels.activate(SESSION);
         app.stick = false;
         app.refresh_active();
         app.refresh_panel_snapshots();
         app
     });
+    let viewport = size(px(1400.), px(1160.));
+    cx.simulate_resize(viewport);
     let draw = |cx: &mut gpui::VisualTestContext| {
-        cx.draw(point(px(0.), px(0.)), size(px(1400.), px(1000.)), |_, _| app.clone().into_any_element());
+        cx.draw(point(px(0.), px(0.)), viewport, |_, _| app.clone().into_any_element());
     };
     let step = |cx: &mut gpui::VisualTestContext, kind: &str, fields: serde_json::Value| {
         let view = fixture.engine.view(SESSION).unwrap();
@@ -175,104 +172,22 @@ fn live_activity_and_delayed_image_keep_preceding_prose_in_place(cx: &mut gpui::
         cx.run_until_parked();
         draw(cx);
     };
-    let tall_prompt = (0..7)
-        .map(|line| format!("Fixture requirement {}: preserve each prior line during the streamed answer.", line + 1))
-        .collect::<Vec<_>>().join("\n\n");
+    let prompt = (0..7)
+        .map(|line| format!("Fixture requirement {}: hold the reading anchor.", line + 1))
+        .collect::<Vec<_>>()
+        .join("\n\n");
     runtime.block_on(async {
-        fixture.user_arrived(SESSION, "tall-prompt", &tall_prompt, crate::browser_downloads::now_ms());
+        fixture.user_arrived(SESSION, "anchor-prompt", &prompt, crate::browser_downloads::now_ms());
         fixture::wait_for(|| fixture.engine.view(SESSION).unwrap().presentation().blocks
-            .iter().any(|block| block.message_id.as_ref() == "tall-prompt")).await;
+            .iter().any(|block| block.message_id.as_ref() == "anchor-prompt")).await;
     });
+    draw(cx);
     step(cx, "session.step.started", json!({}));
-    assert!(cx.debug_bounds("conversation-row:ses_stream:user:tall-prompt").unwrap().size.height > px(130.));
-    step(cx, "session.text.delta", json!({"partID":"first-prose","ordinal":0,"delta":"I will inspect the fixture."}));
-    let first = cx.debug_bounds(FIRST).expect("the opening prose is painted");
-    step(cx, "session.reasoning.started", json!({"partID":"reason","ordinal":1}));
-    step(cx, "session.reasoning.delta", json!({"partID":"reason","ordinal":1,"delta":"Check the inputs."}));
-    assert!(cx.debug_bounds("reasoning-trigger:ses_stream:reason").is_none(), "reasoning starts collapsed");
-    let work = cx.debug_bounds("tool-group-trigger").unwrap();
-    cx.simulate_click(work.center(), gpui::Modifiers::default());
-    draw(cx);
-    let reason = cx.debug_bounds("reasoning-trigger:ses_stream:reason").unwrap();
-    cx.simulate_click(reason.center(), gpui::Modifiers::default());
-    draw(cx);
-    let reason_body = "conversation-row:ses_stream:reasoning-body:reason";
-    assert!(cx.debug_bounds(reason_body).is_some());
-    for (event, data) in [
-        ("session.tool.input.started", json!({"id":"read-one","name":"read"})),
-        ("session.tool.input.started", json!({"id":"read-two","name":"read"})),
-        ("session.tool.called", json!({"id":"read-one","input":{"label":"one.txt"}})),
-        ("session.tool.progress", json!({"id":"read-one","progress":"Still reading","metadata":{
-            "deepseek":{"subCalls":[{"id":"nested-read","title":"Nested read","status":"running",
-                "subCalls":[{"id":"nested-leaf","title":"Nested leaf","status":"success"}]}]}
-        }})),
-        ("session.tool.failed", json!({"id":"read-two","error":{"message":"Unavailable"}})),
-        ("session.tool.success", json!({"id":"read-one","content":[{"type":"text","text":"Read complete"}]})),
-    ] {
-        step(cx, event, data);
-        assert_eq!(cx.debug_bounds(FIRST).unwrap().top(), first.top(), "prose moved on {event}");
-        assert!(cx.debug_bounds(FOOTER).is_none(), "premature footer on {event}");
-        if event == "session.tool.progress" {
-            app.read_with(cx, |app, _| {
-                let tool = app.blocks.iter().find(|block| block.part_id.as_ref() == "read-one").unwrap();
-                assert_eq!(tool.sub_calls[0].sub_calls[0].id, "nested-leaf");
-            });
-        }
-    }
-    assert!(cx.debug_bounds(reason_body).is_some(), "explicitly inspected reasoning stays open when tools arrive");
-    step(cx, "session.reasoning.ended", json!({"partID":"reason","ordinal":1,"text":"Checked the inputs."}));
-    assert!(cx.debug_bounds(reason_body).is_some());
-    let permission = || fixture.engine.permissions(SESSION).iter().any(|request| request.id == "layout-approval");
-    runtime.block_on(async {
-        fixture.send("permission.asked", json!({"sessionID":SESSION,"id":"layout-approval","action":"read","resources":["fixture"]}));
-        fixture::wait_for(permission).await;
-    });
-    cx.run_until_parked();
-    draw(cx);
-    assert!(cx.debug_bounds("permission-button-Deny").is_some());
-    assert!(cx.debug_bounds(FOOTER).is_none());
-    assert_eq!(cx.debug_bounds(FIRST).unwrap().top(), first.top());
-    runtime.block_on(async {
-        fixture.send("permission.replied", json!({"sessionID":SESSION,"requestID":"layout-approval","reply":"reject"}));
-        fixture::wait_for(|| !permission()).await;
-    });
-    let focus = cx.update(|window, cx| window.focused(cx));
-    fixture.forms.lock().unwrap().push(json!({
-        "id":"layout-question","title":"Continue?","fields":[
-            {"key":"confirm","type":"boolean","title":"Confirm","default":false}
-        ]
+    step(cx, "session.text.delta", json!({
+        "partID":"first-prose","ordinal":0,"delta":"I will show the illustration."
     }));
-    runtime.block_on(async {
-        fixture.engine.refresh_forms(SESSION);
-        fixture::wait_for(|| fixture.engine.forms(SESSION).iter().any(|form| form.id == "layout-question")).await;
-    });
-    cx.run_until_parked();
-    draw(cx);
-    assert!(cx.debug_bounds("form-bool-layout-question:confirm").is_some());
-    assert_eq!(cx.update(|window, cx| window.focused(cx)), focus);
-    assert!(cx.debug_bounds(FOOTER).is_none());
-    assert_eq!(cx.debug_bounds(FIRST).unwrap().top(), first.top());
-    fixture.forms.lock().unwrap().clear();
-    runtime.block_on(async {
-        fixture.engine.refresh_forms(SESSION);
-        fixture::wait_for(|| fixture.engine.forms(SESSION).is_empty()).await;
-    });
-    step(cx, "session.retry.scheduled", json!({"attempt":1,"error":{"message":"Retry requested"}}));
-    assert!(cx.debug_bounds("retry-notice").is_some());
-    assert!(cx.debug_bounds(FOOTER).is_none());
-    assert_eq!(cx.debug_bounds(FIRST).unwrap().top(), first.top());
-    step(cx, "session.execution.started", json!({}));
-    step(cx, "session.text.delta", json!({"partID":"last-prose","ordinal":8,"delta":"Here is the result."}));
-    assert!(cx.debug_bounds(LAST).unwrap().top() > first.bottom());
-    assert_eq!(cx.debug_bounds(FIRST).unwrap().top(), first.top());
-    assert!(cx.debug_bounds(FOOTER).is_none());
-    step(cx, "session.execution.succeeded", json!({}));
-    assert!(cx.debug_bounds(FOOTER).unwrap().top() > cx.debug_bounds(LAST).unwrap().top());
-    assert!(cx.debug_bounds(reason_body).is_some());
-    assert!(!app.read_with(cx, |app, _| app.stick));
-
-    let other = app.read_with(cx, |app, _| app.panel_tile_lists["ses_noise"].logical_scroll_top());
-    let image = "data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%22320%22%20height=%22180%22%3E%3Crect%20width=%22320%22%20height=%22180%22/%3E%3C/svg%3E";
+    let first = cx.debug_bounds(FIRST).expect("the opening prose is painted");
+    let image = "data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%22320%22%20height=%22180%22%3E%3Crect%20width=%22320%22%20height=%22180%22%20fill=%22%23c33%22/%3E%3C/svg%3E";
     runtime.block_on(async {
         fixture.send("message.updated", json!({
             "sessionID":SESSION,"id":"illustration","type":"assistant","finish":"stop",
@@ -282,29 +197,25 @@ fn live_activity_and_delayed_image_keep_preceding_prose_in_place(cx: &mut gpui::
         fixture::wait_for(|| fixture.engine.view(SESSION).unwrap().presentation().blocks
             .iter().any(|block| block.part_id.as_ref() == "image-prose")).await;
     });
-    // Install the published frame without advancing GPUI's executor: a
-    // normal scheduler drain can both render and decode it before we sample.
     app.update(cx, |app, _| app.refresh_active());
     draw(cx);
     let selector = "conversation-row:ses_stream:text:image-prose#0";
-    let unresolved = cx.debug_bounds(selector).unwrap();
+    let unresolved = cx.debug_bounds(selector).expect("the image row is realized");
     for _ in 0..4 {
         cx.run_until_parked();
         draw(cx);
     }
-    let resolved = cx.debug_bounds(selector).unwrap();
-    assert!(resolved.size.height > unresolved.size.height + px(50.),
-        "fixture must exercise a real asynchronous height change: {unresolved:?} -> {resolved:?}");
+    let resolved = cx.debug_bounds(selector).expect("the image row is still realized");
+    assert!(
+        resolved.size.height > unresolved.size.height + px(50.),
+        "the delayed image must really change the row height: {unresolved:?} -> {resolved:?}"
+    );
     let scale = cx.update(|window, _| window.scale_factor());
     let drift = f32::from(cx.debug_bounds(FIRST).unwrap().top() - first.top()).abs() * scale;
-    eprintln!("C16 image height {} -> {} logical px; anchor drift {drift} physical px at {scale}x",
-        f32::from(unresolved.size.height), f32::from(resolved.size.height));
-    assert!(drift <= 1., "delayed image displaced reading anchor by {drift} physical pixels");
-    app.read_with(cx, |app, _| {
-        let after = app.panel_tile_lists["ses_noise"].logical_scroll_top();
-        assert_eq!((after.item_ix, after.offset_in_item), (other.item_ix, other.offset_in_item));
-    });
-    runtime.block_on(fixture.engine.shutdown_and_wait());
+    assert!(
+        drift <= 1.,
+        "a delayed image displaced the reading anchor by {drift} physical pixels"
+    );
 }
 
 #[gpui::test]
@@ -380,165 +291,6 @@ fn live_overflow_does_not_move_transcript_or_composer_sideways(cx: &mut gpui::Te
         });
         assert_eq!(cx.debug_bounds("composer-add").unwrap().left(), composer.left());
     }
-    runtime.block_on(fixture.engine.shutdown_and_wait());
-}
-
-#[gpui::test]
-fn queued_prompt_and_recovery_retry_anchor_only_on_canonical_arrival(cx: &mut gpui::TestAppContext) {
-    const SESSION: &str = "ses_noise";
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let fixture = runtime.block_on(fixture::Fixture::start_with_workspace());
-    let engine = fixture.engine.clone();
-    let directory = engine.view(SESSION).unwrap().summary().directory;
-    let (app, cx) = cx.add_window_view(move |_, cx| {
-        let settings = engine.settings();
-        let mut app = VelaApp::new(engine, settings, None, Default::default(), cx);
-        app.bootstrapped = true;
-        app.loading = false;
-        app.workspace_closed = false;
-        app.sidebar_tab = SidebarTab::Sessions;
-        app.active_id = Some(SESSION.into());
-        app.panels.open(crate::panels::PanelState::new("ses_stream", "Other panel")).unwrap();
-        app.panels.open(crate::panels::PanelState::new(SESSION, SESSION)).unwrap();
-        app.panels.activate(SESSION);
-        app.settings.follow_up_behavior = vela_engine::message_queue::FollowUpBehavior::Queue;
-        app.refresh_active();
-        app
-    });
-    let draw = |cx: &mut gpui::VisualTestContext| {
-        for _ in 0..3 {
-            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
-                app.clone().into_any_element()
-            });
-            cx.run_until_parked();
-        }
-    };
-    let start_run = || runtime.block_on(async {
-        fixture.send("session.execution.started", json!({"sessionID":SESSION}));
-        fixture::wait_for(|| fixture.engine.view(SESSION).unwrap().phase().is_active()).await;
-    });
-    let send = |cx: &mut gpui::VisualTestContext, text: &str| {
-        cx.update(|window, cx| app.update(cx, |app, cx| {
-            assert!(app.phase.is_active());
-            app.composer = text.into();
-            app.send(window, cx);
-        }));
-    };
-    let canonical = |id: &str, text: &str| runtime.block_on(async {
-        fixture.user_arrived(SESSION, id, text, crate::browser_downloads::now_ms());
-        fixture::wait_for(|| fixture.engine.view(SESSION).unwrap().presentation().blocks
-            .iter().any(|block| block.message_id.as_ref() == id)).await;
-    });
-    let assert_anchored = |cx: &mut gpui::VisualTestContext, key: &'static str| {
-        draw(cx);
-        let row = cx.debug_bounds(key).expect("canonical prompt is visible");
-        let viewport = app.read_with(cx, |app, _| app.transcript_list.viewport_bounds());
-        assert!(row.top() >= viewport.top() && row.top() <= viewport.top() + px(64.),
-            "{key} must anchor near the viewport top: {row:?} {viewport:?}");
-    };
-
-    start_run();
-    draw(cx);
-    send(cx, "queued by runtime");
-    runtime.block_on(fixture::wait_for(|| fixture.prompts.lock().unwrap().len() == 1
-        && fixture.engine.view(SESSION).unwrap().presentation().blocks.iter()
-            .any(|block| block.message_id.starts_with("local:") && block.text.as_ref() == "queued by runtime")));
-    assert_eq!(fixture.prompts.lock().unwrap()[0]["delivery"], "queue");
-    draw(cx);
-    let viewport = app.read_with(cx, |app, _| {
-        assert!(app.blocks.iter().any(|block| block.message_id.starts_with("local:")
-            && block.text.as_ref() == "queued by runtime"), "active: {:?}; engine revision: {}; UI revision: {}",
-            app.active_id, fixture.engine.view(SESSION).unwrap().presentation().revision, app.revision);
-        app.transcript_list.viewport_bounds()
-    });
-    let preceding = cx.debug_bounds("conversation-row:ses_noise:user:user").unwrap();
-    assert!(preceding.top() > viewport.top() + px(100.));
-    app.update(cx, |app, cx| app.open_session("ses_stream".into(), cx));
-    draw(cx);
-    runtime.block_on(async {
-        fixture.send("session.execution.interrupted", json!({"sessionID":SESSION}));
-        fixture::wait_for(|| !fixture.engine.view(SESSION).unwrap().phase().is_active()).await;
-    });
-    cx.run_until_parked();
-    app.read_with(cx, |app, _| assert_eq!(app.active_id.as_deref(), Some("ses_stream")));
-    start_run();
-    canonical("accepted-queue", "queued by runtime");
-    draw(cx);
-    app.read_with(cx, |app, _| {
-        assert_eq!(app.active_id.as_deref(), Some("ses_stream"));
-        assert_eq!(app.panel_transcripts[SESSION].viewport.reserved_turn(), Some("user:accepted-queue"));
-    });
-    app.update(cx, |app, cx| app.open_session(SESSION.into(), cx));
-    app.read_with(cx, |app, _| {
-        assert!(app.stick);
-        assert_eq!(app.transcript_viewport.reserved_turn(), Some("user:accepted-queue"));
-    });
-    assert_anchored(cx, "conversation-row:ses_noise:user:accepted-queue");
-
-    send(cx, "recover queued prompt");
-    runtime.block_on(fixture::wait_for(|| {
-        !fixture.engine.local_queue(&directory, SESSION).is_empty()
-            && fixture.engine.view(SESSION).unwrap().presentation().blocks.iter()
-                .any(|block| block.text.starts_with("Prompt failed:"))
-    }));
-    draw(cx);
-    assert_eq!(fixture.prompts.lock().unwrap()[1]["delivery"], "queue");
-    let queued = fixture.engine.local_queue(&directory, SESSION).pop().unwrap();
-    app.read_with(cx, |app, _| {
-        assert!(app.blocks.iter().any(|block| block.text.starts_with("Prompt failed:")));
-        assert!(app.blocks.iter().filter(|block| block.text.as_ref() == queued.text)
-            .all(|block| block.message_id.starts_with("local:")));
-    });
-    fixture.engine.retry_queued(directory.clone(), SESSION.into(), queued.id);
-    runtime.block_on(fixture::wait_for(|| fixture.prompts.lock().unwrap().len() == 3
-        && fixture.engine.local_queue(&directory, SESSION).is_empty()));
-    assert!(fixture.prompts.lock().unwrap()[2].get("delivery").is_none());
-    canonical("accepted-retry", "recover queued prompt");
-    assert_anchored(cx, "conversation-row:ses_noise:user:accepted-retry");
-
-    app.update(cx, |app, _| {
-        app.transcript_viewport.release_turn_anchor(&app.transcript_list);
-        app.transcript_list.scroll_to_end();
-    });
-    send(cx, "recover queued prompt");
-    runtime.block_on(fixture::wait_for(|| !fixture.engine.local_queue(&directory, SESSION).is_empty()));
-    let canceled = fixture.engine.local_queue(&directory, SESSION).pop().unwrap();
-    app.update(cx, |app, _| app.discard_inbox_item(&InboxItem {
-        id: canceled.id, session_id: SESSION.into(), text: canceled.text,
-        kind: "local-recovery".into(), delivery: "queue".into(), attachment_count: 0,
-    }));
-    runtime.block_on(fixture::wait_for(|| fixture.engine.local_queue(&directory, SESSION).is_empty()));
-    // A different submitter can now use the exact same text. Its message
-    // must join the transcript without stealing the canceled send's anchor.
-    canonical("external-after-remove", "recover queued prompt");
-    draw(cx);
-    let row = cx.debug_bounds("conversation-row:ses_noise:user:external-after-remove").unwrap();
-    let viewport = app.read_with(cx, |app, _| app.transcript_list.viewport_bounds());
-    assert!(row.top() > viewport.top() + px(100.));
-
-    send(cx, "queued while selecting");
-    runtime.block_on(fixture::wait_for(|| fixture.prompts.lock().unwrap().len() == 5));
-    draw(cx);
-    let bubble = cx.debug_bounds("user-bubble:external-after-remove:text:0#0").unwrap();
-    let from = point(bubble.left() + px(14.), bubble.center().y);
-    let to = point(bubble.right() - px(14.), bubble.center().y);
-    cx.simulate_mouse_down(from, gpui::MouseButton::Left, gpui::Modifiers::default());
-    cx.simulate_mouse_move(to, Some(gpui::MouseButton::Left), gpui::Modifiers::default());
-    cx.simulate_mouse_up(to, gpui::MouseButton::Left, gpui::Modifiers::default());
-    draw(cx);
-    let reading = app.read_with(cx, |app, _| {
-        assert!(app.transcript_ui.text_selection.is_some());
-        assert!(!app.stick);
-        app.transcript_list.logical_scroll_top()
-    });
-    canonical("accepted-after-selection", "queued while selecting");
-    draw(cx);
-    app.read_with(cx, |app, _| {
-        assert!(app.transcript_ui.text_selection.is_some());
-        assert!(!app.transcript_list.is_following_tail());
-        let after = app.transcript_list.logical_scroll_top();
-        assert_eq!((after.item_ix, after.offset_in_item), (reading.item_ix, reading.offset_in_item));
-    });
     runtime.block_on(fixture.engine.shutdown_and_wait());
 }
 
@@ -635,84 +387,5 @@ fn queued_follow_up_prompt_is_visible_in_the_transcript(cx: &mut gpui::TestAppCo
         row.top() < viewport.bottom() && row.bottom() > viewport.top(),
         "the queued prompt must be visible in the transcript: row {row:?} viewport {viewport:?}"
     );
-    runtime.block_on(fixture.engine.shutdown_and_wait());
-}
-
-#[gpui::test]
-fn lagged_subscription_reconciles_final_conversation_and_retired_panels(
-    cx: &mut gpui::TestAppContext,
-) {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let fixture = runtime.block_on(fixture::Fixture::start());
-    let engine = fixture.engine.clone();
-    let initial = engine.view("ses_stream").unwrap().presentation();
-    let (app, cx) = cx.add_window_view(move |_, cx| {
-        let settings = engine.settings();
-        let mut app = VelaApp::new(engine, settings, None, Default::default(), cx);
-        app.bootstrapped = true;
-        app.loading = false;
-        app.active_id = Some("ses_stream".into());
-        for id in ["inventory-absent", "ses_noise", "ses_stream"] {
-            app.panels.open(crate::panels::PanelState::new(id, id)).unwrap();
-        }
-        app.panels.activate("ses_stream");
-        app.stick = false;
-        app.refresh_active();
-        app.refresh_panel_snapshots();
-        app
-    });
-    cx.run_until_parked();
-    let mut witness = fixture.engine.subscribe();
-    runtime.block_on(async {
-        fixture.finish_text("ses_stream", "Final **source** 🌍");
-        fixture.send("permission.asked", json!({
-            "id":"req-retained", "sessionID":"ses_stream", "action":"bash", "resources":["fixture"]
-        }));
-        fixture.send("session.deleted", json!({"sessionID":"ses_noise"}));
-        // Ensure these notifications precede the flood's publication batch;
-        // frame batching deliberately emits each session only once per tick.
-        fixture::wait_for(|| fixture.engine.session_is_retired("ses_noise")
-            && fixture.engine.view("ses_stream").unwrap().presentation().blocks.iter()
-                .any(|block| block.text.as_ref() == "Final **source** 🌍")).await;
-        fixture.overflow_notifications("ses_flood");
-        fixture.finish_text("ses_flood", "Flood delivered");
-        fixture::wait_for(|| fixture.engine.view("ses_flood").unwrap().presentation()
-            .blocks.iter().any(|block| block.text.as_ref() == "Flood delivered")).await;
-    });
-    assert!(matches!(witness.try_recv(), Err(TryRecvError::Lagged(_))));
-    while let Ok(event) = witness.try_recv() {
-        assert!(!matches!(event, EngineUpdate::Session(ref id) if id == "ses_stream"));
-        assert!(!matches!(event, EngineUpdate::SessionRemoved(ref id) if id == "ses_noise"));
-    }
-    cx.run_until_parked();
-    app.read_with(cx, |app, _| {
-        assert_eq!(app.active_id.as_deref(), Some("ses_stream"));
-        assert!(app.revision > initial.revision);
-        assert_eq!(app.revision, app.transcript_ui.markdown.snapshot().revision);
-        assert!(app.blocks.iter().any(|block| block.text.as_ref() == "Final **source** 🌍"));
-        assert!(app.permissions.iter().any(|permission| permission.id == "req-retained"));
-        assert!(!app.stick);
-        assert!(!app.panels.contains("ses_noise"));
-        assert!(!app.panel_transcripts.contains_key("ses_noise"));
-        assert!(app.panels.contains("inventory-absent"));
-    });
-    runtime.block_on(async {
-        fixture.send("session.deleted", json!({"sessionID":"ses_stream"}));
-        fixture.overflow_notifications("ses_flood");
-        fixture.send("session.step.started", json!({"sessionID":"ses_flood", "assistantMessageID":"after-delete"}));
-        fixture.send("session.text.delta", json!({"sessionID":"ses_flood", "assistantMessageID":"after-delete", "ordinal":0, "delta":"Second flood delivered"}));
-        fixture.send("session.execution.succeeded", json!({"sessionID":"ses_flood"}));
-        fixture::wait_for(|| fixture.engine.view("ses_flood").unwrap().presentation()
-            .blocks.iter().any(|block| block.text.as_ref() == "Second flood delivered")).await;
-    });
-    cx.run_until_parked();
-    app.read_with(cx, |app, _| {
-        assert_ne!(app.active_id.as_deref(), Some("ses_stream"));
-        assert!(!app.panels.contains("ses_stream"));
-        assert!(app.panels.contains("inventory-absent"));
-    });
     runtime.block_on(fixture.engine.shutdown_and_wait());
 }

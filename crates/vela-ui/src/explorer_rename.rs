@@ -182,23 +182,31 @@ impl VelaApp {
                     )
                 });
             } else {
-                let keys = self
+                let views = self
                     .editor_views
                     .keys()
-                    .filter(|key| {
-                        key.directory == request.workspace
-                            && remap(&key.rel, &request.rel, &new_rel) != key.rel
+                    .filter(|view| {
+                        view.document.directory == request.workspace
+                            && remap(&view.document.rel, &request.rel, &new_rel)
+                                != view.document.rel
                     })
                     .cloned()
                     .collect::<Vec<_>>();
-                for old in keys {
-                    let new = remap_key(old.clone(), &request.workspace, &request.rel, &new_rel);
+                for old in views {
+                    let new = remap_key(
+                        old.document.clone(),
+                        &request.workspace,
+                        &request.rel,
+                        &new_rel,
+                    );
                     if let Some(editor) = self.editor_views.remove(&old) {
                         editor.update(cx, |editor, cx| {
                             editor.key = new.clone();
                             cx.notify();
                         });
-                        self.editor_views.entry(new).or_insert(editor);
+                        self.editor_views
+                            .entry(EditorViewKey::new(old.group, new))
+                            .or_insert(editor);
                     }
                 }
                 self.close_after_save = std::mem::take(&mut self.close_after_save)
@@ -256,9 +264,8 @@ impl VelaApp {
                     &key,
                     snapshot.change.clone(),
                     snapshot.source_unchanged,
-                ) && let Some(editor) = self.editor_views.get(&key)
-                {
-                    editor.update(cx, |_, cx| cx.notify());
+                ) {
+                    self.notify_editor_views(&key, cx);
                 }
             }
         }

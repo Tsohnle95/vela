@@ -2,6 +2,10 @@
 //! panel; its terminal is independent from the terminal tray's tab set.
 use super::*;
 
+/// Source's `.icon-btn` inherits `--icon-size: 16px` for the agent header's
+/// `IconMoreHorizontal` menu glyph (`components/AgentPanel.tsx`).
+pub(super) const AGENT_HEADER_MENU_ICON_SIZE: f32 = 16.;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AgentPanelMode {
     Gui,
@@ -195,10 +199,8 @@ fn close_panel_detail(agent_mode: bool) -> &'static str {
     }
 }
 
-fn agent_session_choice_detail(is_visible: bool, tiled: bool, disabled: bool) -> &'static str {
-    if disabled {
-        "Agent panel limit reached"
-    } else if is_visible {
+fn agent_session_choice_detail(is_visible: bool, tiled: bool) -> &'static str {
+    if is_visible {
         if tiled {
             "In Agent Mode"
         } else {
@@ -298,7 +300,7 @@ impl VelaApp {
             .is_some_and(|panel| panel.session == session)
         {
             self.agent_panel_open = true;
-            self.restore_hidden_agent_anchor();
+            self.restore_hidden_agent_anchor(cx);
             if self.panels.contains(&session) {
                 self.panels.activate(&session);
                 self.active_id = Some(session);
@@ -307,11 +309,7 @@ impl VelaApp {
             return;
         }
         if self.agent_mode {
-            if self.panels.len() + usize::from(self.hidden_agent_anchor.is_some()) >= 8 {
-                return;
-            }
             self.show_session(session, false, cx);
-            self.panels.even_widths();
         } else {
             self.show_session(session, true, cx);
         }
@@ -388,7 +386,19 @@ impl VelaApp {
                         cx.stop_propagation();
                     }
                 }))
-                .child(crate::icons::inherited_glyph("more-horizontal", 18.)),
+                .child(
+                    div()
+                        .debug_selector({
+                            let selector = format!("agent-panel-options-glyph-{session}");
+                            move || selector.clone()
+                        })
+                        .flex_shrink_0()
+                        .size(px(AGENT_HEADER_MENU_ICON_SIZE))
+                        .child(crate::icons::inherited_glyph(
+                            "more-horizontal",
+                            AGENT_HEADER_MENU_ICON_SIZE,
+                        )),
+                ),
         );
         if open {
             let menu_selector = format!("agent-panel-options-menu-{session}");
@@ -437,8 +447,6 @@ impl VelaApp {
             let choices = self.agent_panel_session_choices();
             if !choices.is_empty() {
                 let agent_mode = self.agent_mode;
-                let limit_reached =
-                    self.panels.len() + usize::from(self.hidden_agent_anchor.is_some()) >= 8;
                 let mut visible = self
                     .panels
                     .entries()
@@ -467,8 +475,7 @@ impl VelaApp {
                 );
                 for (id, title, _directory) in choices {
                     let is_visible = visible.contains(&id);
-                    let disabled = limit_reached && !is_visible && agent_mode;
-                    let detail = agent_session_choice_detail(is_visible, agent_mode, disabled);
+                    let detail = agent_session_choice_detail(is_visible, agent_mode);
                     let row_id = format!("agent-panel-session-choice-{id}");
                     let debug_id = row_id.clone();
                     let choose = id.clone();
@@ -492,23 +499,18 @@ impl VelaApp {
                             .items_start()
                             .gap(px(1.))
                             .text_size(px(11.))
-                            .text_color(if disabled {
-                                theme.faint
-                            } else if is_visible {
+                            .text_color(if is_visible {
                                 theme.accent
                             } else {
                                 theme.text
                             })
-                            .when(disabled, |row| row.opacity(0.5))
-                            .when(!disabled, |row| {
-                                row.cursor_pointer()
-                                    .hover(|style| style.bg(theme.selected))
-                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                        cx.stop_propagation();
-                                        app.close_agent_panel_menu(cx);
-                                        app.choose_agent_panel_session(choose.clone(), cx);
-                                    }))
-                            })
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.selected))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                cx.stop_propagation();
+                                app.close_agent_panel_menu(cx);
+                                app.choose_agent_panel_session(choose.clone(), cx);
+                            }))
                             .child(
                                 div()
                                     .w_full()
@@ -519,7 +521,7 @@ impl VelaApp {
                             .child(
                                 div()
                                     .text_size(px(10.))
-                                    .text_color(if disabled { theme.faint } else { theme.dim })
+                                    .text_color(theme.dim)
                                     .child(detail),
                             ),
                     );
@@ -1176,16 +1178,12 @@ mod tests {
     #[test]
     fn agent_session_choice_details_match_source_wording() {
         assert_eq!(
-            agent_session_choice_detail(true, false, false),
+            agent_session_choice_detail(true, false),
             "Current coding workspace"
         );
-        assert_eq!(agent_session_choice_detail(true, true, false), "In Agent Mode");
-        assert_eq!(agent_session_choice_detail(false, false, false), "Switch workspace");
-        assert_eq!(agent_session_choice_detail(false, true, false), "Add to Agent Mode");
-        assert_eq!(
-            agent_session_choice_detail(false, true, true),
-            "Agent panel limit reached"
-        );
+        assert_eq!(agent_session_choice_detail(true, true), "In Agent Mode");
+        assert_eq!(agent_session_choice_detail(false, false), "Switch workspace");
+        assert_eq!(agent_session_choice_detail(false, true), "Add to Agent Mode");
     }
 
     #[test]

@@ -156,6 +156,7 @@ fn main() -> anyhow::Result<()> {
         data_dir: data_dir.clone(),
         service_file: None,
         opencode_binary: std::env::var_os("VELA_OPENCODE_BINARY").map(PathBuf::from),
+        dsh_binary: std::env::var_os("VELA_DSH_BINARY").map(PathBuf::from),
     };
     let engine = Engine::spawn(config, runtime.handle());
     vela_ui::startup::mark("engine_spawned");

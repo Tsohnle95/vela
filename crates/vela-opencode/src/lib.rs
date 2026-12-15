@@ -9,6 +9,7 @@ pub mod client;
 pub mod commands;
 pub mod forms;
 pub mod providers;
+pub mod runtime;
 pub mod service;
 pub mod stream;
 

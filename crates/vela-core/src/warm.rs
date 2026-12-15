@@ -266,6 +266,7 @@ mod tests {
             updated_at: 0,
             parent_id: None,
             agent: None,
+            runtime: crate::runtime::RuntimeId::OpenCode,
         };
         let mut transcript = Transcript::new();
         transcript.hydrate(vec![Message::text(format!("{id}-m"), Role::User, 1, text)]);

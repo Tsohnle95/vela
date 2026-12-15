@@ -121,9 +121,7 @@ impl VelaApp {
                 .update(cx, |toasts, cx| toasts.push(error.to_string(), true, cx)),
             Ok(keys) => {
                 for key in keys {
-                    if let Some(editor) = self.editor_views.get(&key) {
-                        editor.update(cx, |_, cx| cx.notify());
-                    }
+                    self.notify_editor_views(&key, cx);
                 }
             }
         }

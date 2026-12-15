@@ -19,6 +19,27 @@ fn toggle(keys: &mut BTreeSet<String>, key: String) {
     }
 }
 
+/// Provider headers show the integration's display name. OpenCode's catalog
+/// carries ids only, so a known brand is spelled out; other single-word ids get
+/// a leading capital, while slugs such as `opencode-go` stay untouched.
+fn provider_display_name(provider: &str) -> String {
+    match provider.to_ascii_lowercase().as_str() {
+        "deepseek" => return "DeepSeek".into(),
+        "openai" => return "OpenAI".into(),
+        "anthropic" => return "Anthropic".into(),
+        _ => {}
+    }
+    let mut characters = provider.chars();
+    match characters.next() {
+        Some(first)
+            if first.is_ascii_lowercase() && !provider.contains(['-', '_', ' ']) =>
+        {
+            first.to_ascii_uppercase().to_string() + characters.as_str()
+        }
+        _ => provider.to_owned(),
+    }
+}
+
 fn favorite_models(models: &[ModelInfo], settings: &Settings, query: &str) -> Vec<ModelInfo> {
     let mut favorites: Vec<_> = models
         .iter()
@@ -34,51 +55,79 @@ impl VelaApp {
     /// Source resets the model menu to its list view every time it opens and
     /// requests the catalog when the cached list is still empty.
     pub(super) fn open_model_picker(&mut self, cx: &mut Context<Self>) {
-        self.picker = Some(PickerKind::Model);
-        self.picker_anchors.pending = Some(PickerKind::Model);
-        self.model_menu_settings = false;
-        self.model_picker_scroll
-            .native_handle()
-            .set_offset(point(px(0.), px(0.)));
-        if self.models.is_empty() {
-            if let Some(session) = self.active_id.clone() {
-                self.engine.load_catalog(session);
-            } else {
-                let directory = std::env::current_dir()
-                    .ok()
-                    .map(|directory| directory.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if !directory.is_empty() {
-                    self.engine.load_catalog_for_directory(directory);
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    pub(super) fn toggle_model_picker(&mut self, cx: &mut Context<Self>) {
-        if self.picker == Some(PickerKind::Model) {
-            self.picker = None;
-            cx.notify();
-        } else {
-            self.open_model_picker(cx);
-        }
+        self.open_model_page(cx);
     }
 
     /// Source refreshes the agent catalog when its menu opens empty.
     pub(super) fn toggle_agent_picker(&mut self, cx: &mut Context<Self>) {
         if self.picker == Some(PickerKind::Agent) {
             self.picker = None;
+            self.picker_cursor = None;
+            self.picker_anchors.pending = Some(PickerKind::Agent);
             cx.notify();
             return;
         }
         self.picker = Some(PickerKind::Agent);
+        self.picker_origin = PickerKind::Agent;
+        self.picker_cursor = None;
+        self.picker_focus_search = false;
+        self.picker_anchors.pending = Some(PickerKind::Agent);
         if self.agents.is_empty()
             && let Some(session) = self.active_id.clone()
         {
             self.engine.load_catalog(session);
         }
         cx.notify();
+    }
+
+    /// Models the model page lists, in display order. The keyboard cursor and
+    /// the rendering share this order so a row index is unambiguous.
+    pub(super) fn model_page_rows(&self) -> Vec<ModelInfo> {
+        let (favorites, groups) = self.model_page_catalog();
+        let mut rows = Vec::new();
+        if !self.model_collapsed.contains("favorites") {
+            rows.extend(favorites);
+        }
+        for (provider, models) in groups {
+            if self.model_collapsed.contains(&provider) {
+                continue;
+            }
+            rows.extend(models);
+        }
+        rows
+    }
+
+    /// Filtered, sorted model page content: the favorites group and the
+    /// provider groups, before collapse state is applied.
+    fn model_page_catalog(&self) -> (Vec<ModelInfo>, Vec<(String, Vec<ModelInfo>)>) {
+        let query = self.model_search.trim().to_lowercase();
+        let settings = self.model_menu_settings;
+        let mut models: Vec<_> = self
+            .models
+            .iter()
+            .filter(|model| composer::model_matches(model, &query))
+            .cloned()
+            .collect();
+        models.sort_by_key(|model| (model.provider_id.to_lowercase(), model.name.to_lowercase()));
+        let favorites = if settings {
+            Vec::new()
+        } else {
+            favorite_models(&models, &self.settings, &query)
+        };
+        let mut groups: Vec<(String, Vec<ModelInfo>)> = Vec::new();
+        for model in models.into_iter().filter(|model| {
+            settings || visible(model, self.selected_model.as_ref(), &self.settings)
+        }) {
+            if let Some((_, items)) = groups
+                .last_mut()
+                .filter(|(provider, _)| provider == &model.provider_id)
+            {
+                items.push(model);
+            } else {
+                groups.push((model.provider_id.clone(), vec![model]));
+            }
+        }
+        (favorites, groups)
     }
 
     pub(super) fn cycle_favorite_model(&mut self, cx: &mut Context<Self>) {
@@ -118,6 +167,7 @@ impl VelaApp {
         &self,
         model: ModelInfo,
         favorite_row: bool,
+        cursor: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::default();
@@ -139,6 +189,11 @@ impl VelaApp {
         let toggle_key = key.clone();
         let row_selector = format!("model-row-{key}");
         let favorite_selector = format!("favorite-{key}");
+        // The keyboard cursor's row paints a measurement overlay so the scroll
+        // handle can reveal it, mirroring `FocusReveal` for focused controls.
+        let reveal = cursor && self.picker_reveal_cursor;
+        let reveal_scroll = self.model_picker_scroll.clone();
+        let measured = cx.weak_entity();
         let row = div()
             .id(SharedString::from(format!(
                 "model-{}-{key}",
@@ -159,12 +214,18 @@ impl VelaApp {
             .mb(px(1.))
             .px(px(8.))
             .rounded(px(8.))
+            .border_1()
+            .border_color(if cursor {
+                theme.border_strong
+            } else {
+                theme::rgba(0, 0, 0, 0.)
+            })
             .flex()
             .items_center()
             .gap(px(8.))
             .text_size(px(13.))
             .line_height(px(16.))
-            .bg(if selected && !settings {
+            .bg(if cursor || (selected && !settings) {
                 theme.selected
             } else {
                 theme::rgba(0, 0, 0, 0.)
@@ -179,9 +240,26 @@ impl VelaApp {
                     app.persist_preferences(cx);
                     cx.notify();
                 } else {
-                    app.choose_model(selection.clone(), cx);
+                    app.choose_model_from_picker(selection.clone(), cx);
                 }
             }))
+            .when(reveal, |row| {
+                row.child(
+                    gpui::canvas(
+                        move |bounds, _, cx| {
+                            let _ = measured.update(cx, |app, _| {
+                                if app.picker_reveal_cursor {
+                                    app.picker_reveal_cursor = false;
+                                    reveal_scroll.reveal(bounds);
+                                }
+                            });
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+            })
             .when(settings, |row| {
                 row.child(
                     div()
@@ -267,7 +345,7 @@ impl VelaApp {
         let label = if favorites {
             "Favorites".to_owned()
         } else {
-            provider.clone()
+            provider_display_name(&provider)
         };
         let group = provider.clone();
         let collapse_selector = format!("collapse-models-{provider}");
@@ -305,6 +383,7 @@ impl VelaApp {
                         if !app.model_collapsed.remove(&group) {
                             app.model_collapsed.insert(group.clone());
                         }
+                        app.picker_cursor = None;
                         cx.notify();
                     }))
                     .child(
@@ -325,10 +404,7 @@ impl VelaApp {
                         div()
                             .text_size(px(10.))
                             .font_weight(FontWeight::BOLD)
-                            .child(crate::typography::TrackedText::new(
-                                label.to_uppercase(),
-                                px(0.6),
-                            )),
+                            .child(crate::typography::TrackedText::new(label, px(0.6))),
                     ),
             )
             .when(self.model_menu_settings && !favorites, |row| {
@@ -372,34 +448,27 @@ impl VelaApp {
 
     pub(super) fn render_model_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::default();
-        let query = self.model_search.trim().to_lowercase();
-        let mut models: Vec<_> = self
-            .models
-            .iter()
-            .filter(|m| composer::model_matches(m, &query))
-            .cloned()
-            .collect();
-        models.sort_by_key(|m| (m.provider_id.to_lowercase(), m.name.to_lowercase()));
-        let favorites: Vec<_> = if self.model_menu_settings {
-            Vec::new()
-        } else {
-            favorite_models(&models, &self.settings, &query)
-        };
-        let mut groups: Vec<(String, Vec<ModelInfo>)> = Vec::new();
-        for model in models.into_iter().filter(|m| {
-            self.model_menu_settings || visible(m, self.selected_model.as_ref(), &self.settings)
-        }) {
-            if let Some((_, items)) = groups.last_mut().filter(|(p, _)| p == &model.provider_id) {
-                items.push(model);
-            } else {
-                groups.push((model.provider_id.clone(), vec![model]));
-            }
-        }
         let settings = self.model_menu_settings;
-        let bottom = self
+        let width = self
             .composer_bounds
-            .map(|b| f32::from(b.size.height) + 8.)
-            .unwrap_or(100.);
+            .map(|bounds| (bounds.size.width - px(24.)).clamp(px(0.), px(310.)))
+            .unwrap_or(px(310.));
+        let (favorites, groups) = self.model_page_catalog();
+        let search = div()
+            .id("model-search")
+            .debug_selector(|| "model-search".into())
+            .h(px(28.))
+            .flex_1()
+            .min_w_0()
+            .px(px(8.))
+            .border_1()
+            .border_color(theme.border)
+            .rounded(px(6.))
+            .bg(theme.inset)
+            .flex()
+            .items_center()
+            .text_size(px(11.5))
+            .child(self.model_search_input.clone());
         let menu = div()
             .id("model-picker-menu")
             .debug_selector(|| "model-picker-menu".into())
@@ -410,13 +479,7 @@ impl VelaApp {
             } else {
                 "Model selection"
             })
-            .absolute()
-            .right(px(22.))
-            .bottom(px(bottom.max(0.)))
-            .w(self
-                .composer_bounds
-                .map(|b| (b.size.width - px(24.)).clamp(px(0.), px(310.)))
-                .unwrap_or(px(310.)))
+            .w(width)
             .max_h(px(340.))
             .p(px(6.))
             .rounded(px(14.))
@@ -426,26 +489,22 @@ impl VelaApp {
             .shadow(theme.medium_shadow())
             .flex()
             .flex_col()
-            .overflow_y_scroll()
             .on_key_down(cx.listener(|app, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
-                    app.picker = None;
-                    app.picker_anchors.pending = Some(PickerKind::Model);
+                    app.picker_escape(cx);
                     cx.stop_propagation();
-                    cx.notify();
                 }
             }))
             .on_mouse_down_out(
                 cx.listener(|app, event: &gpui::MouseDownEvent, window, cx| {
                     if !app
                         .composer_bounds
-                        .is_some_and(|b| b.contains(&event.position))
+                        .is_some_and(|bounds| bounds.contains(&event.position))
                     {
                         if app.picker_anchors.scope.contains_focused(window, cx) {
                             window.focus(&app.picker_anchors.handle(PickerKind::Model), cx);
                         }
-                        app.picker = None;
-                        cx.notify();
+                        app.dismiss_picker(cx);
                     }
                 }),
             )
@@ -453,24 +512,9 @@ impl VelaApp {
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .px(px(4.))
-                    .pt(px(2.))
-                    .pb(px(7.))
-                    .mb(px(2.))
-                    .child(
-                        div()
-                            .px(px(4.))
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.dim)
-                            .child(if settings {
-                                "Model settings"
-                            } else {
-                                "Select model"
-                            }),
-                    )
+                    .gap(px(4.))
+                    .mb(px(4.))
+                    .child(search)
                     .child(
                         div()
                             .id("model-menu-settings")
@@ -493,9 +537,10 @@ impl VelaApp {
                             .text_size(px(16.))
                             .text_color(theme.dim)
                             .cursor_pointer()
-                            .hover(|s| s.bg(theme.selected).text_color(theme.text))
+                            .hover(|style| style.bg(theme.selected).text_color(theme.text))
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.model_menu_settings = !app.model_menu_settings;
+                                app.picker_cursor = None;
                                 app.model_picker_scroll
                                     .native_handle()
                                     .set_offset(point(px(0.), px(0.)));
@@ -504,124 +549,22 @@ impl VelaApp {
                             }))
                             .child(icon(if settings { "ea9b" } else { "eb51" })),
                     ),
-            )
-            .child(
-                div()
-                    .id("model-search")
-                    .debug_selector(|| "model-search".into())
-                    .h(px(28.))
-                    .flex_shrink_0()
-                    .mb(px(4.))
-                    .px(px(8.))
-                    .border_1()
-                    .border_color(theme.border)
-                    .rounded(px(6.))
-                    .bg(theme.inset)
-                    .flex()
-                    .items_center()
-                    .text_size(px(11.5))
-                    .child(self.model_search_input.clone()),
-            )
-            .when_some(
-                self.selected_model
-                    .as_ref()
-                    .filter(|m| !settings && !m.variants.is_empty())
-                    .map(|m| composer::variant_label(m.variant.as_deref())),
-                |root, label| {
-                    root.child(
-                        div()
-                            .id("model-menu-strength")
-                            .debug_selector(|| "model-menu-strength".into())
-                            .role(gpui::Role::Button)
-                            .aria_label("Change response strength")
-                            .focusable()
-                            .tab_stop(true)
-                            .h(px(25.))
-                            .flex_shrink_0()
-                            .px(px(8.))
-                            .rounded(px(6.))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .text_size(px(12.5))
-                            .text_color(theme.dim)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.selected).text_color(theme.text))
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.picker = Some(PickerKind::Strength);
-                                app.picker_anchors.pending = Some(PickerKind::Strength);
-                                window.focus(&app.picker_anchors.scope, cx);
-                                cx.notify();
-                            }))
-                            .child(div().w(px(16.)).flex_shrink_0())
-                            .child("Response strength")
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(theme.faint)
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .font_family("codicon")
-                                    .text_size(px(16.))
-                                    .child(icon("eab6")),
-                            ),
-                    )
-                },
             );
         let no_results = favorites.is_empty() && groups.is_empty();
-        let mut content = menu;
+        // The search field stays pinned; only the grouped list scrolls. The
+        // list must fill the bounded viewport above it: an auto-height list
+        // sizes to its rows, so `overflow_y_scroll` never has a scroll range
+        // and the rows paint past the card's rounded bottom.
+        let mut list = div()
+            .id("model-picker-list")
+            .debug_selector(|| "model-picker-list".into())
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll();
         let mut first = true;
-        if !settings
-            && let Some(default) = self.default_model.clone()
-        {
-            let choice = default.clone();
-            content = content.child(
-                div()
-                    .id("model-default-row")
-                    .debug_selector(|| "model-default-row".into())
-                    .role(gpui::Role::Button)
-                    .aria_label("Default")
-                    .focusable()
-                    .tab_stop(true)
-                    .min_h(px(44.))
-                    .mb(px(2.))
-                    .px(px(8.))
-                    .py(px(5.))
-                    .rounded(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme.selected))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.choose_model(choice.clone(), cx);
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(theme.text)
-                                    .child("Default"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(theme.dim)
-                                    .child("Recommended set of models"),
-                            ),
-                    ),
-            );
-            first = false;
-        }
+        let mut row = 0usize;
         if !favorites.is_empty() {
             let mut group = div()
                 .flex()
@@ -632,39 +575,39 @@ impl VelaApp {
                 .child(self.model_group_heading("favorites".into(), true, cx));
             if !self.model_collapsed.contains("favorites") {
                 for model in favorites {
-                    group = group.child(self.model_option(model, true, cx));
+                    let cursor = self.picker_cursor == Some(row);
+                    row += 1;
+                    group = group.child(self.model_option(model, true, cursor, cx));
                 }
             }
-            content = content.child(group);
+            list = list.child(group);
             first = false;
         }
-        let flat_single_provider = !settings && groups.len() == 1;
+        // Every provider keeps its heading so it can collapse and reveal its
+        // visibility control. A single-provider catalog previously dropped the
+        // heading, which left the user with no provider drop-down at all.
         for (provider, models) in groups {
-            if flat_single_provider {
-                for model in models {
-                    content = content.child(self.model_option(model, false, cx));
-                }
-                continue;
-            }
             let mut group = div()
                 .flex()
                 .flex_col()
                 .flex_shrink_0()
                 .mb(px(4.))
-                .when(!first, |g| {
-                    g.border_t_1().border_color(theme.border).pt(px(4.))
+                .when(!first, |group| {
+                    group.border_t_1().border_color(theme.border).pt(px(4.))
                 })
                 .child(self.model_group_heading(provider.clone(), false, cx));
             first = false;
             if !self.model_collapsed.contains(&provider) {
                 for model in models {
-                    group = group.child(self.model_option(model, false, cx));
+                    let cursor = self.picker_cursor == Some(row);
+                    row += 1;
+                    group = group.child(self.model_option(model, false, cursor, cx));
                 }
             }
-            content = content.child(group);
+            list = list.child(group);
         }
         if no_results {
-            content = content.child(
+            list = list.child(
                 div()
                     .py(px(10.))
                     .px(px(8.))
@@ -674,19 +617,475 @@ impl VelaApp {
                     .child("No models found."),
             );
         }
-        crate::scroll::AutoScroll::new(self.model_picker_scroll.clone(), move |scroll, gutter| {
-            content
-                .track_scroll(&scroll)
-                .scrollbar_width(gutter)
-                .into_any_element()
-        })
-        .into_any_element()
+        let scroll = crate::scroll::AutoScroll::new(
+            self.model_picker_scroll.clone(),
+            move |scroll, gutter| {
+                list.track_scroll(&scroll)
+                    .scrollbar_width(gutter)
+                    .into_any_element()
+            },
+        );
+        // The viewport is the menu's flex child and the list's flex parent:
+        // both links need `min_h_0`, otherwise the list's row content sets the
+        // minimum and neither the card cap nor the scroll range constrains it.
+        let menu = menu.child(
+            div()
+                .debug_selector(|| "model-picker-viewport".into())
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(scroll),
+        );
+        self.mount_picker(menu, width)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn picker_viewport() -> gpui::Size<Pixels> {
+        size(px(1200.), px(800.))
+    }
+
+    fn picker_model(provider: &str, index: usize) -> ModelInfo {
+        ModelInfo {
+            id: format!("model-{index}"),
+            name: format!("{provider} model {index:02}"),
+            provider_id: provider.into(),
+            context_limit: None,
+            variant: None,
+            variants: Vec::new(),
+        }
+    }
+
+    fn picker_models(providers: &[&str], per_provider: usize) -> Vec<ModelInfo> {
+        let mut models = Vec::new();
+        for provider in providers {
+            for index in 0..per_provider {
+                models.push(picker_model(provider, index));
+            }
+        }
+        models
+    }
+
+    fn picker_row_selector(provider: &str, index: usize) -> String {
+        format!("model-row-{provider}::model-{index}")
+    }
+
+    /// Open the model page over a catalog large enough to overflow the 340px
+    /// card, with a composer wide enough for the page's full 310px width.
+    fn model_picker_layout_app<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        runtime: &tokio::runtime::Runtime,
+        providers: &[&str],
+        per_provider: usize,
+    ) -> (
+        Engine,
+        gpui::Entity<VelaApp>,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
+        let settings = engine.settings();
+        let pending = Rc::new(RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(picker_viewport());
+        app.update(cx, |app, _| {
+            app.bootstrapped = true;
+            app.active_id = Some("ses_model_picker_layout".into());
+            // A draft keeps the choice local instead of waiting for an engine echo.
+            app.draft_workspace = Some("ses_model_picker_layout".into());
+            app.loading = false;
+            app.workspace_closed = false;
+            app.models = picker_models(providers, per_provider);
+            app.selected_model = app.models.first().cloned();
+            app.model_menu_settings = false;
+            app.model_search.clear();
+        });
+        (engine, app, cx)
+    }
+
+    /// Let the shell measure the composer card first, then open the model page
+    /// exactly like the toolbar does. Opening it before the first shell frame
+    /// leaves the anchored page's hitboxes a frame behind its painted bounds.
+    fn open_rendered_picker(app: &gpui::Entity<VelaApp>, cx: &mut gpui::VisualTestContext) {
+        draw_picker(app, cx);
+        app.update(cx, |app, cx| {
+            app.picker = Some(PickerKind::Model);
+            app.model_search.clear();
+            app.model_menu_settings = false;
+            app.picker_cursor = None;
+            app.model_picker_scroll
+                .native_handle()
+                .set_offset(point(px(0.), px(0.)));
+            cx.notify();
+        });
+        draw_picker(app, cx);
+    }
+
+    /// Redraw through the app's own root view. `VisualTestContext::draw`
+    /// paints a standalone element into the next frame without swapping it;
+    /// the test harness's subsequent flush draw would then register every
+    /// listener twice (a wheel tick would apply twice). Notifying the entity
+    /// draws the same root exactly once, with current anchor geometry.
+    fn draw_picker(app: &gpui::Entity<VelaApp>, cx: &mut gpui::VisualTestContext) {
+        app.update(cx, |_, cx| cx.notify());
+    }
+
+    fn wheel(cx: &mut gpui::VisualTestContext, position: gpui::Point<Pixels>, delta_y: f32) {
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(delta_y))),
+            ..Default::default()
+        });
+    }
+
+    /// Bounds of a model row. `debug_bounds` takes a `'static` selector, so the
+    /// test-only name is leaked; the cardinality is a handful of strings.
+    fn row_bounds(
+        cx: &mut gpui::VisualTestContext,
+        provider: &str,
+        index: usize,
+    ) -> Bounds<Pixels> {
+        let selector: &'static str =
+            Box::leak(picker_row_selector(provider, index).into_boxed_str());
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("model row {provider}::{index} should be rendered"))
+    }
+
+    fn provider_control_bounds(cx: &mut gpui::VisualTestContext, provider: &str) -> Bounds<Pixels> {
+        let selector: &'static str =
+            Box::leak(format!("visibility-provider-{provider}").into_boxed_str());
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("provider visibility row {provider} should be rendered"))
+    }
+
+    fn scroll_geometry(
+        app: &gpui::Entity<VelaApp>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> (Pixels, Pixels, Bounds<Pixels>) {
+        app.read_with(cx, |app, _| {
+            let handle = app.model_picker_scroll.native_handle();
+            (handle.max_offset().y, handle.offset().y, handle.bounds())
+        })
+    }
+
+    /// The card cap and the scroll viewport are the two geometry invariants
+    /// that make painted rows stop at the rounded container: a 340px card and
+    /// a list whose bounds live inside it.
+    fn assert_picker_card_bounded(
+        app: &gpui::Entity<VelaApp>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> (Bounds<Pixels>, Bounds<Pixels>) {
+        let menu = cx
+            .debug_bounds("model-picker-menu")
+            .expect("the model card is rendered");
+        let list = cx
+            .debug_bounds("model-picker-list")
+            .expect("the scrolling list is rendered");
+        assert!(
+            menu.size.height <= px(340.5),
+            "the model card must respect its 340px cap, got {}",
+            menu.size.height
+        );
+        assert!(
+            list.top() >= menu.top() && list.bottom() <= menu.bottom() + px(0.5),
+            "the scroll viewport {list:?} must be vertically inside the card {menu:?}"
+        );
+        assert!(
+            list.left() >= menu.left() && list.right() <= menu.right() + px(0.5),
+            "the scroll viewport {list:?} must be horizontally inside the card {menu:?}"
+        );
+        assert!(
+            list.size.height > px(0.),
+            "the scroll viewport needs a definite height, got {}",
+            list.size.height
+        );
+        let (max, _, handle_bounds) = scroll_geometry(app, cx);
+        assert!(
+            max > px(0.),
+            "an overflowing catalog must have a positive scroll maximum"
+        );
+        assert!(
+            (handle_bounds.size.height - list.size.height).abs() <= px(0.5),
+            "the scroll handle must track the bounded viewport {} vs {list:?}",
+            handle_bounds.size
+        );
+        (menu, list)
+    }
+
+    /// Wheel over the card, then clamp the offset to the measured maximum by
+    /// scrolling well past it. The native list clamps on the next prepaint.
+    fn scroll_to_bottom(
+        app: &gpui::Entity<VelaApp>,
+        cx: &mut gpui::VisualTestContext,
+        list: Bounds<Pixels>,
+    ) -> (Pixels, Pixels) {
+        wheel(cx, list.center(), -10000.);
+        draw_picker(app, cx);
+        let (max, offset, _) = scroll_geometry(app, cx);
+        assert!(
+            offset < px(0.),
+            "the wheel must move the model list, offset stayed {offset}"
+        );
+        assert!(
+            (offset + max).abs() <= px(0.5),
+            "a full wheel clamp must land on the scroll maximum, offset {offset}, max {max}"
+        );
+        (max, offset)
+    }
+
+    #[gpui::test]
+    fn model_picker_list_scrolls_inside_the_card(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (engine, app, cx) = model_picker_layout_app(cx, &runtime, &["opencode"], 14);
+        open_rendered_picker(&app, cx);
+        let (menu, list) = assert_picker_card_bounded(&app, cx);
+        assert!(
+            cx.debug_bounds("collapse-models-opencode").is_some(),
+            "a single-provider catalog must still show its provider dropdown"
+        );
+        let search_before = cx.debug_bounds("model-search").expect("search row");
+        let (_, offset, _) = scroll_geometry(&app, cx);
+        assert_eq!(offset, px(0.), "opening the page resets the list offset");
+
+        scroll_to_bottom(&app, cx, list);
+        let menu_after = cx
+            .debug_bounds("model-picker-menu")
+            .expect("the card survives the wheel");
+        assert_eq!(
+            menu_after.size, menu.size,
+            "scrolling must not resize the card"
+        );
+        let search_after = cx.debug_bounds("model-search").expect("search row");
+        assert_eq!(
+            search_after.origin, search_before.origin,
+            "the search row stays pinned while the list scrolls"
+        );
+
+        // At the clamped bottom no row may extend past the rounded bottom; the
+        // last row must be fully visible inside the bounded list.
+        let last = row_bounds(cx, "opencode", 13);
+        assert!(
+            last.top() >= list.top() && last.bottom() <= list.bottom() + px(0.5),
+            "the last model {last:?} should be visible inside the list {list:?}"
+        );
+        for index in 0..14 {
+            let row = row_bounds(cx, "opencode", index);
+            assert!(
+                row.bottom() <= menu.bottom() + px(0.5),
+                "row {index} paints below the card bottom: {row:?} vs {menu:?}"
+            );
+            assert!(
+                row.left() >= menu.left() && row.right() <= menu.right() + px(0.5),
+                "row {index} paints outside the card's horizontal bounds: {row:?}"
+            );
+        }
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn provider_headings_collapse_expand_and_clamp_the_scroll(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (engine, app, cx) = model_picker_layout_app(cx, &runtime, &["alpha", "beta"], 8);
+        open_rendered_picker(&app, cx);
+        let (_, list) = assert_picker_card_bounded(&app, cx);
+        for heading in ["collapse-models-alpha", "collapse-models-beta"] {
+            assert!(
+                cx.debug_bounds(heading).is_some(),
+                "every provider keeps its collapsible heading ({heading})"
+            );
+        }
+        assert_eq!(
+            app.read_with(cx, |app, _| app.model_page_rows().len()),
+            16,
+            "both providers' rows start expanded"
+        );
+        let (max_expanded, _, _) = scroll_geometry(&app, cx);
+
+        // A partial wheel keeps the second heading on screen for the click.
+        wheel(cx, list.center(), -150.);
+        draw_picker(&app, cx);
+        let (_, offset_before, _) = scroll_geometry(&app, cx);
+        assert_eq!(
+            offset_before,
+            px(-150.),
+            "the wheel moves the list by pixels"
+        );
+        let beta = cx
+            .debug_bounds("collapse-models-beta")
+            .expect("the beta heading is visible after a partial scroll");
+        assert!(
+            beta.top() >= list.top() && beta.bottom() <= list.bottom(),
+            "fixture must leave the collapse target visible: {beta:?} in {list:?}"
+        );
+        cx.simulate_click(beta.center(), gpui::Modifiers::default());
+        draw_picker(&app, cx);
+        assert!(app.read_with(cx, |app, _| app.model_collapsed.contains("beta")));
+        assert!(
+            cx.debug_bounds("model-row-beta::model-0").is_none(),
+            "collapsed provider rows unmount"
+        );
+        assert!(
+            cx.debug_bounds("model-row-alpha::model-0").is_some(),
+            "the other provider stays expanded"
+        );
+        assert_eq!(app.read_with(cx, |app, _| app.model_page_rows().len()), 8);
+        let (max_collapsed, offset_collapsed, _) = scroll_geometry(&app, cx);
+        assert!(
+            max_collapsed < max_expanded,
+            "collapsing rows must shrink the scroll maximum {max_collapsed} vs {max_expanded}"
+        );
+        assert!(
+            (offset_collapsed + max_collapsed).abs() <= px(0.5),
+            "the offset must clamp to the new maximum, offset {offset_collapsed}, max {max_collapsed}"
+        );
+        draw_picker(&app, cx);
+        assert!(
+            cx.debug_bounds("model-row-beta::model-0").is_none(),
+            "collapse state persists across redraws while the picker stays open"
+        );
+
+        // Collapsing everything shrinks the card itself, not just its content.
+        let alpha = cx
+            .debug_bounds("collapse-models-alpha")
+            .expect("the alpha heading");
+        cx.simulate_click(alpha.center(), gpui::Modifiers::default());
+        draw_picker(&app, cx);
+        assert_eq!(app.read_with(cx, |app, _| app.model_page_rows().len()), 0);
+        let menu_collapsed = cx
+            .debug_bounds("model-picker-menu")
+            .expect("the collapsed card");
+        let list_collapsed = cx
+            .debug_bounds("model-picker-list")
+            .expect("the collapsed list");
+        assert!(
+            menu_collapsed.size.height < px(340.),
+            "an all-collapsed catalog shrinks the card, got {}",
+            menu_collapsed.size.height
+        );
+        assert!(
+            list_collapsed.size.height < list.size.height,
+            "the list height changes when the rows collapse: {} vs {}",
+            list_collapsed.size.height,
+            list.size.height
+        );
+
+        // Expand beta first: after beta's rows return, alpha's heading is
+        // pinned at the top; expanding alpha last restores the full list.
+        for provider in ["beta", "alpha"] {
+            let selector: &'static str =
+                Box::leak(format!("collapse-models-{provider}").into_boxed_str());
+            let heading = cx.debug_bounds(selector).unwrap_or_else(|| {
+                panic!("{provider} heading should remain rendered while collapsed")
+            });
+            cx.simulate_click(heading.center(), gpui::Modifiers::default());
+            draw_picker(&app, cx);
+        }
+        assert_eq!(
+            app.read_with(cx, |app, _| app.model_page_rows().len()),
+            16,
+            "expanding restores every provider's rows"
+        );
+        let menu_expanded = cx
+            .debug_bounds("model-picker-menu")
+            .expect("the expanded card");
+        assert!(
+            menu_expanded.size.height <= px(340.5),
+            "the expanded card still respects the 340px cap"
+        );
+        let (max_restored, offset_restored, _) = scroll_geometry(&app, cx);
+        assert!(
+            max_restored > px(0.),
+            "the expanded list is scrollable again"
+        );
+        assert!(
+            offset_restored.abs() <= max_restored + px(0.5),
+            "the restored offset stays inside the scroll range"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn settings_provider_rows_scroll_inside_the_card(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (engine, app, cx) = model_picker_layout_app(cx, &runtime, &["alpha", "beta"], 8);
+        open_rendered_picker(&app, cx);
+        let gear = cx
+            .debug_bounds("model-menu-settings")
+            .expect("the settings gear");
+        cx.simulate_click(gear.center(), gpui::Modifiers::default());
+        draw_picker(&app, cx);
+        assert!(
+            app.read_with(cx, |app, _| app.model_menu_settings),
+            "the gear opens the provider-visibility view"
+        );
+        assert!(
+            app.read_with(cx, |app, _| app.picker) == Some(PickerKind::Model),
+            "the gear must not dismiss the picker"
+        );
+        let (menu, list) = assert_picker_card_bounded(&app, cx);
+        for provider in ["alpha", "beta"] {
+            let control = provider_control_bounds(cx, provider);
+            assert!(
+                control.left() >= menu.left() && control.right() <= menu.right(),
+                "the {provider} visibility row starts inside the card's width"
+            );
+        }
+
+        let (max, _) = scroll_to_bottom(&app, cx, list);
+        let menu = cx
+            .debug_bounds("model-picker-menu")
+            .expect("the settings card survives the wheel");
+        assert!(
+            menu.size.height <= px(340.5),
+            "the settings card still respects the 340px cap"
+        );
+        for provider in ["alpha", "beta"] {
+            let control = provider_control_bounds(cx, provider);
+            assert!(
+                control.bottom() <= menu.bottom() + px(0.5),
+                "the {provider} visibility row paints below the card: {control:?} vs {menu:?}"
+            );
+        }
+        for provider in ["alpha", "beta"] {
+            for index in 0..8 {
+                let row = row_bounds(cx, provider, index);
+                assert!(
+                    row.bottom() <= menu.bottom() + px(0.5),
+                    "{provider} row {index} paints below the card: {row:?} vs {menu:?}"
+                );
+                assert!(
+                    row.left() >= menu.left() && row.right() <= menu.right() + px(0.5),
+                    "{provider} row {index} paints outside the card's horizontal bounds"
+                );
+            }
+        }
+        let last = row_bounds(cx, "beta", 7);
+        assert!(
+            last.top() >= list.top() && last.bottom() <= list.bottom() + px(0.5),
+            "the last settings row is reachable inside the bounded list: {last:?} vs {list:?}"
+        );
+        assert!(
+            max > px(0.),
+            "the settings provider list must scroll inside the card"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
     fn model(provider: &str) -> ModelInfo {
         ModelInfo {
             id: "shared-id".into(),
@@ -697,6 +1096,15 @@ mod tests {
             variants: Vec::new(),
         }
     }
+    #[test]
+    fn provider_headers_use_the_reference_display_names() {
+        assert_eq!(provider_display_name("deepseek"), "DeepSeek");
+        assert_eq!(provider_display_name("opencode-go"), "opencode-go");
+        assert_eq!(provider_display_name("anthropic"), "Anthropic");
+        assert_eq!(provider_display_name("moonshot-ai"), "moonshot-ai");
+        assert_eq!(provider_display_name("Acme"), "Acme");
+    }
+
     #[test]
     fn visibility_preserves_current_model_but_qualifies_provider_and_favorites_are_independent() {
         let a = model("a");

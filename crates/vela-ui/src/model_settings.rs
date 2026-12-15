@@ -115,14 +115,6 @@ impl VelaApp {
             .bg(theme.inset)
             .child(self.settings_follow_up_choice("Queue", false, cx))
             .child(self.settings_follow_up_choice("Steer", true, cx));
-        let badge =
-            crate::settings::badge(self.runtime_cli_version.as_deref().unwrap_or("Not found"));
-        let sync = self.runtime_button(vela_engine::runtime::RuntimeAction::Sync, cx);
-        let update = self.runtime_button(vela_engine::runtime::RuntimeAction::Update, cx);
-        let callout = crate::settings::callout(
-            "Vela uses the global OpenCode CLI.",
-            "Sync and update restart the shared OpenCode service. Active runs in Vela or other OpenCode apps may be interrupted.",
-        );
         let body = div().w_full().min_w_0().flex().flex_col()
             .child(settings_list(setting_row("Default model",
                 if self.active_id.is_some() { format!("Used for new prompts in {}.", self.workspace_directory()) }
@@ -147,22 +139,7 @@ impl VelaApp {
                     )
                     .debug_selector(|| "settings-steering-row".into()),
                 ))
-            })
-            .child(settings_group_title("OPENCODE"))
-            .child(callout)
-            .child(settings_list(div().flex().flex_col()
-                .child(setting_row("Installed CLI", "The version resolved from Vela's PATH.", badge)
-                    .border_b_1().border_color(theme.border))
-                .child(setting_row("Sync installed version",
-                    "Restart the shared service to use the CLI version already installed.", sync)
-                    .border_b_1().border_color(theme.border))
-                .child(setting_row("Update to latest",
-                    "Run OpenCode's updater for its detected install method, then sync the service.", update))))
-            .when(!self.runtime_feedback.is_empty(), |body| body.child(
-                div().id("runtime-feedback").mt(px(12.)).mx(px(2.)).text_size(px(11.)).line_height(gpui::relative(1.5))
-                    .text_color(theme.dim).whitespace_normal().role(gpui::Role::Label)
-                    .aria_label(self.runtime_feedback.clone()).child(self.runtime_feedback.clone())
-            ));
+            });
         self.render_settings_body(
             "Model",
             "Choose the model used by the current workspace.",
@@ -172,7 +149,7 @@ impl VelaApp {
         )
     }
 
-    fn runtime_button(
+    pub(super) fn runtime_button(
         &self,
         action: vela_engine::runtime::RuntimeAction,
         cx: &mut Context<Self>,
@@ -186,7 +163,8 @@ impl VelaApp {
         let busy = self
             .runtime_action
             .is_some_and(|(_, pending)| pending == action);
-        let enabled = self.runtime_cli_version.is_some()
+        let enabled = self.active_harness() == vela_engine::harness::Harness::OpenCode
+            && self.runtime_cli_version.is_some()
             && self.runtime_action.is_none()
             && self.runtime_confirmation.is_none();
         let label = match (action, busy) {
@@ -197,6 +175,7 @@ impl VelaApp {
         };
         let control = div()
             .id(id)
+            .debug_selector(move || id.to_owned())
             .role(gpui::Role::Button)
             .aria_label(label)
             .flex_shrink_0()
@@ -222,13 +201,14 @@ impl VelaApp {
             .into_any_element()
     }
 
-    fn confirm_runtime_action(
+    pub(super) fn confirm_runtime_action(
         &mut self,
         action: vela_engine::runtime::RuntimeAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.runtime_cli_version.is_none()
+        if self.active_harness() != vela_engine::harness::Harness::OpenCode
+            || self.runtime_cli_version.is_none()
             || self.runtime_action.is_some()
             || self.runtime_confirmation.is_some()
         {

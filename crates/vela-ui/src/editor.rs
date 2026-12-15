@@ -1,13 +1,16 @@
 //! Native source editor. Workspace documents own text and history; each view owns
 //! focus, selection geometry and a virtualized list of wrapped logical lines.
 use crate::{
+    color_decorations::{
+        ColorLiteral, ColorPicker, ColorPickerEvent, ColorValue, detect_color_literals,
+    },
     input::{Copy, Cut, Paste, Redo, SelectAll, Undo},
     theme::{self, Theme},
 };
 use gpui::{prelude::*, *};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
     rc::Rc,
     time::Duration,
@@ -27,6 +30,14 @@ use vela_core::{
 const HIGHLIGHT_LIMIT: usize = 2_000_000;
 
 const LINE_HEIGHT: f32 = 20.;
+
+/// Code font size. This is also the CSS `em` the inline colour swatch is
+/// expressed in, so it is the single source of the square's pixel size.
+const CODE_FONT_SIZE: f32 = 13.;
+
+/// Air between the right-aligned line number and the first code glyph. Monaco
+/// keeps roughly ten; four made a short line read as "1 console.log(...)".
+const LINE_NUMBER_RIGHT_PAD: gpui::Pixels = px(12.);
 static EDITOR_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,54 +80,219 @@ fn line_indent_width(line: &str) -> usize {
     width
 }
 
-const INDENT_SIZE: usize = 4;
+/// VS Code's `editor.guides.bracketPairs: "active"`: one rule for the bracket
+/// pair enclosing the caret, anchored at the opening tag's `<` column.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveBracketGuide {
+    /// Byte range of the pair. `close_end` is just past the closing `>`.
+    open_start: usize,
+    close_end: usize,
+    /// Opening tag line and `<` byte column within that line.
+    open_line: usize,
+    open_col: usize,
+    /// Line holding the closing tag.
+    close_line: usize,
+    /// The rule's pixel x, resolved once from a line that actually contains
+    /// text. Blank lines and lines shorter than the guide column have no
+    /// glyph to measure, and deriving x from them put the rule at column zero
+    /// — a stray stub at the left edge and a gap in the real guide.
+    x: std::cell::Cell<Option<gpui::Pixels>>,
+}
 
-fn indentation_columns(line: &str) -> Option<usize> {
-    let mut width = 0;
-    let mut saw_content = false;
-    for ch in line.chars() {
-        match ch {
-            ' ' => width += 1,
-            '\t' => width = width - width % INDENT_SIZE + INDENT_SIZE,
-            _ => {
-                saw_content = true;
-                break;
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+struct PaintedBracketGuide {
+    line: usize,
+    column: usize,
+    x: f32,
+    /// Visual rows the rule covers. A wrapped container line guides all of
+    /// them, so the active guide never stops at its first row.
+    rows: usize,
+    height: f32,
+}
+
+/// One visual row's text paint, recorded by the test build so a rendered test
+/// can assert the origins text was actually painted at.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+struct PaintedTextRow {
+    line: usize,
+    start: usize,
+    x: f32,
+    y: f32,
+}
+
+/// Tags that never open a container, whether or not they self-close.
+const VOID_TAGS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+];
+
+/// Byte index just past the next `>` (or end of text), ignoring `>` that sits
+/// inside a quoted attribute value. Returns whether the tag was self-closing.
+fn scan_tag_end(text: &str, from: usize) -> (usize, bool) {
+    let bytes = text.as_bytes();
+    let mut quote = None;
+    let mut i = from;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        match quote {
+            Some(open) => {
+                if byte == open {
+                    quote = None;
+                }
             }
+            None => match byte {
+                b'"' | b'\'' => quote = Some(byte),
+                b'>' => {
+                    let mut before = i;
+                    while before > from && bytes[before - 1].is_ascii_whitespace() {
+                        before -= 1;
+                    }
+                    return (i + 1, before > from && bytes[before - 1] == b'/');
+                }
+                _ => {}
+            },
         }
+        i += 1;
     }
-    saw_content.then_some(width)
+    (bytes.len(), false)
 }
 
-fn whitespace_guide_level(above: Option<usize>, below: Option<usize>) -> usize {
-    match (above, below) {
-        (Some(above), Some(below)) if above < below => 1 + above / INDENT_SIZE,
-        (Some(above), Some(below)) if above == below => {
-            below.div_ceil(INDENT_SIZE)
-        }
-        (Some(_), Some(below)) => 1 + below / INDENT_SIZE,
-        _ => 0,
+/// Tag-name bytes: letters, digits, `-`, `_`, `:`, and `.`.
+fn scan_tag_name(bytes: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':' | b'.'))
+    {
+        i += 1;
     }
+    i
 }
 
-/// Monaco's line guide count: content lines use their indentation level;
-/// whitespace lines inherit from the nearest content lines above and below.
-fn indent_guide_levels(text: &str) -> Vec<usize> {
-    let lines = text.split('\n').collect::<Vec<_>>();
-    let indents = lines
-        .iter()
-        .map(|line| indentation_columns(line))
-        .collect::<Vec<_>>();
-    let mut levels = vec![0usize; lines.len()];
-    for (index, indent) in indents.iter().enumerate() {
-        if let Some(indent) = indent {
-            levels[index] = indent.div_ceil(INDENT_SIZE);
+fn is_markup_document(rel: &str) -> bool {
+    matches!(
+        rel.rsplit('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "html" | "htm" | "xml"
+    )
+}
+
+fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
+    let offset = offset.min(text.len());
+    let line_start = text[..offset].rfind('\n').map_or(0, |index| index + 1);
+    (
+        text[..offset].bytes().filter(|byte| *byte == b'\n').count(),
+        offset - line_start,
+    )
+}
+
+/// Light HTML/XML scanner for the active bracket pair. It returns the innermost
+/// element whose opening tag starts at or before `caret` and whose matching
+/// closing tag ends at or after it.
+///
+/// Comments, CDATA, declarations and processing instructions are opaque.
+/// Quoted attribute values may contain `>`; void and self-closing tags never
+/// open a container; a closing tag pops to the nearest same-name open tag,
+/// discarding mismatched opens. Unclosed elements have no pair and therefore
+/// never produce a guide.
+fn active_element_guide(text: &str, caret: usize) -> Option<ActiveBracketGuide> {
+    let bytes = text.as_bytes();
+    let mut stack: Vec<(String, usize)> = Vec::new();
+    let mut best: Option<(usize, usize, usize)> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'<' || i + 1 >= bytes.len() {
+            i += 1;
             continue;
         }
-        let above = (0..index).rev().find_map(|line| indents[line]);
-        let below = (index + 1..lines.len()).find_map(|line| indents[line]);
-        levels[index] = whitespace_guide_level(above, below);
+        match bytes[i + 1] {
+            b'!' => {
+                if text[i..].starts_with("<!--") {
+                    i = text[i + 4..]
+                        .find("-->")
+                        .map_or(bytes.len(), |offset| i + 4 + offset + 3);
+                } else if text[i..].starts_with("<![CDATA[") {
+                    i = text[i + 9..]
+                        .find("]]>")
+                        .map_or(bytes.len(), |offset| i + 9 + offset + 3);
+                } else {
+                    i = scan_tag_end(text, i + 2).0;
+                }
+            }
+            b'?' => i = scan_tag_end(text, i + 2).0,
+            b'/' => {
+                let close_start = i;
+                let name_start = i + 2;
+                let name_end = scan_tag_name(bytes, name_start);
+                let close_end = scan_tag_end(text, name_end).0;
+                if name_end > name_start {
+                    let name = text[name_start..name_end].to_ascii_lowercase();
+                    if let Some(position) = stack.iter().rposition(|(open, _)| *open == name) {
+                        let (_, open_start) = stack[position].clone();
+                        stack.truncate(position);
+                        if caret >= open_start
+                            && caret <= close_end
+                            && best.is_none_or(|(best_start, _, _)| open_start > best_start)
+                        {
+                            best = Some((open_start, close_start, close_end));
+                        }
+                    }
+                }
+                i = close_end.max(i + 1);
+            }
+            byte if byte.is_ascii_alphabetic() => {
+                let name_start = i + 1;
+                let name_end = scan_tag_name(bytes, name_start);
+                if name_end == name_start {
+                    i += 1;
+                    continue;
+                }
+                let name = text[name_start..name_end].to_ascii_lowercase();
+                let (tag_end, self_closing) = scan_tag_end(text, name_end);
+                if !self_closing && !VOID_TAGS.contains(&name.as_str()) {
+                    stack.push((name, i));
+                }
+                i = tag_end.max(i + 1);
+            }
+            _ => i += 1,
+        }
     }
-    levels
+    let (open_start, close_start, close_end) = best?;
+    let (open_line, open_col) = line_and_column(text, open_start);
+    let (close_line, _) = line_and_column(text, close_start);
+    Some(ActiveBracketGuide {
+        open_start,
+        close_end,
+        open_line,
+        open_col,
+        close_line,
+        x: std::cell::Cell::new(None),
+    })
+}
+
+/// Pixel x of `columns` monospace columns. Used when a line has no glyph at or
+/// past the guide column (a blank line inside a container), where measuring the
+/// line itself yields zero and would put the rule at the left edge.
+fn measure_columns(columns: usize, window: &mut Window) -> gpui::Pixels {
+    if columns == 0 {
+        return px(0.);
+    }
+    let style = window.text_style();
+    let font_size = style.font_size.to_pixels(window.rem_size());
+    let width = window
+        .text_system()
+        .shape_line(
+            " ".into(),
+            font_size,
+            &[style.to_run(1)],
+            None,
+        )
+        .width();
+    width * columns as f32
 }
 
 /// Keep the caret on the same code position after indentation changes. The
@@ -705,6 +881,17 @@ pub struct CodeEditor {
     instance: u64,
     documents: Rc<RefCell<Documents>>,
     focus: FocusHandle,
+    /// Per-view selection overlay. The document buffer (and its text) is
+    /// shared by every group showing the file, while the caret and selection
+    /// belong to one pane. Every buffer read/write is bracketed by
+    /// [`Self::restore_view_selection`] and [`Self::store_view_selection`].
+    ///
+    /// A lone editor leaves this off and simply mirrors the buffer, so direct
+    /// buffer edits still move its caret. The app turns it on for every pane
+    /// it owns, because two panes may show one document.
+    per_view_selection: bool,
+    view_anchor: std::cell::Cell<usize>,
+    view_caret: std::cell::Cell<usize>,
     caret: gpui::Entity<SmoothCaret>,
     wheel_motion: crate::scroll::WheelMotion,
     last_scroll_top: gpui::ListOffset,
@@ -713,14 +900,29 @@ pub struct CodeEditor {
     revision: Option<u64>,
     workspace_revision: u64,
     painted: std::rc::Rc<std::cell::RefCell<BTreeMap<usize, PaintedLine>>>,
+    /// Shaped visual rows per logical line. Prepaint reads through this so a
+    /// repaint on the same geometry reuses every row layout instead of
+    /// reshaping each row.
+    row_cache: Rc<RefCell<RowLayoutCache>>,
+    /// Test-only count of rows shaped from scratch, so a rendered test can
+    /// prove a repaint on the same geometry reuses the cache. Per-editor, not
+    /// a global: tests run in parallel.
+    #[cfg(test)]
+    row_shapes: std::cell::Cell<usize>,
     bounds: Option<Bounds<Pixels>>,
+    /// Test-only stand-in for a pane offset: painted line origins and the
+    /// editor's recorded bounds are shifted together so a test can prove the
+    /// row-hit path does not depend on a global y coordinate.
+    #[cfg(test)]
+    test_origin: Point<Pixels>,
     folds: Vec<FoldRange>,
     folded: BTreeSet<usize>,
     visible_lines: Vec<usize>,
     extra_cursors: Vec<Range<usize>>,
     completion_open: bool,
-    completion_items: Vec<String>,
+    completion_items: Vec<crate::completion::CompletionItem>,
     completion_selected: usize,
+    workspace_paths: Vec<crate::completion::WorkspacePath>,
     completion_range: Range<usize>,
     completion_prefix: String,
     completion_generation: u64,
@@ -758,16 +960,39 @@ pub struct CodeEditor {
     signature_cache: Option<crate::signature::SignatureHelp>,
     hover_key: Option<(u64, usize)>,
     hover_cache: Option<Option<crate::hover::Hover>>,
+    /// Active bracket-pair guide, recomputed only when the caret or revision
+    /// changes. Scrolling re-renders without touching it.
+    active_bracket_key: Option<(u64, usize)>,
+    active_bracket_guide: Option<ActiveBracketGuide>,
+    /// Test-only count of active-guide scans, so the cache test can prove a
+    /// settled frame does not rescan. Not a global: tests run in parallel.
+    #[cfg(test)]
+    active_guide_scan_count: usize,
+    /// Active-guide rules painted by the last frame. Rendered tests use this to
+    /// prove the pair extent and that no persistent indentation guides remain.
+    #[cfg(test)]
+    painted_guides: Rc<RefCell<Vec<PaintedBracketGuide>>>,
+    /// Visual row text origins painted by the last frame, for tests that prove
+    /// continuation rows never restart at the text origin.
+    #[cfg(test)]
+    painted_rows: Rc<RefCell<Vec<PaintedTextRow>>>,
     aria_text: SharedString,
     syntax_language: Option<&'static str>,
     syntax_spans: std::sync::Arc<Vec<crate::syntax::Span>>,
     /// Spans bucketed per logical line so painting a line never scans the file.
     syntax_lines: LineSpans,
-    /// Monaco-style indentation guide count per logical line.
-    indent_guides: std::sync::Arc<Vec<usize>>,
     /// Colors of the most recently painted line. The rendered tests use this to
     /// prove syntax highlighting actually reaches the glyph runs.
     last_painted_runs: Vec<gpui::Rgba>,
+    /// CSS colour literals for the current buffer revision. Refreshed by the
+    /// revision-keyed sync pass, never by a per-line paint.
+    color_literals: Vec<ColorLiteral>,
+    /// Screen-space swatch rectangles recorded by the most recent paint. Mouse
+    /// handling tests this list before resolving a caret.
+    color_swatches: Rc<RefCell<Vec<ColorSwatch>>>,
+    color_picker: Option<ColorPickerSession>,
+    color_restore_focus: bool,
+    color_closed_focus: Option<FocusHandle>,
     rename_open: bool,
     rename_input: Entity<crate::input::TextInput>,
     rename_original: String,
@@ -779,6 +1004,12 @@ pub struct CodeEditor {
     code_actions: Vec<crate::code_actions::CodeAction>,
     code_action_selected: usize,
     selecting: bool,
+    /// Logical line the current drag anchored on. A drag that reaches the
+    /// gutter extends line-wise from this line, not from a gutter column.
+    drag_anchor_line: Option<usize>,
+    /// The pointer is over a row's gutter (left of its text origin). The root
+    /// element paints this as the arrow cursor instead of the I-beam.
+    gutter_hover: bool,
     reveal_caret: bool,
     find_open: bool,
     replace_open: bool,
@@ -803,15 +1034,104 @@ pub struct CodeEditor {
     _find_subscription: Subscription,
     blur_subscription: Option<Subscription>,
 }
+/// One visual (soft-wrapped) row of a logical line. `start..end` is the display
+/// text this row carries, so the row shapes and paints exactly its own bytes.
+/// Every hit-test and overlay maps through this range instead of through a
+/// single unwrapped layout.
+#[derive(Clone)]
+struct PaintedRow {
+    start: usize,
+    end: usize,
+    /// Row-local shaped layout; `layout.len()` is `end - start`.
+    layout: Arc<WrappedLine>,
+    /// Window-space origin of this row's first glyph cell. Continuation rows
+    /// include the logical line's hanging indent, so they never restart at the
+    /// text origin.
+    origin: Point<Pixels>,
+}
+
 #[derive(Clone)]
 struct PaintedLine {
     start: usize,
     end: usize,
     origin: Point<Pixels>,
+    /// Whole-logical-line wrapped layout: the source of the row split points,
+    /// the measured height, and the indentation width reused by continuation
+    /// rows. Rows paint themselves; this layout is never painted directly.
     layout: Arc<WrappedLine>,
+    rows: Vec<PaintedRow>,
     // Expanded tabs have several display byte offsets for one source byte.
     mapping: Vec<(usize, usize)>,
 }
+
+/// A window-space point resolved against the painted rows. `gutter` is true
+/// when the point is left of the row's text origin, i.e. over the line-number
+/// lane, and `x`/`y` are relative to the line's own origin.
+struct LineHit {
+    line: usize,
+    x: Pixels,
+    y: Pixels,
+    gutter: bool,
+}
+
+/// How a left click on a row should be interpreted: a gutter press selects the
+/// whole logical line, while a press over the code places a text caret.
+enum RowClick {
+    Gutter,
+    Text(usize),
+}
+
+/// Swatch geometry for one detected colour literal, in window coordinates.
+#[derive(Clone, Debug)]
+struct ColorSwatch {
+    range: Range<usize>,
+    /// The painted square itself.
+    bounds: Bounds<Pixels>,
+    /// The whole reserved inline run: square plus both `0.2em` margins. It
+    /// starts where the value glyph would sit without the decoration and ends
+    /// at the literal's first glyph.
+    #[cfg(test)]
+    reserved: Bounds<Pixels>,
+    /// Code font size (`em`) the square was sized from.
+    #[cfg(test)]
+    font_size: Pixels,
+    /// Border width and corner radius actually painted, recorded so tests can
+    /// assert the real square instead of a parallel constant.
+    #[cfg(test)]
+    border: f32,
+    #[cfg(test)]
+    radius: f32,
+}
+
+/// The colour picker popup that owns one literal until it commits or cancels.
+/// The picker stays mounted for the whole session; live changes are written
+/// through the buffer's marked-text transaction so the drag collapses into a
+/// single undo step.
+struct ColorPickerSession {
+    picker: Entity<ColorPicker>,
+    picker_id: EntityId,
+    range: Range<usize>,
+    original: String,
+    focus: FocusHandle,
+    anchor: Point<Pixels>,
+    anchor_offset: usize,
+    caret_offset: usize,
+    revision: u64,
+    _subscription: Subscription,
+}
+
+/// VS Code's `.colorpicker-color-decoration` is an inline element:
+/// `0.8em` square, `1px` border, `0.2em` horizontal margins. It therefore
+/// reserves `1.2em` of inline width and pushes the value text to its right
+/// instead of shrinking into the whitespace before it.
+const SWATCH_SIZE_EM: f32 = 0.8;
+const SWATCH_MARGIN_EM: f32 = 0.2;
+const SWATCH_BORDER: f32 = 1.0;
+const SWATCH_RADIUS: f32 = 1.0;
+const SWATCH_CHECKER_CELL: f32 = 3.0;
+/// Conservative panel height used only to decide above/below placement.
+const PICKER_ESTIMATED_HEIGHT: f32 = 330.0;
+const PICKER_PANEL_WIDTH: f32 = 230.0;
 impl PaintedLine {
     fn source_index(&self, display: usize) -> usize {
         self.start
@@ -830,15 +1150,167 @@ impl PaintedLine {
             .map(|(d, _)| *d)
             .unwrap_or(self.layout.len())
     }
+    /// Display range of the inline placeholder run that precedes `source`.
+    ///
+    /// `source` must start a colour literal that `display_line` inserted a
+    /// placeholder for. Every placeholder index names the literal's offset, and
+    /// so does the literal's own first glyph; the first mapped offset past the
+    /// literal therefore lands one display position after that glyph.
+    fn placeholder(&self, source: usize) -> Option<Range<usize>> {
+        let start = self.display_index(source);
+        let local = source.checked_sub(self.start)?;
+        let glyph = self
+            .mapping
+            .iter()
+            .find(|(_, mapped)| *mapped > local)
+            .map(|(display, _)| display.saturating_sub(1))
+            .unwrap_or(self.layout.len())
+            .max(start);
+        (glyph > start).then_some(start..glyph)
+    }
+    /// Visual row carrying `display`. A soft break belongs to the row that
+    /// starts there, so a caret at the break paints at the next row's origin
+    /// instead of at the previous row's right edge.
+    fn row_index_for_display(&self, display: usize) -> usize {
+        self.rows
+            .iter()
+            .position(|row| display < row.end)
+            .unwrap_or_else(|| self.rows.len().saturating_sub(1))
+    }
+    /// Visual row owning a y offset from the line's origin.
+    fn row_index_for_y(&self, y: Pixels) -> usize {
+        ((y.max(px(0.)) / px(LINE_HEIGHT)) as usize).min(self.rows.len().saturating_sub(1))
+    }
+    /// Window-space position of a display offset. The row's own origin already
+    /// carries its hanging indent and y offset.
+    fn position(&self, display: usize) -> Option<Point<Pixels>> {
+        let row = self.rows.get(self.row_index_for_display(display))?;
+        let local = display.saturating_sub(row.start).min(row.end - row.start);
+        row.layout
+            .position_for_index(local, px(LINE_HEIGHT))
+            .map(|position| row.origin + position)
+    }
+    /// Window-space x span the source `range` occupies on `row`, or `None`
+    /// when the range does not touch the row. A selection spanning a soft wrap
+    /// yields one span per row, each starting at that row's own origin.
+    fn range_on_row(&self, row: &PaintedRow, range: &Range<usize>) -> Option<(Pixels, Pixels)> {
+        // Resolve the source range through the display map first: the reserved
+        // placeholder run belongs to the literal's first byte, so a selection
+        // that includes that byte paints the run as one continuous span.
+        let start = self.display_index(range.start).clamp(row.start, row.end);
+        let end = self.display_index(range.end).clamp(row.start, row.end);
+        if start >= end {
+            return None;
+        }
+        let layout = &row.layout.unwrapped_layout;
+        let left = row.origin.x + layout.x_for_index(start - row.start);
+        let right = row.origin.x + layout.x_for_index(end - row.start);
+        Some((left, right))
+    }
+    /// Resolves a point relative to the line's origin to the display offset
+    /// under it. `x` left of a continuation row's indent clamps to that row's
+    /// first character; x past a row's last glyph clamps to that row's end.
+    fn display_at(&self, x: Pixels, y: Pixels) -> usize {
+        let Some(row) = self.rows.get(self.row_index_for_y(y)) else {
+            return 0;
+        };
+        let x_local = x - (row.origin.x - self.origin.x);
+        if x_local < px(0.) {
+            return row.start;
+        }
+        row.start + row.layout.unwrapped_layout.closest_index_for_x(x_local)
+    }
 }
-fn quick_suggestion_trigger(rel: &str, typed: char) -> bool {
+
+/// Shaped visual rows for one logical line. The row split comes from GPUI's
+/// `wrap_boundaries`; each row is shaped on its own byte range so the editor
+/// can paint it at its own x. Cached per line so scrolling, caret blinking and
+/// repainting never re-shape the line or any of its rows.
+struct CachedLineRows {
+    /// Whole-line wrapped layout the rows were split from. Kept here so a
+    /// cached line does not need a fresh shape just to paint its guide.
+    whole: Arc<WrappedLine>,
+    rows: Vec<CachedRow>,
+}
+
+struct CachedRow {
+    start: usize,
+    end: usize,
+    /// Offset from the logical line's text origin. Continuation rows carry the
+    /// line's own leading indentation (VS Code's `wrappingIndent: "same"`).
+    x: Pixels,
+    layout: Arc<WrappedLine>,
+}
+
+/// The geometry a cached row layout was shaped under. The split points and the
+/// hanging indent both come from the wrap width, and the glyph advances from
+/// the font size, so a change to either invalidates every cached row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RowCacheKey {
+    wrap_width: u32,
+    font_size: u32,
+}
+
+/// Row layouts for the visible lines, keyed by logical line index. Guarded by
+/// a revision/width/font key plus a hash of the line's styled runs, so a
+/// theme or syntax-color change cannot leave stale decoration colors behind.
+#[derive(Default)]
+struct RowLayoutCache {
+    key: Option<RowCacheKey>,
+    lines: HashMap<usize, (u64, Arc<CachedLineRows>)>,
+}
+
+/// Bound on cached lines. Only on-screen lines are ever inserted, so this is
+/// reached only by scrolling through a very tall file; dropping the map then
+/// costs one frame of shaping, never correctness.
+const ROW_CACHE_LINES: usize = 4096;
+
+impl RowLayoutCache {
+    fn get(&mut self, key: RowCacheKey, line: usize, runs_key: u64) -> Option<Arc<CachedLineRows>> {
+        if self.key != Some(key) {
+            self.key = Some(key);
+            self.lines.clear();
+        }
+        match self.lines.get(&line) {
+            Some((cached, rows)) if *cached == runs_key => Some(rows.clone()),
+            _ => None,
+        }
+    }
+
+    fn insert(
+        &mut self,
+        key: RowCacheKey,
+        line: usize,
+        runs_key: u64,
+        rows: Arc<CachedLineRows>,
+    ) -> Arc<CachedLineRows> {
+        if self.key != Some(key) {
+            self.key = Some(key);
+            self.lines.clear();
+        }
+        if self.lines.len() >= ROW_CACHE_LINES && !self.lines.contains_key(&line) {
+            self.lines.clear();
+        }
+        self.lines.insert(line, (runs_key, rows.clone()));
+        rows
+    }
+}
+
+fn quick_suggestion_trigger(rel: &str, typed: char, text: &str, caret: usize) -> bool {
     if typed.is_alphanumeric() || matches!(typed, '_' | '$' | '.') {
         return true;
     }
     let extension = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match extension.as_str() {
         "css" | "scss" | "less" => typed == '-',
-        "html" | "htm" | "xml" => matches!(typed, '-' | '>'),
+        "html" | "htm" | "xml" => {
+            // `<` starts a tag wherever it appears; the attribute/value
+            // triggers only count inside an unclosed start tag, so prose
+            // (`a = b`, a quoted sentence) does not pop the list.
+            typed == '<'
+                || (matches!(typed, '-' | ':' | ' ' | '=' | '"' | '\'' | '>')
+                    && crate::completion::html_caret_inside_tag(text, caret))
+        }
         _ => false,
     }
 }
@@ -1431,6 +1903,9 @@ struct PairPolicy {
     braces: bool,
     angle: bool,
     surround_angle: bool,
+    /// HTML/XML attribute typing: `=` completes an attribute name with `=""`,
+    /// and quotes pair only between attributes (not in prose or values).
+    html_tag: bool,
     double_quote: QuoteRule,
     single_quote: QuoteRule,
     backtick: QuoteRule,
@@ -1444,6 +1919,7 @@ fn auto_pair_policy(rel: &str) -> PairPolicy {
         braces: true,
         angle: false,
         surround_angle: false,
+        html_tag: false,
         double_quote: QuoteRule::Always,
         single_quote: QuoteRule::Always,
         backtick: QuoteRule::Never,
@@ -1461,6 +1937,7 @@ fn auto_pair_policy(rel: &str) -> PairPolicy {
             braces: true,
             angle: false,
             surround_angle: false,
+            html_tag: false,
             double_quote: QuoteRule::NotString,
             single_quote: QuoteRule::Never,
             backtick: QuoteRule::Never,
@@ -1468,6 +1945,7 @@ fn auto_pair_policy(rel: &str) -> PairPolicy {
         "html" | "htm" | "xml" => PairPolicy {
             angle: false,
             surround_angle: true,
+            html_tag: true,
             ..all
         },
         "css" | "scss" | "less" => PairPolicy {
@@ -1593,6 +2071,57 @@ fn auto_pair_erase(text: &str, caret: usize, angle: bool) -> Option<std::ops::Ra
         ('(', ')') | ('[', ']') | ('{', '}') | ('"', '"') | ('\'', '\'') | ('`', '`')
     ) || (angle && (previous, next) == ('<', '>'));
     paired.then(|| caret - previous.len_utf8()..caret + next.len_utf8())
+}
+
+/// One keystroke's VS Code-style HTML typing rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HtmlTypingAction {
+    /// `=` after an attribute name: insert `=""` with the caret between the
+    /// quotes (no duplication, no second `=`).
+    AttributeEquals,
+    /// Insert the typed quote plus its pair with the caret between.
+    Pair(char),
+    /// Type over the matching quote already at the caret instead of doubling.
+    Skip,
+    /// Insert the character plainly (prose, attribute values, after `\`).
+    Plain,
+}
+
+fn is_html_name_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '-' | '_' | ':' | '.')
+}
+
+/// `=` completes the attribute name with `=""`; quotes pair only between
+/// attributes and step over an existing closing quote. Prose, values and
+/// comments get a plain character, and nothing pairs after an escape.
+fn html_typing_action(typed: char, text: &str, caret: usize) -> HtmlTypingAction {
+    let caret = caret.min(text.len());
+    if typed == '=' {
+        let Some(context) = crate::completion::html_tag_caret(text, caret) else {
+            return HtmlTypingAction::Plain;
+        };
+        let previous = text[..caret].chars().next_back();
+        return if context.attribute_name
+            && previous.is_some_and(is_html_name_char)
+            && !matches!(text[caret..].chars().next(), Some('"' | '\''))
+        {
+            HtmlTypingAction::AttributeEquals
+        } else {
+            HtmlTypingAction::Plain
+        };
+    }
+    if !matches!(typed, '"' | '\'') {
+        return HtmlTypingAction::Plain;
+    }
+    let escaped = text[..caret].ends_with('\\');
+    if !escaped && text[caret..].starts_with(typed) {
+        return HtmlTypingAction::Skip;
+    }
+    if !escaped && crate::completion::html_tag_caret(text, caret).is_some() {
+        HtmlTypingAction::Pair(typed)
+    } else {
+        HtmlTypingAction::Plain
+    }
 }
 
 fn html_open_tag(line: &str) -> bool {
@@ -2939,11 +3468,21 @@ impl CodeEditor {
                 cx.notify();
             },
         );
+        // A split copy starts where the visible caret already is, then keeps
+        // its own selection while both panes share the buffer.
+        let (view_anchor, view_caret) = documents
+            .borrow()
+            .get(&key)
+            .map(|document| (document.buffer.anchor(), document.buffer.caret()))
+            .unwrap_or((0, 0));
         Self {
             key,
             instance: EDITOR_INSTANCE.fetch_add(1, Ordering::Relaxed),
             documents,
             focus: cx.focus_handle(),
+            per_view_selection: false,
+            view_anchor: std::cell::Cell::new(view_anchor),
+            view_caret: std::cell::Cell::new(view_caret),
             caret: cx.new(SmoothCaret::new),
             wheel_motion: crate::scroll::WheelMotion::default(),
             last_scroll_top: gpui::ListOffset {
@@ -2955,6 +3494,9 @@ impl CodeEditor {
             revision: None,
             workspace_revision: 0,
             painted: Default::default(),
+            row_cache: Rc::new(RefCell::new(RowLayoutCache::default())),
+            #[cfg(test)]
+            row_shapes: std::cell::Cell::new(0),
             bounds: None,
             folds: Vec::new(),
             folded: BTreeSet::new(),
@@ -2963,6 +3505,7 @@ impl CodeEditor {
             completion_open: false,
             completion_items: Vec::new(),
             completion_selected: 0,
+            workspace_paths: Vec::new(),
             completion_range: 0..0,
             completion_prefix: String::new(),
             completion_generation: 0,
@@ -2997,12 +3540,24 @@ impl CodeEditor {
             signature_cache: None,
             hover_key: None,
             hover_cache: None,
+            active_bracket_key: None,
+            active_bracket_guide: None,
+            #[cfg(test)]
+            active_guide_scan_count: 0,
+            #[cfg(test)]
+            painted_guides: Rc::new(RefCell::new(Vec::new())),
+            #[cfg(test)]
+            painted_rows: Rc::new(RefCell::new(Vec::new())),
             aria_text: SharedString::default(),
             syntax_language,
             syntax_spans: std::sync::Arc::new(Vec::new()),
             syntax_lines: std::sync::Arc::new(Vec::new()),
-            indent_guides: std::sync::Arc::new(Vec::new()),
             last_painted_runs: Vec::new(),
+            color_literals: Vec::new(),
+            color_swatches: Rc::new(RefCell::new(Vec::new())),
+            color_picker: None,
+            color_restore_focus: false,
+            color_closed_focus: None,
             rename_open: false,
             rename_input,
             rename_original: String::new(),
@@ -3014,6 +3569,10 @@ impl CodeEditor {
             code_actions: Vec::new(),
             code_action_selected: 0,
             selecting: false,
+            drag_anchor_line: None,
+            gutter_hover: false,
+            #[cfg(test)]
+            test_origin: Point::default(),
             reveal_caret: false,
             find_open: false,
             replace_open: false,
@@ -3250,7 +3809,7 @@ impl CodeEditor {
         let Some((text, primary)) = self.documents.borrow().get(&self.key).map(|document| {
             (
                 document.buffer.text().to_owned(),
-                document.buffer.selection(),
+                self.view_selection(),
             )
         }) else {
             return;
@@ -3316,7 +3875,7 @@ impl CodeEditor {
         let Some((text, selection)) = self.documents.borrow().get(&self.key).map(|document| {
             (
                 document.buffer.text().to_owned(),
-                document.buffer.selection(),
+                self.view_selection(),
             )
         }) else {
             return;
@@ -3357,7 +3916,7 @@ impl CodeEditor {
         let Some((text, selection)) = self.documents.borrow().get(&self.key).map(|document| {
             (
                 document.buffer.text().to_owned(),
-                document.buffer.selection(),
+                self.view_selection(),
             )
         }) else {
             return;
@@ -3380,7 +3939,7 @@ impl CodeEditor {
         let Some((text, selection)) = self.documents.borrow().get(&self.key).map(|document| {
             (
                 document.buffer.text().to_owned(),
-                document.buffer.selection(),
+                self.view_selection(),
             )
         }) else {
             return;
@@ -3403,7 +3962,7 @@ impl CodeEditor {
         let Some((text, selection)) = self.documents.borrow().get(&self.key).map(|document| {
             (
                 document.buffer.text().to_owned(),
-                document.buffer.selection(),
+                self.view_selection(),
             )
         }) else {
             return;
@@ -3412,9 +3971,11 @@ impl CodeEditor {
             return;
         };
         let selected = open.start..close.end;
+        self.restore_view_selection();
         self.documents.borrow_mut().edit(&self.key, |buffer| {
             buffer.select(selected.start, selected.end);
         });
+        self.store_view_selection();
         self.extra_cursors.clear();
         self.reveal_caret = true;
         cx.notify();
@@ -3423,7 +3984,7 @@ impl CodeEditor {
         let Some((text, selection)) = self.documents.borrow().get(&self.key).map(|document| {
             (
                 document.buffer.text().to_owned(),
-                document.buffer.selection(),
+                self.view_selection(),
             )
         }) else {
             return;
@@ -3452,7 +4013,7 @@ impl CodeEditor {
         let Some((text, selection)) = self.documents.borrow().get(&self.key).map(|document| {
             (
                 document.buffer.text().to_owned(),
-                document.buffer.selection(),
+                self.view_selection(),
             )
         }) else {
             return;
@@ -3715,9 +4276,11 @@ impl CodeEditor {
             cx.notify();
             return;
         };
+        self.restore_view_selection();
         self.documents.borrow_mut().edit(&self.key, |buffer| {
             buffer.select(offset, offset);
         });
+        self.store_view_selection();
         self.reveal_caret = true;
         self.close_goto_line(window, cx);
     }
@@ -4114,11 +4677,60 @@ impl CodeEditor {
             .on_key_down(cx.listener(Self::on_find_key))
             .into_any_element()
     }
+    /// Adopt the shared buffer's current caret as this view's selection.
+    /// Direct buffer edits (recovery, tests) publish their caret this way.
+    #[cfg(test)]
+    pub fn adopt_shared_selection(&mut self) {
+        self.store_view_selection();
+    }
+    /// Show one document in more than one pane: from now on this editor keeps
+    /// its own caret/selection instead of mirroring the shared buffer.
+    pub fn set_per_view_selection(&mut self, enabled: bool) {
+        if enabled && !self.per_view_selection {
+            self.store_view_selection();
+        }
+        self.per_view_selection = enabled;
+    }
+    /// Copy this view's caret/selection onto the shared buffer before reading
+    /// it. Silent: rendering another pane must not end the typing undo group.
+    /// A lone editor instead adopts the buffer's selection, so direct buffer
+    /// edits (reload, recovery, tests) still move its caret.
+    pub fn restore_view_selection(&self) {
+        if !self.per_view_selection {
+            self.store_view_selection();
+            return;
+        }
+        let Ok(mut documents) = self.documents.try_borrow_mut() else {
+            return;
+        };
+        if documents.get(&self.key).is_some() {
+            let (anchor, caret) = (self.view_anchor.get(), self.view_caret.get());
+            documents.edit(&self.key, |buffer| buffer.select_silent(anchor, caret));
+        }
+    }
+    /// Adopt the shared buffer's caret after an operation on this view.
+    fn store_view_selection(&self) {
+        if let Some(document) = self.documents.borrow().get(&self.key) {
+            self.view_anchor.set(document.buffer.anchor());
+            self.view_caret.set(document.buffer.caret());
+        }
+    }
+    fn view_selection(&self) -> Range<usize> {
+        let anchor = self.view_anchor.get();
+        let caret = self.view_caret.get();
+        anchor.min(caret)..anchor.max(caret)
+    }
+    fn view_caret(&self) -> usize {
+        self.view_caret.get()
+    }
     fn read<R>(&self, f: impl FnOnce(&TextBuffer) -> R) -> Option<R> {
+        self.restore_view_selection();
         self.documents.borrow().get(&self.key).map(|d| f(&d.buffer))
     }
     fn edit(&mut self, f: impl FnOnce(&mut TextBuffer), cx: &mut Context<Self>) {
+        self.restore_view_selection();
         self.documents.borrow_mut().edit(&self.key, f);
+        self.store_view_selection();
         self.caret.update(cx, |caret, cx| caret.reset(cx));
         self.sync_lines();
         self.reveal_caret = true;
@@ -4129,7 +4741,7 @@ impl CodeEditor {
         let Some((text, primary)) = self.documents.borrow().get(&self.key).map(|document| {
             (
                 document.buffer.text().to_owned(),
-                document.buffer.selection(),
+                self.view_selection(),
             )
         }) else {
             return;
@@ -4237,7 +4849,7 @@ impl CodeEditor {
             .documents
             .borrow()
             .get(&self.key)
-            .map(|document| (document.buffer.text().to_owned(), document.buffer.caret()))
+            .map(|document| (document.buffer.text().to_owned(), self.view_caret()))
         else {
             return;
         };
@@ -4258,7 +4870,7 @@ impl CodeEditor {
         let Some((text, selection)) = self.documents.borrow().get(&self.key).map(|document| {
             (
                 document.buffer.text().to_owned(),
-                document.buffer.selection(),
+                self.view_selection(),
             )
         }) else {
             return;
@@ -4284,7 +4896,7 @@ impl CodeEditor {
         let Some((text, primary)) = self.documents.borrow().get(&self.key).map(|document| {
             (
                 document.buffer.text().to_owned(),
-                document.buffer.selection(),
+                self.view_selection(),
             )
         }) else {
             return;
@@ -4321,7 +4933,7 @@ impl CodeEditor {
         let Some((text, caret)) = self.documents.borrow().get(&self.key).map(|document| {
             (
                 document.buffer.text().to_owned(),
-                document.buffer.caret(),
+                self.view_caret(),
             )
         }) else {
             return;
@@ -4329,9 +4941,11 @@ impl CodeEditor {
         let Some(target) = diagnostic_target(&text, caret, &self.diagnostics, forward) else {
             return;
         };
+        self.restore_view_selection();
         self.documents.borrow_mut().edit(&self.key, |buffer| {
             buffer.select(target, target);
         });
+        self.store_view_selection();
         self.extra_cursors.clear();
         self.reveal_caret = true;
         cx.notify();
@@ -4340,7 +4954,7 @@ impl CodeEditor {
         let Some((text, selection)) = self.documents.borrow().get(&self.key).map(|document| {
             (
                 document.buffer.text().to_owned(),
-                document.buffer.selection(),
+                self.view_selection(),
             )
         }) else {
             return;
@@ -4348,9 +4962,11 @@ impl CodeEditor {
         let Some(target) = crate::brackets::jump_target(&text, selection.start) else {
             return;
         };
+        self.restore_view_selection();
         self.documents.borrow_mut().edit(&self.key, |buffer| {
             buffer.select(target, target);
         });
+        self.store_view_selection();
         self.extra_cursors.clear();
         self.reveal_caret = true;
         cx.notify();
@@ -4392,7 +5008,7 @@ impl CodeEditor {
         let Some((text, caret)) = self.documents.borrow().get(&self.key).map(|document| {
             (
                 document.buffer.text().to_owned(),
-                document.buffer.caret(),
+                self.view_caret(),
             )
         }) else {
             return;
@@ -4414,7 +5030,7 @@ impl CodeEditor {
         let Some((text, selection)) = self.documents.borrow().get(&self.key).map(|document| {
             (
                 document.buffer.text().to_owned(),
-                document.buffer.selection(),
+                self.view_selection(),
             )
         }) else {
             return;
@@ -4438,7 +5054,7 @@ impl CodeEditor {
         let Some((text, caret)) = self.documents.borrow().get(&self.key).map(|document| {
             (
                 document.buffer.text().to_owned(),
-                document.buffer.caret(),
+                self.view_caret(),
             )
         }) else {
             return;
@@ -4458,8 +5074,8 @@ impl CodeEditor {
             self.documents.borrow().get(&self.key).map(|document| {
                 (
                     document.buffer.text().to_owned(),
-                    document.buffer.selection(),
-                    document.buffer.caret(),
+                    self.view_selection(),
+                    self.view_caret(),
                 )
             })
         else {
@@ -4481,7 +5097,7 @@ impl CodeEditor {
         let Some((text, selection)) = self.documents.borrow().get(&self.key).map(|document| {
             (
                 document.buffer.text().to_owned(),
-                document.buffer.selection(),
+                self.view_selection(),
             )
         }) else {
             return;
@@ -4505,7 +5121,7 @@ impl CodeEditor {
         let Some((text, selection)) = self.documents.borrow().get(&self.key).map(|document| {
             (
                 document.buffer.text().to_owned(),
-                document.buffer.selection(),
+                self.view_selection(),
             )
         }) else {
             return;
@@ -4576,9 +5192,9 @@ impl CodeEditor {
             syntax_lines,
             bracket_lines,
             aria_text,
-            indent_guides,
             revision,
             diagnostics,
+            color_literals,
         ) = {
             let documents = self.documents.borrow();
             let Some(document) = documents.get(&self.key) else {
@@ -4646,6 +5262,12 @@ impl CodeEditor {
                     std::sync::Arc::make_mut(bucket).push(color.clone());
                 }
             }
+            // Colour literals are cached under the same revision key as syntax
+            // spans, so painting a line never scans the document. The detector
+            // gates unsupported extensions and masks comments, strings and
+            // `url(...)` itself.
+            let color_literals =
+                detect_color_literals(text, self.key.rel.rsplit('.').next().unwrap_or(""));
             (
                 starts,
                 fold_ranges_for_language(&self.key.rel, text),
@@ -4654,9 +5276,9 @@ impl CodeEditor {
                 std::sync::Arc::new(syntax_lines),
                 std::sync::Arc::new(bracket_lines),
                 SharedString::from(text.to_owned()),
-                std::sync::Arc::new(indent_guide_levels(text)),
                 buffer.revision(),
                 diagnostics,
+                color_literals,
             )
         };
         let reset = self.revision.is_none();
@@ -4667,8 +5289,8 @@ impl CodeEditor {
         self.syntax_spans = syntax_spans;
         self.syntax_lines = syntax_lines;
         self.aria_text = aria_text;
-        self.indent_guides = indent_guides;
         self.diagnostics = diagnostics;
+        self.color_literals = color_literals;
         self.folded
             .retain(|start| self.folds.iter().any(|range| range.start == *start));
         self.rebuild_visible_lines(reset);
@@ -5039,9 +5661,11 @@ impl CodeEditor {
             .cloned()
             .collect::<Vec<_>>();
         extras.sort_by_key(|range| range.start);
+        self.restore_view_selection();
         self.documents.borrow_mut().edit(&self.key, |buffer| {
             buffer.select(primary_match.start, primary_match.end);
         });
+        self.store_view_selection();
         self.extra_cursors = extras;
         self.reveal_caret = true;
         cx.notify();
@@ -5294,9 +5918,11 @@ impl CodeEditor {
             .position(|range| *range == primary)
             .unwrap_or(0);
         let mut positions = Vec::new();
+        self.restore_view_selection();
         self.documents.borrow_mut().edit(&self.key, |buffer| {
             positions = buffer.replace_many(&ranges, text, primary_index);
         });
+        self.store_view_selection();
         self.extra_cursors = positions
             .iter()
             .enumerate()
@@ -5356,9 +5982,11 @@ impl CodeEditor {
             .position(|range| *range == primary || range.contains(&primary.start))
             .unwrap_or(0);
         let mut positions = Vec::new();
+        self.restore_view_selection();
         self.documents.borrow_mut().edit(&self.key, |buffer| {
             positions = buffer.replace_many(&unique, "", primary_index);
         });
+        self.store_view_selection();
         self.extra_cursors = positions
             .iter()
             .enumerate()
@@ -5368,33 +5996,589 @@ impl CodeEditor {
         self.extra_cursors.sort_by_key(|range| range.start);
         cx.notify();
     }
-    fn index_at(&self, position: Point<Pixels>) -> usize {
+    /// Resolves a click on `line_index` to the nearest source index on that
+    /// line, in the first visual row's x-space. A click past the last glyph
+    /// clamps to the row's end instead of spilling into another line.
+    #[cfg(test)]
+    fn click_line(&self, line_index: usize, x_local: Pixels) -> usize {
         let painted = self.painted.borrow();
-        let Some(line) = painted
-            .values()
-            .find(|l| position.y < l.origin.y + l.layout.size(px(LINE_HEIGHT)).height)
-            .or_else(|| painted.values().next_back())
-        else {
+        let Some(line) = painted.get(&line_index) else {
+            return self.starts.get(line_index).copied().unwrap_or(0);
+        };
+        let Some(row) = line.rows.first() else {
+            return line.start;
+        };
+        let display = row.layout.unwrapped_layout.closest_index_for_x(x_local.max(px(0.)));
+        Self::line_source_index(line, row.start + display)
+    }
+    /// Resolves a window-space point against the row that owns `line_index`,
+    /// using only that row's own painted origin. The row identity comes from
+    /// the caller, so no vertical offset can select a different line.
+    fn click_line_at(&self, line_index: usize, position: Point<Pixels>) -> usize {
+        let painted = self.painted.borrow();
+        let Some(line) = painted.get(&line_index) else {
+            return self.starts.get(line_index).copied().unwrap_or(0);
+        };
+        let display = line.display_at(
+            (position.x - line.origin.x).max(px(0.)),
+            position.y - line.origin.y,
+        );
+        Self::line_source_index(line, display)
+    }
+    /// Classifies a left click on a row. Anything left of the row's text origin
+    /// is the gutter and never resolves to a text column; the row identity
+    /// still comes from the caller.
+    fn row_click(&self, line_index: usize, position: Point<Pixels>) -> RowClick {
+        let painted = self.painted.borrow();
+        let gutter = match painted.get(&line_index) {
+            Some(line) => position.x < line.origin.x,
+            None => return RowClick::Text(self.starts.get(line_index).copied().unwrap_or(0)),
+        };
+        drop(painted);
+        if gutter {
+            RowClick::Gutter
+        } else {
+            RowClick::Text(self.click_line_at(line_index, position))
+        }
+    }
+    /// Logical line bounds, excluding the trailing newline.
+    fn line_bounds(&self, line_index: usize) -> (usize, usize) {
+        let start = self.starts.get(line_index).copied().unwrap_or(0);
+        let end = match self.starts.get(line_index + 1) {
+            Some(next) => next.saturating_sub(1),
+            None => self.read(|buffer| buffer.text().len()).unwrap_or(start),
+        };
+        (start, end.max(start))
+    }
+    fn line_of_offset(&self, offset: usize) -> usize {
+        self.starts
+            .partition_point(|start| *start <= offset)
+            .saturating_sub(1)
+    }
+    #[cfg(test)]
+    fn set_test_origin(&mut self, origin: Point<Pixels>) {
+        self.test_origin = origin;
+    }
+    fn line_source_index(line: &PaintedLine, display: usize) -> usize {
+        line.source_index(display.min(line.layout.len()))
+            .min(line.end)
+    }
+    /// Visual rows for `line`, reusing the cached shapes while the buffer
+    /// revision, wrap width, font size and this line's styled runs are
+    /// unchanged. Returning `Arc` keeps a repaint allocation-free.
+    #[allow(clippy::too_many_arguments)]
+    fn visual_rows(
+        &self,
+        line: usize,
+        text: &SharedString,
+        runs: &[TextRun],
+        fallback: &TextRun,
+        key: RowCacheKey,
+        wrap_width: Pixels,
+        text_system: &WindowTextSystem,
+        font_size: Pixels,
+    ) -> Arc<CachedLineRows> {
+        let runs_key = shaped_line_key(text, runs);
+        let cached = self.row_cache.borrow_mut().get(key, line, runs_key);
+        if let Some(rows) = cached {
+            return rows;
+        }
+        let (wrap_width, hanging) =
+            wrap_metrics(text, wrap_width, font_size, text_system, fallback);
+        let rows = Arc::new(shape_visual_rows(
+            text, runs, fallback, wrap_width, hanging, text_system, font_size,
+        ));
+        #[cfg(test)]
+        self.row_shapes
+            .set(self.row_shapes.get() + rows.rows.len());
+        self.row_cache
+            .borrow_mut()
+            .insert(key, line, runs_key, rows)
+    }
+    /// Resolves a window-space point against the painted rows. `x` is clamped
+    /// at the row's text origin, while `gutter` records whether the point was
+    /// left of it, i.e. over the line-number lane rather than the code.
+    fn line_hit(&self, position: Point<Pixels>) -> Option<LineHit> {
+        let painted = self.painted.borrow();
+        // Paint bounds and mouse positions are both window-space in GPUI, but
+        // anchor both to the editor's own origin before comparing so a pane
+        // offset is never mistaken for a text row.
+        let origin = self
+            .bounds
+            .map(|bounds| bounds.origin)
+            .unwrap_or_else(|| point(px(0.), px(0.)));
+        let position = point(position.x - origin.x, position.y - origin.y);
+        let line_top = |line: &PaintedLine| line.origin.y - origin.y;
+        let height = |line: &PaintedLine| px(LINE_HEIGHT) * line.rows.len().max(1) as f32;
+        let distance = |line: &PaintedLine| {
+            let top = line_top(line);
+            let bottom = top + height(line);
+            if position.y < top {
+                top - position.y
+            } else if position.y >= bottom {
+                position.y - bottom
+            } else {
+                px(0.)
+            }
+        };
+        // A wrapped line's band can be taller than the list's uniform row
+        // stride, so prefer the line whose band actually contains the click.
+        let (line_index, line) = painted
+            .iter()
+            .filter(|(_, line)| {
+                let top = line_top(line);
+                position.y >= top && position.y < top + height(line)
+            })
+            .max_by(|(_, left), (_, right)| {
+                left.origin
+                    .y
+                    .partial_cmp(&right.origin.y)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .or_else(|| {
+                painted.iter().min_by(|(_, left), (_, right)| {
+                    distance(left)
+                        .partial_cmp(&distance(right))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            })?;
+        let text_x = line.origin.x - origin.x;
+        let line_height = height(line);
+        Some(LineHit {
+            line: *line_index,
+            x: (position.x - text_x).max(px(0.)),
+            y: (position.y - line_top(line))
+                .max(px(0.))
+                .min((line_height - px(1.)).max(px(0.))),
+            gutter: position.x < text_x,
+        })
+    }
+    fn index_at(&self, position: Point<Pixels>) -> usize {
+        let Some(hit) = self.line_hit(position) else {
             return 0;
         };
-        let local = point(
-            (position.x - line.origin.x).max(px(0.)),
-            (position.y - line.origin.y).max(px(0.)),
-        );
-        let index = line
-            .layout
-            .closest_index_for_position(local, px(LINE_HEIGHT))
-            .unwrap_or_else(|i| i);
-        line.source_index(index).min(line.end)
+        let painted = self.painted.borrow();
+        let Some(line) = painted.get(&hit.line) else {
+            return 0;
+        };
+        let display = line.display_at(hit.x, hit.y);
+        Self::line_source_index(line, display)
     }
+    /// Shared left-click behavior: caret placement plus the focus/menu state
+    /// resets that used to live only on the editor root. Row handlers and the
+    /// root handler both go through this so a click inside a textured row
+    /// behaves exactly like a click on the editor background.
+    fn begin_left_click(
+        &mut self,
+        index: usize,
+        click_count: usize,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.restore_view_selection();
+        self.context_menu = None;
+        window.focus(&self.focus, cx);
+        self.hover_popup = None;
+        self.close_completion(cx);
+        self.close_symbols(cx);
+        self.close_workspace_symbols(cx);
+        self.close_code_actions(cx);
+        self.clear_multi_cursor();
+        self.selecting = true;
+        self.drag_anchor_line = Some(self.line_of_offset(index));
+        self.edit(
+            |b| {
+                if click_count >= 3 {
+                    b.move_to(index, false);
+                    b.line_edge(false, false, false);
+                    b.line_edge(true, false, true);
+                } else if click_count == 2 {
+                    b.move_to(index, false);
+                    b.horizontal(false, false, true);
+                    b.horizontal(true, true, true);
+                } else {
+                    b.move_to(index, shift);
+                }
+            },
+            cx,
+        );
+    }
+    /// VS Code's gutter press: the logical line becomes the selection, so the
+    /// caret never sits at a gutter column.
+    fn begin_gutter_click(
+        &mut self,
+        line_index: usize,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.restore_view_selection();
+        self.context_menu = None;
+        window.focus(&self.focus, cx);
+        self.hover_popup = None;
+        self.close_completion(cx);
+        self.close_symbols(cx);
+        self.close_workspace_symbols(cx);
+        self.close_code_actions(cx);
+        self.clear_multi_cursor();
+        self.selecting = true;
+        self.drag_anchor_line = Some(line_index);
+        let anchor_line = if shift {
+            let anchor = self
+                .read(|buffer| {
+                    let selection = buffer.selection();
+                    if buffer.reversed() {
+                        selection.end
+                    } else {
+                        selection.start
+                    }
+                })
+                .unwrap_or(0);
+            self.line_of_offset(anchor)
+        } else {
+            line_index
+        };
+        let (start, _) = self.line_bounds(anchor_line.min(line_index));
+        let (_, end) = self.line_bounds(anchor_line.max(line_index));
+        self.edit(|buffer| buffer.select(start, end), cx);
+    }
+    /// Extends an active drag. Points left of a row's text origin select whole
+    /// lines from the drag's anchor line, so a selection dragged out of the
+    /// code never collapses to column zero in the gutter.
+    fn extend_drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.restore_view_selection();
+        if let Some(hit) = self.line_hit(position)
+            && hit.gutter
+        {
+            let anchor_line = self.drag_anchor_line.unwrap_or(hit.line);
+            let (start, _) = self.line_bounds(anchor_line.min(hit.line));
+            let (_, end) = self.line_bounds(anchor_line.max(hit.line));
+            self.edit(|buffer| buffer.select(start, end), cx);
+            return;
+        }
+        let index = self.index_at(position);
+        self.edit(|buffer| buffer.move_to(index, true), cx);
+    }
+    /// Tracks whether the pointer is over a gutter row. The render pass turns
+    /// this into the arrow cursor; leaving the editor restores the I-beam.
+    fn update_pointer(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let gutter = self
+            .line_hit(position)
+            .map(|hit| hit.gutter)
+            .unwrap_or(false);
+        if gutter != self.gutter_hover {
+            self.gutter_hover = gutter;
+            cx.notify();
+        }
+    }
+    /// Cursor style the root element paints: the gutter is not text.
+    fn cursor_style(&self) -> CursorStyle {
+        if self.gutter_hover {
+            CursorStyle::Arrow
+        } else {
+            CursorStyle::IBeam
+        }
+    }
+    fn begin_right_click(
+        &mut self,
+        index: usize,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.restore_view_selection();
+        let inside_selection = self
+            .read(|buffer| {
+                let selection = buffer.selection();
+                !selection.is_empty()
+                    && selection.start <= index
+                    && index <= selection.end
+            })
+            .unwrap_or(false);
+        if !inside_selection {
+            self.edit(|b| b.move_to(index, false), cx);
+        }
+        self.context_menu = Some(
+            self.bounds
+                .map(|bounds| position - bounds.origin)
+                .unwrap_or(position),
+        );
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+    /// The colour literal whose swatch contains `position`, if any. The list
+    /// is recorded by the most recent paint, so a hit test never needs layout.
+    fn color_swatch_at(&self, position: Point<Pixels>) -> Option<Range<usize>> {
+        self.color_swatches
+            .borrow()
+            .iter()
+            .find(|swatch| swatch.bounds.contains(&position))
+            .map(|swatch| swatch.range.clone())
+    }
+
+    /// Mount the picker for one literal, anchored at its first glyph and
+    /// clamped inside the editor's own bounds.
+    fn open_color_picker(
+        &mut self,
+        range: Range<usize>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(literal) = self
+            .color_literals
+            .iter()
+            .find(|literal| literal.range == range)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(original) = self
+            .read(|buffer| buffer.text().get(range.clone()).map(str::to_owned))
+            .flatten()
+        else {
+            return;
+        };
+        let Some(revision) = self.read(|buffer| buffer.revision()) else {
+            return;
+        };
+        let (selection, reversed, caret) = self
+            .read(|buffer| (buffer.selection(), buffer.reversed(), buffer.caret()))
+            .unwrap_or((0..0, false, 0));
+        let (anchor_offset, caret_offset) = if reversed {
+            (selection.end, caret)
+        } else {
+            (selection.start, caret)
+        };
+        let anchor = self
+            .color_swatches
+            .borrow()
+            .iter()
+            .find(|swatch| swatch.range == range)
+            .map(|swatch| point(swatch.bounds.right(), swatch.bounds.top()))
+            .unwrap_or(position);
+        // A second swatch commits the previous session first.
+        self.close_color_picker(cx);
+        let picker = cx.new(|cx| ColorPicker::new(original.clone(), literal.value, cx));
+        let picker_id = picker.entity_id();
+        let picker_focus = picker.read(cx).focus_handle(cx);
+        let subscription = cx.subscribe(
+            &picker,
+            |this, emitter, event: &ColorPickerEvent, cx| {
+                this.on_color_picker_event(emitter.entity_id(), event, cx);
+            },
+        );
+        picker.update(cx, |picker, cx| picker.focus(window, cx));
+        self.color_picker = Some(ColorPickerSession {
+            picker,
+            picker_id,
+            range,
+            original,
+            focus: picker_focus,
+            anchor,
+            anchor_offset,
+            caret_offset,
+            revision,
+            _subscription: subscription,
+        });
+        self.color_restore_focus = false;
+        cx.notify();
+    }
+
+    /// Write the picker's current text over the session range. The edit goes
+    /// through [`TextBuffer::mark`], which keeps one composition snapshot for
+    /// the whole session so unrelated changes still land as separate undos.
+    fn apply_color_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(range) = self.color_picker.as_ref().map(|session| session.range.clone()) else {
+            return;
+        };
+        if self
+            .read(|buffer| range.end > buffer.text().len())
+            .unwrap_or(true)
+        {
+            self.close_color_picker(cx);
+            return;
+        }
+        let (anchor_offset, caret_offset) = {
+            let session = self.color_picker.as_ref().expect("picker session");
+            (
+                shift_color_offset(session.anchor_offset, &range, text.len()),
+                shift_color_offset(session.caret_offset, &range, text.len()),
+            )
+        };
+        let start = range.start;
+        let new_range = start..start + text.len();
+        let new_text = text.to_owned();
+        self.edit(
+            move |buffer| {
+                buffer.mark(range, &new_text, None);
+                buffer.marked = None;
+                buffer.select(anchor_offset, caret_offset);
+            },
+            cx,
+        );
+        let revision = self.read(|buffer| buffer.revision()).unwrap_or_default();
+        if let Some(session) = self.color_picker.as_mut() {
+            session.range = new_range;
+            session.anchor_offset = anchor_offset;
+            session.caret_offset = caret_offset;
+            session.revision = revision;
+        }
+    }
+
+    /// Put the literal's original text back without ending the session, so the
+    /// caller can then close it as one transaction.
+    fn restore_color_original(&mut self, cx: &mut Context<Self>) {
+        let Some((range, original)) = self
+            .color_picker
+            .as_ref()
+            .map(|session| (session.range.clone(), session.original.clone()))
+        else {
+            return;
+        };
+        if self
+            .read(|buffer| range.end > buffer.text().len())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let (anchor_offset, caret_offset) = {
+            let session = self.color_picker.as_ref().expect("picker session");
+            (
+                shift_color_offset(session.anchor_offset, &range, original.len()),
+                shift_color_offset(session.caret_offset, &range, original.len()),
+            )
+        };
+        let start = range.start;
+        let restored = original.clone();
+        self.edit(
+            move |buffer| {
+                buffer.mark(range, &restored, None);
+                buffer.marked = None;
+                buffer.select(anchor_offset, caret_offset);
+            },
+            cx,
+        );
+        let revision = self.read(|buffer| buffer.revision()).unwrap_or_default();
+        if let Some(session) = self.color_picker.as_mut() {
+            session.range = start..start + original.len();
+            session.anchor_offset = anchor_offset;
+            session.caret_offset = caret_offset;
+            session.revision = revision;
+        }
+    }
+
+    /// Close the popup, committing the marked-text transaction as one undo
+    /// step (the whole picker drag) instead of one per colour change.
+    fn close_color_picker(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.color_picker.take() else {
+            return;
+        };
+        self.color_closed_focus = Some(session.focus.clone());
+        drop(session);
+        self.documents
+            .borrow_mut()
+            .edit(&self.key, TextBuffer::unmark);
+        self.color_restore_focus = true;
+        cx.notify();
+    }
+
+    fn on_color_picker_event(
+        &mut self,
+        source: EntityId,
+        event: &ColorPickerEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .color_picker
+            .as_ref()
+            .is_none_or(|session| session.picker_id != source)
+        {
+            return;
+        }
+        match event {
+            ColorPickerEvent::ColorChanged { text } => {
+                let confirmed = self
+                    .color_picker
+                    .as_ref()
+                    .is_some_and(|session| session.picker.read(cx).is_confirmed());
+                self.apply_color_text(text, cx);
+                if confirmed {
+                    self.close_color_picker(cx);
+                }
+            }
+            ColorPickerEvent::ColorCancelled => {
+                self.restore_color_original(cx);
+                self.close_color_picker(cx);
+            }
+        }
+    }
+
+    /// Commit the popup when a change that the picker did not make lands in
+    /// the buffer (external reload, another view editing the same document,
+    /// typing after the editor regained focus).
+    fn reconcile_color_picker(&mut self, cx: &mut Context<Self>) {
+        let Some(revision) = self.read(|buffer| buffer.revision()) else {
+            return;
+        };
+        if self
+            .color_picker
+            .as_ref()
+            .is_some_and(|session| session.revision != revision)
+        {
+            self.close_color_picker(cx);
+        }
+    }
+
+    fn render_color_picker(&self) -> Option<AnyElement> {
+        let session = self.color_picker.as_ref()?;
+        let editor = self.bounds?;
+        let width = f32::from(editor.size.width);
+        let height = f32::from(editor.size.height);
+        let local = session.anchor - editor.origin;
+        let left = f32::from(local.x).clamp(8.0, (width - PICKER_PANEL_WIDTH - 8.0).max(8.0));
+        let bottom_limit = (height - PICKER_ESTIMATED_HEIGHT - 8.0).max(8.0);
+        let below = f32::from(local.y) + 18.0;
+        let top = if below <= bottom_limit {
+            below
+        } else {
+            f32::from(local.y) - PICKER_ESTIMATED_HEIGHT - 8.0
+        }
+        .clamp(8.0, bottom_limit);
+        let picker = session.picker.clone();
+        Some(
+            div()
+                .id("editor-color-picker")
+                .debug_selector(|| "editor-color-picker".into())
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .child(picker)
+                .into_any_element(),
+        )
+    }
+
     fn position_at(&self, index: usize) -> Option<Point<Pixels>> {
         let painted = self.painted.borrow();
         let line = painted
             .values()
             .find(|line| index >= line.start && index <= line.end)?;
-        line.layout
-            .position_for_index(line.display_index(index), px(LINE_HEIGHT))
-            .map(|p| line.origin + p)
+        line.position(line.display_index(index))
+    }
+    /// The list rows the viewport can show, in list-item space. This comes
+    /// from the list's scroll state and the viewport height, never from the
+    /// painted map: a row inserted by the edit that requested the reveal has
+    /// not been painted yet.
+    fn visible_row_range(&self) -> Option<Range<usize>> {
+        let bounds = self.bounds?;
+        let scroll = self.list.logical_scroll_top();
+        // Rows start below the list's 10px top inset (the list padding in
+        // `render`); a partially scrolled first row exposes one extra row.
+        let usable = (f32::from(bounds.size.height) - 10. + f32::from(scroll.offset_in_item))
+            .max(LINE_HEIGHT);
+        let rows = ((usable / LINE_HEIGHT).ceil() as usize).max(1);
+        Some(scroll.item_ix..scroll.item_ix + rows)
     }
     fn menu_key(&mut self, key: &str, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.on_key(
@@ -5424,6 +6608,14 @@ impl CodeEditor {
         }
     }
 
+    pub fn set_workspace_paths(
+        &mut self,
+        paths: Vec<crate::completion::WorkspacePath>,
+        _cx: &mut Context<Self>,
+    ) {
+        self.workspace_paths = paths;
+    }
+
     fn open_completion(&mut self, cx: &mut Context<Self>) {
         if !self.extra_cursors.is_empty() {
             return;
@@ -5440,18 +6632,23 @@ impl CodeEditor {
         if marked {
             return;
         }
-        let range = crate::completion::word_range_at_lang(&text, caret, &self.key.rel);
+        let range = crate::completion::completion_range_at(&text, caret, &self.key.rel);
         let prefix = text[range.start..caret].to_owned();
         let current = text[range.clone()].to_owned();
-        let mut items = crate::completion::completions_at(
+        let mut items = crate::completion::completions_at_with_paths(
             &text,
             caret,
             &prefix,
             crate::completion::MAX_COMPLETIONS,
             &self.key.rel,
+            &self.workspace_paths,
         );
-        if prefix == current {
-            items.retain(|item| item != &current);
+        // A fully typed element or attribute name still has a useful item:
+        // accepting it inserts `></tag>` or `=""`, unlike a prose word.
+        if prefix == current
+            && !crate::completion::in_html_name_context(&text, caret, &self.key.rel)
+        {
+            items.retain(|item| item.label != current);
         }
         if items.is_empty() {
             self.close_completion(cx);
@@ -5478,7 +6675,7 @@ impl CodeEditor {
         let Some(typed) = text[..caret].chars().next_back() else {
             return;
         };
-        if !quick_suggestion_trigger(&self.key.rel, typed)
+        if !quick_suggestion_trigger(&self.key.rel, typed, &text, caret)
             || quick_suggestion_in_comment(&text, caret)
         {
             return;
@@ -5489,7 +6686,17 @@ impl CodeEditor {
                 .timer(Duration::from_millis(25))
                 .await;
             let _ = this.update(cx, |editor, cx| {
-                if editor.completion_generation == generation && !editor.completion_open {
+                if editor.completion_generation != generation || editor.completion_open {
+                    return;
+                }
+                // The buffer must still be exactly what was typed when the
+                // timer was scheduled; a later edit or caret move wins.
+                let unchanged = editor
+                    .read(|buffer| {
+                        buffer.caret() == caret && buffer.text() == text.as_str()
+                    })
+                    .unwrap_or(false);
+                if unchanged {
                     editor.open_completion(cx);
                 }
             });
@@ -5515,22 +6722,25 @@ impl CodeEditor {
             self.close_completion(cx);
             return;
         }
-        let range = crate::completion::word_range_at_lang(&text, caret, &self.key.rel);
+        let range = crate::completion::completion_range_at(&text, caret, &self.key.rel);
         if caret < range.start || caret > range.end {
             self.close_completion(cx);
             return;
         }
         let prefix = text[range.start..caret].to_owned();
         let current = text[range.clone()].to_owned();
-        let mut items = crate::completion::completions_at(
+        let mut items = crate::completion::completions_at_with_paths(
             &text,
             caret,
             &prefix,
             crate::completion::MAX_COMPLETIONS,
             &self.key.rel,
+            &self.workspace_paths,
         );
-        if prefix == current {
-            items.retain(|item| item != &current);
+        if prefix == current
+            && !crate::completion::in_html_name_context(&text, caret, &self.key.rel)
+        {
+            items.retain(|item| item.label != current);
         }
         if items.is_empty() {
             self.close_completion(cx);
@@ -5575,10 +6785,10 @@ impl CodeEditor {
             self.close_completion(cx);
             return false;
         }
-        let caret = range.start + item.len();
+        let caret = range.start + item.caret;
         self.edit(
             move |buffer| {
-                buffer.replace(range, &item);
+                buffer.replace(range, &item.insert);
                 buffer.select(caret, caret);
             },
             cx,
@@ -6063,6 +7273,28 @@ impl CodeEditor {
         self.edit(move |buffer| buffer.select(offset, offset), cx);
     }
 
+    /// Test-only view into this pane's scroll offset, so a split test can
+    /// prove one group's scroll did not move the other.
+    #[cfg(test)]
+    pub fn scroll_offset_for_test(&self) -> gpui::ListOffset {
+        self.list.logical_scroll_top()
+    }
+
+    /// Test-only view of this pane's own caret and selection.
+    #[cfg(test)]
+    pub fn view_state_for_test(&self) -> (usize, std::ops::Range<usize>) {
+        (self.view_caret(), self.view_selection())
+    }
+
+    /// Test-only check that the shared buffer already carries `needle`.
+    #[cfg(test)]
+    pub fn buffer_contains_for_test(&self, needle: &str) -> bool {
+        self.documents
+            .borrow()
+            .get(&self.key)
+            .is_some_and(|document| document.buffer.text().contains(needle))
+    }
+
     fn close_workspace_symbols(&mut self, cx: &mut Context<Self>) {
         if self.workspace_symbols_open {
             self.workspace_symbols_open = false;
@@ -6423,11 +7655,7 @@ impl CodeEditor {
             .left(px(left))
             .when_some(top, |menu, top| menu.top(px(top)))
             .when(top.is_none(), |menu| {
-                menu.bottom(px(if self.diagnostics.is_empty() {
-                    12.
-                } else {
-                    48.
-                }))
+                menu.bottom(px(12.))
             })
             .w(px(224.))
             .max_h(px(190.))
@@ -6451,13 +7679,13 @@ impl CodeEditor {
             let selected = index == self.completion_selected;
             let id = format!("editor-completion-{index}");
             let selector = id.clone();
-            let value = item.clone();
+            let label = item.label.clone();
             menu = menu.child(
                 div()
                     .id(SharedString::from(id))
                     .debug_selector(move || selector.clone())
                     .role(Role::ListBoxOption)
-                    .aria_label(value.clone())
+                    .aria_label(label.clone())
                     .aria_selected(selected)
                     .px(px(8.))
                     .h(px(24.))
@@ -6477,7 +7705,7 @@ impl CodeEditor {
                             cx.stop_propagation();
                         }),
                     )
-                    .child(SharedString::from(value)),
+                    .child(SharedString::from(label)),
             );
         }
         menu.into_any_element()
@@ -6531,13 +7759,18 @@ impl CodeEditor {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_view_selection();
         if self.context_menu.is_some() && event.keystroke.key == "escape" {
             self.context_menu = None;
             cx.notify();
             cx.stop_propagation();
             return;
         }
-        self.completion_generation = self.completion_generation.wrapping_add(1);
+        // Key events with no key name are cancellation/replay artifacts, not
+        // user input: they must not invalidate a pending suggestion timer.
+        if !event.keystroke.key.is_empty() {
+            self.completion_generation = self.completion_generation.wrapping_add(1);
+        }
         if self.hover_popup.take().is_some() {
             cx.notify();
         }
@@ -7348,6 +8581,27 @@ impl EntityInputHandler for CodeEditor {
                         return;
                     }
                     let caret = b.selection().start;
+                    if selection.is_empty()
+                        && policy.html_tag
+                        && matches!(typed, '=' | '"' | '\'')
+                    {
+                        let action = html_typing_action(typed, b.text(), caret);
+                        match action {
+                            HtmlTypingAction::AttributeEquals => {
+                                b.insert("=\"\"");
+                                b.move_to(caret + 2, false);
+                            }
+                            HtmlTypingAction::Pair(close) => {
+                                b.insert(&format!("{typed}{close}"));
+                                b.move_to(caret + typed.len_utf8(), false);
+                            }
+                            HtmlTypingAction::Skip => {
+                                b.move_to(caret + typed.len_utf8(), false);
+                            }
+                            HtmlTypingAction::Plain => b.type_text(range, text),
+                        }
+                        return;
+                    }
                     let action = {
                         let current = b.text();
                         if typed == '*' && comment_auto_close(&rel, current, caret) {
@@ -7570,6 +8824,169 @@ fn line_text_runs(
     runs
 }
 
+/// Slice gap-free styled runs to the byte range one visual row carries. The
+/// shaper expects runs that cover exactly the text it is given, so a partial
+/// row would otherwise log and drop styling.
+fn row_runs(runs: &[TextRun], start: usize, end: usize, fallback: &TextRun) -> Vec<TextRun> {
+    let mut sliced = Vec::with_capacity(runs.len().min(8));
+    let mut cursor = 0usize;
+    for run in runs {
+        let run_end = cursor + run.len;
+        let from = cursor.max(start);
+        let to = run_end.min(end);
+        if from < to {
+            let mut run = run.clone();
+            run.len = to - from;
+            sliced.push(run);
+        }
+        cursor = run_end;
+    }
+    let covered = sliced.iter().map(|run| run.len).sum::<usize>();
+    if covered != end.saturating_sub(start) {
+        let mut run = fallback.clone();
+        run.len = end.saturating_sub(start);
+        return vec![run];
+    }
+    sliced
+}
+
+/// Identity of the text and style a cached row was shaped from. A line's rows
+/// are reusable only while its own bytes, fonts and decoration colors are
+/// unchanged, so the key is content-addressed rather than revision-based: a
+/// placeholder frame before a document loads cannot leave rows behind, and an
+/// edit on another line never invalidates this one.
+fn shaped_line_key(text: &str, runs: &[TextRun]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    for run in runs {
+        run.len.hash(&mut hasher);
+        run.font.family.as_ref().hash(&mut hasher);
+        for channel in [run.color.h, run.color.s, run.color.l, run.color.a] {
+            channel.to_bits().hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+/// Wrapping column and hanging indent for one logical line.
+///
+/// The indent is taken out of the wrap column: continuation rows are painted at
+/// that indent, so shaping every row to the narrower column keeps each row's
+/// right edge at the wrap column instead of letting indented text run past the
+/// pane and get clipped. Row 0 therefore wraps a little earlier than it
+/// strictly could; that is what VS Code does with `wrappingIndent: "same"`.
+///
+/// Tabs are already expanded to spaces by the display text, so the indent is a
+/// plain prefix. The indent is capped at four fifths of the pane so a
+/// pathological indentation cannot collapse the column to one glyph per row;
+/// `hanging + column` never exceeds the pane's wrap width either way.
+fn wrap_metrics(
+    text: &str,
+    wrap_width: Pixels,
+    font_size: Pixels,
+    text_system: &WindowTextSystem,
+    run: &TextRun,
+) -> (Pixels, Pixels) {
+    let indent = text
+        .bytes()
+        .take_while(|byte| *byte == b' ' || *byte == b'\t')
+        .count();
+    if indent == 0 {
+        return (wrap_width, px(0.));
+    }
+    let mut run = run.clone();
+    run.len = indent;
+    let measured = text_system
+        .shape_line(SharedString::new(&text[..indent]), font_size, &[run], None)
+        .width();
+    let hanging = measured.min(wrap_width * 0.8);
+    ((wrap_width - hanging).max(px(1.)), hanging)
+}
+
+/// Split one logical line's shaped text into the visual rows implied by
+/// `wrap_boundaries`, shaping each row on its own byte range. The first row
+/// keeps the text origin; every continuation row starts at the logical line's
+/// leading indentation, exactly like VS Code's default `wrappingIndent`.
+fn shape_visual_rows(
+    text: &SharedString,
+    runs: &[TextRun],
+    fallback: &TextRun,
+    wrap_width: Pixels,
+    hanging: Pixels,
+    text_system: &WindowTextSystem,
+    font_size: Pixels,
+) -> CachedLineRows {
+    let whole = text_system
+        .shape_text(text.clone(), font_size, runs, Some(wrap_width), None)
+        .unwrap_or_default()
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let len = text.len();
+    let mut starts = Vec::with_capacity(whole.wrap_boundaries.len() + 2);
+    starts.push(0usize);
+    for boundary in &whole.wrap_boundaries {
+        let Some(run) = whole.runs().get(boundary.run_ix) else {
+            continue;
+        };
+        let Some(glyph) = run.glyphs.get(boundary.glyph_ix) else {
+            continue;
+        };
+        let index = glyph.index.min(len);
+        if index > *starts.last().unwrap() {
+            starts.push(index);
+        }
+    }
+    if *starts.last().unwrap() < len {
+        starts.push(len);
+    }
+    let mut rows = Vec::with_capacity(starts.len().saturating_sub(1));
+    for (index, pair) in starts.windows(2).enumerate() {
+        let (start, end) = (pair[0], pair[1]);
+        let row_text = SharedString::new(&text[start..end]);
+        let row_runs = row_runs(runs, start, end, fallback);
+        let layout = text_system
+            .shape_text(row_text, font_size, &row_runs, None, None)
+            .unwrap_or_default()
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        rows.push(CachedRow {
+            start,
+            end,
+            x: if index == 0 { px(0.) } else { hanging },
+            layout: Arc::new(layout),
+        });
+    }
+    if rows.is_empty() {
+        // An empty line still owns one (empty) row so caret placement and
+        // hit-testing never index into an empty vector.
+        let layout = text_system
+            .shape_text(
+                text.clone(),
+                font_size,
+                std::slice::from_ref(fallback),
+                None,
+                None,
+            )
+            .unwrap_or_default()
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        rows.push(CachedRow {
+            start: 0,
+            end: 0,
+            x: px(0.),
+            layout: Arc::new(layout),
+        });
+    }
+    CachedLineRows {
+        whole: Arc::new(whole),
+        rows,
+    }
+}
+
 /// Per-line caches keyed by logical line index.
 type LineSpans = std::sync::Arc<Vec<std::sync::Arc<Vec<crate::syntax::Span>>>>;
 type LineBracketColors = std::sync::Arc<Vec<std::sync::Arc<Vec<(Range<usize>, usize)>>>>;
@@ -7617,13 +9034,20 @@ impl Element for CodeLine {
                         _ => None,
                     })
                     .unwrap_or(px(400.));
+                let (wrap_width, _) = wrap_metrics(
+                    &text,
+                    (width - px(12.)).max(px(1.)),
+                    font_size,
+                    window.text_system(),
+                    &run,
+                );
                 let shaped = window
                     .text_system()
                     .shape_text(
                         text.clone(),
                         font_size,
                         std::slice::from_ref(&run),
-                        Some((width - px(12.)).max(px(1.))),
+                        Some(wrap_width),
                         None,
                     )
                     .unwrap_or_default();
@@ -7691,25 +9115,60 @@ impl Element for CodeLine {
                 editor.last_painted_runs.extend(painted_colors);
             });
         }
-        let layout = window
-            .text_system()
-            .shape_text(
-                self.text.clone(),
-                style.font_size.to_pixels(window.rem_size()),
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        // The pane's wrap column. Each line narrows it by its own indentation
+        // inside `visual_rows`, so the cache key stays pane-wide.
+        let wrap_width = (bounds.size.width - px(12.)).max(px(1.));
+        // One styled run covering the whole line is the fallback for text
+        // whose run slicing loses coverage; it keeps the shaper silent.
+        let mut fallback = style.to_run(self.text.len());
+        fallback.color = theme.text.into();
+        let text_system = window.text_system().clone();
+        let (layout, rows) = {
+            let editor = self.editor.read(cx);
+            let key = RowCacheKey {
+                wrap_width: f32::from(wrap_width).to_bits(),
+                font_size: f32::from(font_size).to_bits(),
+            };
+            let rows = editor.visual_rows(
+                self.index,
+                &self.text,
                 &runs,
-                Some((bounds.size.width - px(12.)).max(px(1.))),
-                None,
-            )
-            .unwrap_or_default()
-            .into_iter()
-            .next()
-            .unwrap();
+                &fallback,
+                key,
+                wrap_width,
+                &text_system,
+                font_size,
+            );
+            (rows.whole.clone(), rows)
+        };
+
+        #[cfg(test)]
+        let origin = bounds.origin + self.editor.read(cx).test_origin;
+        #[cfg(not(test))]
+        let origin = bounds.origin;
+
+        let rows = rows
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| PaintedRow {
+                start: row.start,
+                end: row.end,
+                origin: point(
+                    origin.x + row.x,
+                    origin.y + px(LINE_HEIGHT) * index as f32,
+                ),
+                layout: row.layout.clone(),
+            })
+            .collect();
 
         PaintedLine {
             start: self.start,
             end: self.end,
-            origin: bounds.origin,
-            layout: Arc::new(layout),
+            origin,
+            layout,
+            rows,
             mapping: self.mapping.clone(),
         }
     }
@@ -7717,7 +9176,7 @@ impl Element for CodeLine {
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
+        _bounds: Bounds<Pixels>,
         _: &mut (),
         line: &mut PaintedLine,
         window: &mut Window,
@@ -7737,49 +9196,72 @@ impl Element for CodeLine {
             )
         });
         let theme = Theme::default();
-        let guide_levels = editor.indent_guides.get(self.index).copied().unwrap_or(0);
-        if guide_levels > 0 {
-            let indent_width = if self.text.len() >= INDENT_SIZE {
-                line.layout.unwrapped_layout.x_for_index(INDENT_SIZE)
-            } else {
-                let style = window.text_style();
-                window
-                    .text_system()
-                    .shape_line(
-                        "    ".into(),
-                        style.font_size.to_pixels(window.rem_size()),
-                        &[style.to_run(4)],
-                        None,
-                    )
-                    .width()
+        // VS Code's active bracket-pair guide: one rule at the opening tag's
+        // `<` column. It starts on the line *below* the opening tag — the tag's
+        // own row has no segment — and runs down to the closing tag, where the
+        // last segment stops at the tag rather than the row's bottom. Painting
+        // the opening row made the rule read as one line too early, and a full
+        // closing row made it read as one line too late.
+        let active_guide = editor
+            .active_bracket_guide
+            .as_ref()
+            .filter(|guide| {
+                guide.open_line < guide.close_line
+                    && guide.open_line < self.index
+                    && self.index <= guide.close_line
+            });
+        if let Some(guide) = active_guide {
+            let measured_col = line
+                .mapping
+                .iter()
+                .find(|(_, source)| *source >= guide.open_col)
+                .map(|(display, _)| *display);
+            let x = match guide.x.get() {
+                Some(x) => x,
+                None => {
+                    let x = match measured_col {
+                        Some(display_col) => {
+                            line.layout.unwrapped_layout.x_for_index(display_col)
+                        }
+                        // No glyph at or past the guide column on this line.
+                        // Measure the column itself instead of falling back to
+                        // the line's (zero) width.
+                        None => measure_columns(guide.open_col, window),
+                    };
+                    if measured_col.is_some() || self.index == guide.open_line {
+                        guide.x.set(Some(x));
+                    }
+                    x
+                }
             };
-            for level in 0..guide_levels {
-                let x = px(f32::from(indent_width) * level as f32);
-                window.paint_quad(fill(
-                    Bounds::new(
-                        bounds.origin + point(x, px(0.)),
-                        size(px(1.), px(LINE_HEIGHT)),
-                    ),
-                    theme.faint.opacity(0.22),
-                ));
-            }
+            // The rule spans every visual row of a wrapped container line, so
+            // a wrapped opening tag keeps one continuous guide instead of a
+            // stub on its first row only. On the closing tag's line it stops at
+            // the tag's own row centre: VS Code's guide ends at the closing
+            // bracket, not at the bottom of that row (which reads as one line
+            // past the tag).
+            let height = if self.index == guide.close_line {
+                px(LINE_HEIGHT / 2.0)
+            } else {
+                px(LINE_HEIGHT) * line.rows.len().max(1) as f32
+            };
+            window.paint_quad(fill(
+                Bounds::new(line.origin + point(x, px(0.)), size(px(1.), height)),
+                theme.faint.opacity(0.6),
+            ));
+            #[cfg(test)]
+            editor.painted_guides.borrow_mut().push(PaintedBracketGuide {
+                line: self.index,
+                column: guide.open_col,
+                x: f32::from(x),
+                rows: line.rows.len(),
+                height: f32::from(height),
+            });
         }
         if let Some((selection, caret, marked, extras, occurrences, brackets, caret_opacity)) = state {
-            if caret >= line.start && caret <= line.end {
-                window.paint_quad(fill(bounds, editor_selection_fill(&theme)));
-            }
-            let boundaries = std::iter::once(0)
-                .chain(
-                    line.layout
-                        .wrap_boundaries
-                        .iter()
-                        .map(|b| line.layout.runs()[b.run_ix].glyphs[b.glyph_ix].index),
-                )
-                .chain(std::iter::once(line.layout.len()))
-                .collect::<Vec<_>>();
-            for (row, pair) in boundaries.windows(2).enumerate() {
-                let source_start = line.source_index(pair[0]);
-                let source_end = line.source_index(pair[1]);
+            for row in &line.rows {
+                let source_start = line.source_index(row.start);
+                let source_end = line.source_index(row.end);
                 let first = editor
                     .find_matches
                     .ranges
@@ -7788,114 +9270,112 @@ impl Element for CodeLine {
                     .iter()
                     .take_while(|range| range.start < source_end)
                 {
-                    let start = found.start.max(source_start);
-                    let end = found.end.min(source_end);
-                    if start < end {
-                        let layout = &line.layout.unwrapped_layout;
-                        let left = layout.x_for_index(line.display_index(start))
-                            - layout.x_for_index(pair[0]);
-                        let right = layout.x_for_index(line.display_index(end))
-                            - layout.x_for_index(pair[0]);
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                line.origin + point(left, px(LINE_HEIGHT) * row),
-                                size((right - left).max(px(1.)), px(LINE_HEIGHT)),
-                            ),
-                            theme.accent.opacity(0.22),
-                        ));
-                    }
+                    paint_row_range(window, line, row, found, theme.accent.opacity(0.22));
                 }
                 for bracket in &brackets {
-                    let start = bracket.start.max(source_start);
-                    let end = bracket.end.min(source_end);
-                    if start >= end {
-                        continue;
-                    }
-                    let layout = &line.layout.unwrapped_layout;
-                    let left =
-                        layout.x_for_index(line.display_index(start)) - layout.x_for_index(pair[0]);
-                    let right =
-                        layout.x_for_index(line.display_index(end)) - layout.x_for_index(pair[0]);
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            line.origin + point(left, px(LINE_HEIGHT) * row),
-                            size((right - left).max(px(1.)), px(LINE_HEIGHT)),
-                        ),
-                        theme.accent.opacity(0.24),
-                    ));
+                    paint_row_range(window, line, row, bracket, theme.accent.opacity(0.24));
                 }
                 for occurrence in &occurrences {
-                    let start = occurrence.start.max(source_start);
-                    let end = occurrence.end.min(source_end);
-                    if start >= end {
-                        continue;
-                    }
-                    let layout = &line.layout.unwrapped_layout;
-                    let left =
-                        layout.x_for_index(line.display_index(start)) - layout.x_for_index(pair[0]);
-                    let right =
-                        layout.x_for_index(line.display_index(end)) - layout.x_for_index(pair[0]);
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            line.origin + point(left, px(LINE_HEIGHT) * row),
-                            size((right - left).max(px(1.)), px(LINE_HEIGHT)),
-                        ),
-                        theme.accent.opacity(0.13),
-                    ));
+                    paint_row_range(window, line, row, occurrence, theme.accent.opacity(0.13));
                 }
-                let mut paint_range = |start: usize, end: usize| {
-                    let start = start.max(source_start);
-                    let end = end.min(source_end);
-                    if start >= end {
-                        return;
-                    }
-                    let layout = &line.layout.unwrapped_layout;
-                    let left =
-                        layout.x_for_index(line.display_index(start)) - layout.x_for_index(pair[0]);
-                    let right =
-                        layout.x_for_index(line.display_index(end)) - layout.x_for_index(pair[0]);
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            line.origin + point(left, px(LINE_HEIGHT) * row),
-                            size((right - left).max(px(1.)), px(LINE_HEIGHT)),
-                        ),
-                        editor_selection_fill(&theme),
-                    ));
-                };
-                paint_range(selection.start, selection.end);
+                paint_row_range(window, line, row, &selection, editor_selection_fill(&theme));
                 for extra in &extras {
-                    paint_range(extra.start, extra.end);
+                    paint_row_range(window, line, row, extra, editor_selection_fill(&theme));
                 }
             }
             if let Some(marked) = marked {
-                let start = marked.start.max(line.start);
-                let end = marked.end.min(line.end);
-                if start < end
-                    && let Some(pos) = line
-                        .layout
-                        .position_for_index(line.display_index(start), px(LINE_HEIGHT))
-                {
-                    let end = line
-                        .layout
-                        .position_for_index(line.display_index(end), px(LINE_HEIGHT))
-                        .unwrap_or(pos);
+                // The IME underline follows each row's own origin, so marked
+                // text on a continuation row sits at the hanging indent.
+                for row in &line.rows {
+                    let Some((left, right)) = line.range_on_row(row, &marked) else {
+                        continue;
+                    };
                     window.paint_quad(fill(
                         Bounds::new(
-                            line.origin + pos + point(px(0.), px(LINE_HEIGHT - 1.)),
-                            size((end.x - pos.x).max(px(2.)), px(1.)),
+                            point(left, row.origin.y + px(LINE_HEIGHT - 1.)),
+                            size((right - left).max(px(2.)), px(1.)),
                         ),
                         theme.text,
                     ));
                 }
             }
-            let _ = line.layout.paint(
-                line.origin,
-                px(LINE_HEIGHT),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+            // Rows paint their own shaped text at their own origin, so a
+            // continuation row starts at the line's indentation and never at
+            // column zero of the pane.
+            #[cfg(test)]
+            let painted_rows = editor.painted_rows.clone();
+            for row in &line.rows {
+                #[cfg(test)]
+                painted_rows.borrow_mut().push(PaintedTextRow {
+                    line: self.index,
+                    start: row.start,
+                    x: f32::from(row.origin.x),
+                    y: f32::from(row.origin.y),
+                });
+                let _ = row.layout.paint(
+                    row.origin,
+                    px(LINE_HEIGHT),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+            // Colour swatches are inline elements: this line's display text
+            // already carries a reserved placeholder run before each literal,
+            // so the square sits in its own space and the value starts after
+            // it. Nothing is shrunk or overlaid on the text before the literal.
+            // Geometry is recorded here for the next mouse-down hit test.
+            let editor = self.editor.read(cx);
+            let style = window.text_style();
+            let font_size = style.font_size.to_pixels(window.rem_size());
+            let mut swatches = editor.color_swatches.borrow_mut();
+            for literal in &editor.color_literals {
+                if literal.range.start < self.start || literal.range.start >= self.end {
+                    continue;
+                }
+                let Some(reserved) = line.placeholder(literal.range.start) else {
+                    continue;
+                };
+                let Some(row) = line.rows.get(line.row_index_for_display(reserved.start)) else {
+                    continue;
+                };
+                // A placeholder is a short space run, so it normally sits whole
+                // inside one wrapped row; clip defensively if a break split it.
+                let from = reserved.start.max(row.start) - row.start;
+                let to = reserved.end.min(row.end).saturating_sub(row.start);
+                if to <= from {
+                    continue;
+                }
+                let layout = &row.layout.unwrapped_layout;
+                let left = row.origin.x + layout.x_for_index(from);
+                let span = (layout.x_for_index(to) - layout.x_for_index(from)).max(px(0.));
+                // Exactly `0.8em`, centred in the reserved run whose total is
+                // `1.2em`; the remaining `0.2em` on each side is the margin.
+                let square = (font_size * SWATCH_SIZE_EM).min(span);
+                let top = row.origin.y + px((LINE_HEIGHT - f32::from(square)) * 0.5);
+                let bounds = Bounds::new(
+                    point(left + (span - square) * 0.5, top),
+                    gpui::size(square, square),
+                );
+                paint_color_swatch(window, bounds, literal.value, &theme);
+                swatches.push(ColorSwatch {
+                    range: literal.range.clone(),
+                    bounds,
+                    #[cfg(test)]
+                    reserved: Bounds::new(
+                        point(left, row.origin.y),
+                        gpui::size(span, px(LINE_HEIGHT)),
+                    ),
+                    #[cfg(test)]
+                    font_size,
+                    #[cfg(test)]
+                    border: SWATCH_BORDER,
+                    #[cfg(test)]
+                    radius: SWATCH_RADIUS,
+                });
+            }
+            drop(swatches);
             if focus.is_focused(window) && caret_opacity > 0.01 {
                 let primary = selection.is_empty().then_some(caret);
                 for caret in primary.into_iter().chain(
@@ -7907,12 +9387,9 @@ impl Element for CodeLine {
                     if caret < line.start || caret > line.end {
                         continue;
                     }
-                    if let Some(pos) = line
-                        .layout
-                        .position_for_index(line.display_index(caret), px(LINE_HEIGHT))
-                    {
+                    if let Some(position) = line.position(line.display_index(caret)) {
                         window.paint_quad(fill(
-                            Bounds::new(line.origin + pos, size(px(1.), px(LINE_HEIGHT))),
+                            Bounds::new(position, size(px(1.), px(LINE_HEIGHT))),
                             theme.text.opacity(caret_opacity),
                         ));
                     }
@@ -7923,6 +9400,98 @@ impl Element for CodeLine {
         painted.borrow_mut().insert(self.index, line.clone());
     }
 }
+/// Paint the part of `range` that falls on one visual row, at that row's own
+/// origin. A range spanning a soft wrap paints one segment per row.
+fn paint_row_range(
+    window: &mut Window,
+    line: &PaintedLine,
+    row: &PaintedRow,
+    range: &Range<usize>,
+    color: gpui::Rgba,
+) {
+    let Some((left, right)) = line.range_on_row(row, range) else {
+        return;
+    };
+    window.paint_quad(fill(
+        Bounds::new(
+            point(left, row.origin.y),
+            size((right - left).max(px(1.)), px(LINE_HEIGHT)),
+        ),
+        color,
+    ));
+}
+
+/// Move a stored caret/anchor offset across a replacement of `range` with
+/// `new_length` bytes. Offsets that were outside stay outside.
+fn shift_color_offset(offset: usize, range: &Range<usize>, new_length: usize) -> usize {
+    if offset <= range.start {
+        offset
+    } else if offset >= range.end {
+        offset - range.end + range.start + new_length
+    } else {
+        range.start + new_length
+    }
+}
+
+/// True when a point is inside the swatch's rounded silhouette. Used to skip
+/// checkerboard cells that would poke past the rounded corners.
+fn swatch_cell_visible(center_x: f32, center_y: f32, size: f32, radius: f32) -> bool {
+    let half = size / 2.0;
+    let dx = ((center_x - half).abs() - (half - radius)).max(0.0);
+    let dy = ((center_y - half).abs() - (half - radius)).max(0.0);
+    dx * dx + dy * dy <= radius * radius
+}
+
+/// Paint a VS Code-style inline colour swatch: a `0.8em` square with a `1px`
+/// border and a `1px` corner radius. Translucent colours get a checkerboard
+/// underneath, clipped to the square. The value text was already shifted right
+/// by the reserved placeholder run, so nothing is painted over.
+fn paint_color_swatch(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    color: ColorValue,
+    theme: &Theme,
+) {
+    let radius = px(SWATCH_RADIUS);
+    if color.alpha < 0.999 {
+        window.paint_quad(fill(bounds, theme.inset).corner_radii(radius));
+        let swatch_size = f32::from(bounds.size.width);
+        let cells = (swatch_size / SWATCH_CHECKER_CELL).ceil() as usize;
+        for row in 0..cells {
+            for column in 0..cells {
+                if (row + column) % 2 == 0 {
+                    continue;
+                }
+                let x = column as f32 * SWATCH_CHECKER_CELL;
+                let y = row as f32 * SWATCH_CHECKER_CELL;
+                let cell_width = (swatch_size - x).min(SWATCH_CHECKER_CELL);
+                let cell_height = (swatch_size - y).min(SWATCH_CHECKER_CELL);
+                if !swatch_cell_visible(
+                    x + cell_width / 2.0,
+                    y + cell_height / 2.0,
+                    swatch_size,
+                    SWATCH_RADIUS,
+                ) {
+                    continue;
+                }
+                window.paint_quad(fill(
+                    Bounds::new(
+                        bounds.origin + point(px(x), px(y)),
+                        size(px(cell_width), px(cell_height)),
+                    ),
+                    theme.border_soft,
+                ));
+            }
+        }
+    }
+    window.paint_quad(fill(bounds, color.to_rgba()).corner_radii(radius));
+    window.paint_quad(
+        outline(bounds, theme.border, BorderStyle::Solid)
+            .border_widths(px(SWATCH_BORDER))
+            .corner_radii(radius),
+    );
+}
+
 const BRACKET_COLORS: [u32; 3] = [0xffd700, 0xda70d6, 0x179fff];
 
 /// Source's Monaco appearance maps both `editor.lineHighlightBackground` and
@@ -7976,11 +9545,35 @@ fn bracket_display_runs(
     segments
 }
 
-fn expand_tabs(text: &str) -> (SharedString, Vec<(usize, usize)>) {
-    let mut display = String::new();
-    let mut mapping = Vec::new();
+/// Display text for one logical line and its display→source map.
+///
+/// Tabs expand to spaces, and every colour literal that starts on the line is
+/// preceded by `placeholder`: an inline run of spaces wide enough for the
+/// swatch square plus its margins. Each placeholder display index maps to the
+/// literal's source offset, so a caret anywhere in the run resolves to the
+/// start of the literal, and the reserved width shifts the value text right
+/// without ever covering what precedes it.
+///
+/// The placeholder exists only in the display text. Copy, save, find, folding
+/// and formatting all read the source buffer through the editor's own
+/// offsets, so it can never leak into them.
+fn display_line(
+    text: &str,
+    base: usize,
+    literals: &[Range<usize>],
+    placeholder: &str,
+) -> (SharedString, Vec<(usize, usize)>) {
+    let mut display = String::with_capacity(text.len() + literals.len() * placeholder.len());
+    let mut mapping = Vec::with_capacity(display.capacity() + 1);
     let mut column = 0;
     for (source, c) in text.char_indices() {
+        if literals.iter().any(|range| range.start == base + source) {
+            for _ in 0..placeholder.len() {
+                mapping.push((display.len(), source));
+                display.push(' ');
+            }
+            column += placeholder.len();
+        }
         if c == '\t' {
             let spaces = 2 - column % 2;
             for _ in 0..spaces {
@@ -7997,19 +9590,69 @@ fn expand_tabs(text: &str) -> (SharedString, Vec<(usize, usize)>) {
     mapping.push((display.len(), text.len()));
     (display.into(), mapping)
 }
+
+/// Expand tabs only. Used by layout tests and plain text measurement, where no
+/// colour decorations are involved.
+#[cfg(test)]
+fn expand_tabs(text: &str) -> (SharedString, Vec<(usize, usize)>) {
+    display_line(text, 0, &[], "")
+}
+
+/// Inline run reserved for one colour swatch: the `0.8em` square plus both
+/// `0.2em` margins, rounded up to whole spaces. The advance comes from the
+/// text system at the code font size, so the reservation scales with the font
+/// and is never a magic pixel width.
+fn swatch_placeholder(
+    font_size: Pixels,
+    text_system: &WindowTextSystem,
+    run: &TextRun,
+) -> String {
+    let reserved = font_size * (SWATCH_SIZE_EM + SWATCH_MARGIN_EM * 2.0);
+    let advance = text_system
+        .shape_line(" ".into(), font_size, std::slice::from_ref(run), None)
+        .width();
+    let columns = if advance > px(0.) {
+        // The ratio is exact for the usual monospace `0.6em` space, so absorb
+        // float noise before rounding up instead of reserving a whole extra
+        // space.
+        ((reserved / advance - 0.001).ceil() as usize).max(1)
+    } else {
+        2
+    };
+    " ".repeat(columns)
+}
 impl Render for CodeEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.last_painted_runs.clear();
+        #[cfg(test)]
+        self.painted_guides.borrow_mut().clear();
+        #[cfg(test)]
+        self.painted_rows.borrow_mut().clear();
         if self.blur_subscription.is_none() {
             self.blur_subscription = Some(cx.on_blur(&self.focus, window, |editor, _, cx| {
                 editor.k_chord = false;
                 editor.edit(TextBuffer::break_undo_group, cx)
             }));
         }
+        if std::mem::take(&mut self.color_restore_focus) {
+            let focus = self.focus.clone();
+            let closed_focus = self.color_closed_focus.take();
+            window.defer(cx, move |window, cx| {
+                // Only reclaim focus when the popup's own handle went away; a
+                // click that landed on another control must keep it.
+                let current = window.focused(cx);
+                if current.is_none() || current == closed_focus {
+                    window.focus(&focus, cx);
+                }
+            });
+        }
         let focused = self.focus.is_focused(window) && window.is_window_active();
         self.caret.update(cx, |caret, cx| caret.update_state(focused, cx));
         self.last_scroll_top = self.list.logical_scroll_top();
         self.sync_lines();
+        // An edit the picker did not make (external reload, another view on
+        // the same buffer) commits and closes the popup.
+        self.reconcile_color_picker(cx);
         self.refresh_find();
         let (revision, caret, selection_empty) = self
             .read(|buffer| {
@@ -8046,6 +9689,19 @@ impl Render for CodeEditor {
                 .unwrap_or_default();
             self.brackets_key = Some((revision, caret));
             note_text_scan();
+        }
+        if self.active_bracket_key != Some((revision, caret)) {
+            self.active_bracket_guide = if is_markup_document(&self.key.rel) {
+                self.read(|buffer| active_element_guide(buffer.text(), buffer.caret()))
+                    .flatten()
+            } else {
+                None
+            };
+            self.active_bracket_key = Some((revision, caret));
+            #[cfg(test)]
+            {
+                self.active_guide_scan_count += 1;
+            }
         }
         let find_panel = self.find_open.then(|| self.render_find(cx));
         let goto_panel = self.goto_open.then(|| self.render_goto_line(cx));
@@ -8140,11 +9796,7 @@ impl Render for CodeEditor {
                 )))
                 .absolute()
                 .left(px(12.))
-                .bottom(px(if self.diagnostics.is_empty() {
-                    12.
-                } else {
-                    48.
-                }))
+                .bottom(px(12.))
                 .max_w(px(420.))
                 .p(px(8.))
                 .rounded(px(6.))
@@ -8177,42 +9829,7 @@ impl Render for CodeEditor {
                         .child(SharedString::from(active)),
                 )
         });
-        let banner_source = self
-            .diagnostics
-            .iter()
-            .find(|diagnostic| !diagnostic.is_warning())
-            .or_else(|| self.diagnostics.first())
-            .cloned();
-        let diagnostic_banner = banner_source.map(|diagnostic| {
-            let accent = if diagnostic.is_warning() {
-                Theme::default().yellow
-            } else {
-                Theme::default().red
-            };
-            let message = format!(
-                "{} · Line {}, Column {}: {}",
-                diagnostic.source, diagnostic.line, diagnostic.column, diagnostic.message
-            );
-            let label = message.clone();
-            div()
-                .id("editor-diagnostics-banner")
-                .debug_selector(|| "editor-diagnostics-banner".into())
-                .role(Role::Label)
-                .aria_label(SharedString::from(label))
-                .absolute()
-                .left(px(12.))
-                .right(px(12.))
-                .bottom(px(10.))
-                .px(px(10.))
-                .py(px(6.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(accent)
-                .bg(accent.opacity(0.12))
-                .text_size(px(11.))
-                .text_color(accent)
-                .child(SharedString::from(message))
-        });
+        let color_picker_panel = self.render_color_picker();
         let digit_width = f32::from(
             window
                 .text_system()
@@ -8249,15 +9866,36 @@ impl Render for CodeEditor {
             if !self.visible_lines.contains(&line) {
                 self.unfold_line(line);
             }
-            if self.position_at(caret).is_none() {
-                let visible_index = self
-                    .visible_lines
-                    .iter()
-                    .position(|visible| *visible == line)
-                    .unwrap_or_else(|| line.min(self.visible_lines.len().saturating_sub(1)));
-                // Anchor by visible row. Pixel-based reveal can only see
-                // measured heights and otherwise walks through a long file
-                // a viewport at a time instead of reaching the caret.
+            let visible_index = self
+                .visible_lines
+                .iter()
+                .position(|visible| *visible == line)
+                .unwrap_or_else(|| line.min(self.visible_lines.len().saturating_sub(1)));
+            // Visibility is a property of the list's scroll state, not of the
+            // painted map. An edit that inserts a line has not painted it yet
+            // when reveal runs, so the map would misread a visible caret as
+            // off-screen and yank it to the top.
+            if let Some(viewport) = self.visible_row_range() {
+                if visible_index < viewport.start {
+                    // Above the viewport: align the caret line to the top.
+                    self.list.scroll_to(ListOffset {
+                        item_ix: visible_index,
+                        offset_in_item: px(0.),
+                    });
+                } else if visible_index >= viewport.end {
+                    // Below the viewport: make the caret line the last visible
+                    // row. Top-aligning a caret that moved down by one line is
+                    // the jump the user sees after Enter on the last row.
+                    let rows = viewport.end - viewport.start;
+                    self.list.scroll_to(ListOffset {
+                        item_ix: visible_index.saturating_sub(rows.saturating_sub(1)),
+                        offset_in_item: px(0.),
+                    });
+                }
+            } else if self.position_at(caret).is_none() {
+                // The list has not laid out yet, so the viewport is unknown.
+                // Keep the first-frame reveal that opening a file at a
+                // restored caret relies on.
                 self.list.scroll_to(ListOffset {
                     item_ix: visible_index,
                     offset_in_item: px(0.),
@@ -8265,10 +9903,13 @@ impl Render for CodeEditor {
             }
         }
         self.painted.borrow_mut().clear();
+        self.color_swatches.borrow_mut().clear();
         let entity = cx.entity();
         let input = entity.clone();
         let painted = entity.clone();
         let weak = cx.weak_entity();
+        // One placeholder measurement per frame, shared by every visible row.
+        let swatch_run = Rc::new(RefCell::new(None::<(u32, SharedString)>));
         let label = SharedString::from(format!("Source editor: {}", self.key.rel));
         let instance = self.instance;
         div()
@@ -8284,14 +9925,14 @@ impl Render for CodeEditor {
             .bg(Theme::default().editor)
             .font(theme::source_editor_font())
             .font_weight(FontWeight::NORMAL)
-            .text_size(px(13.))
+            .text_size(px(CODE_FONT_SIZE))
             .line_height(px(LINE_HEIGHT))
             .role(Role::MultilineTextInput)
             .aria_label(label)
             .aria_value(self.aria_text.clone())
             .tab_stop(true)
             .track_focus(&self.focus)
-            .cursor(CursorStyle::IBeam)
+            .cursor(self.cursor_style())
             .on_key_down(cx.listener(Self::on_key))
             .on_action(cx.listener(|this, _: &Cut, w, cx| this.menu_key("x", false, w, cx)))
             .on_action(cx.listener(|this, _: &Copy, w, cx| this.menu_key("c", false, w, cx)))
@@ -8304,63 +9945,34 @@ impl Render for CodeEditor {
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     let index = this.index_at(event.position);
-                    let inside_selection = this
-                        .read(|buffer| {
-                            let selection = buffer.selection();
-                            !selection.is_empty()
-                                && selection.start <= index
-                                && index <= selection.end
-                        })
-                        .unwrap_or(false);
-                    if !inside_selection {
-                        this.edit(|b| b.move_to(index, false), cx);
-                    }
-                    this.context_menu = Some(
-                        this.bounds
-                            .map(|bounds| event.position - bounds.origin)
-                            .unwrap_or(event.position),
-                    );
-                    window.focus(&this.focus, cx);
-                    cx.notify();
+                    this.begin_right_click(index, event.position, window, cx);
                 }),
             )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.context_menu = None;
-                    window.focus(&this.focus, cx);
-                    this.hover_popup = None;
-                    this.close_completion(cx);
-                    this.close_symbols(cx);
-                    this.close_workspace_symbols(cx);
-                    this.close_code_actions(cx);
-                    this.clear_multi_cursor();
-                    this.selecting = true;
+                    if let Some(range) = this.color_swatch_at(event.position) {
+                        this.open_color_picker(range, event.position, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     let index = this.index_at(event.position);
-                    this.edit(
-                        |b| {
-                            if event.click_count >= 3 {
-                                b.move_to(index, false);
-                                b.line_edge(false, false, false);
-                                b.line_edge(true, false, true);
-                            } else if event.click_count == 2 {
-                                b.move_to(index, false);
-                                b.horizontal(false, false, true);
-                                b.horizontal(true, true, true);
-                            } else {
-                                b.move_to(index, event.modifiers.shift);
-                            }
-                        },
+                    this.begin_left_click(
+                        index,
+                        event.click_count,
+                        event.modifiers.shift,
+                        window,
                         cx,
                     );
                     cx.stop_propagation();
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.update_pointer(event.position, cx);
                 if this.selecting {
-                    let index = this.index_at(event.position);
-                    this.edit(|b| b.move_to(index, true), cx);
-                } else if !this.completion_open
+                    this.extend_drag(event.position, cx);
+                } else if !this.gutter_hover
+                    && !this.completion_open
                     && !this.symbols_open
                     && !this.workspace_symbols_open
                 {
@@ -8390,6 +10002,12 @@ impl Render for CodeEditor {
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.selecting = false),
             )
+            .on_mouse_exit(cx.listener(|this, _, _, cx| {
+                if this.gutter_hover {
+                    this.gutter_hover = false;
+                    cx.notify();
+                }
+            }))
             .on_a11y_action(AccessibleAction::SetValue, move |data, _, cx| {
                 if let Some(accesskit::ActionData::Value(text)) = data {
                     let _ = weak.update(cx, |this, cx| {
@@ -8407,7 +10025,7 @@ impl Render for CodeEditor {
                 div()
                     .size_full()
                     .on_scroll_wheel(cx.listener(Self::scroll_editor))
-                    .child(list(self.list.clone(), move |index, _, cx| {
+                    .child(list(self.list.clone(), move |index, window, cx| {
                     let editor = entity.read(cx);
                     let logical = editor.visible_lines.get(index).copied().unwrap_or(index);
                     let start = editor.starts.get(logical).copied().unwrap_or(0);
@@ -8421,7 +10039,39 @@ impl Render for CodeEditor {
                             (b.text()[start..end].to_owned(), end)
                         })
                         .unwrap_or_default();
-                    let (text, mapping) = expand_tabs(&source.0);
+                    // The display text reserves one inline placeholder run per
+                    // colour literal on this line. The run's width is measured
+                    // from the text system at the code style active for these
+                    // rows, then reused for every row of the frame.
+                    let style = window.text_style();
+                    let font_size = style.font_size.to_pixels(window.rem_size());
+                    let placeholder = {
+                        let mut cached = swatch_run.borrow_mut();
+                        let key = f32::from(font_size).to_bits();
+                        match cached.as_ref() {
+                            Some((cached_key, text)) if *cached_key == key => text.clone(),
+                            _ => {
+                                let text: SharedString = swatch_placeholder(
+                                    font_size,
+                                    window.text_system(),
+                                    &style.to_run(1),
+                                )
+                                .into();
+                                *cached = Some((key, text.clone()));
+                                text
+                            }
+                        }
+                    };
+                    let literal_ranges = editor
+                        .color_literals
+                        .iter()
+                        .filter(|literal| {
+                            literal.range.start >= start && literal.range.start < source.1
+                        })
+                        .map(|literal| literal.range.clone())
+                        .collect::<Vec<_>>();
+                    let (text, mapping) =
+                        display_line(&source.0, start, &literal_ranges, &placeholder);
                     let foldable = editor.folds.iter().find(|range| range.start == logical);
                     let folded = editor.folded.contains(&logical);
                     let line_error = editor
@@ -8443,10 +10093,51 @@ impl Render for CodeEditor {
                         })
                         == Some(logical);
                     let row_selector = format!("editor-row-{logical}");
+                    let left_entity = entity.clone();
+                    let right_entity = entity.clone();
                     let row = div()
                         .id(SharedString::from(format!("editor-row-{logical}")))
                         .debug_selector(move || row_selector.clone())
                         .relative()
+                        // The row owns the click, so the logical line comes
+                        // from the row's identity rather than from a global y
+                        // coordinate that can drift when the editor is
+                        // embedded at a non-zero pane offset.
+                        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                            left_entity.update(cx, |editor, cx| {
+                                // A swatch is an inline control: it opens the
+                                // picker instead of placing the caret. Clicks in
+                                // the rest of the placeholder fall through to the
+                                // normal hit test, which resolves to the literal.
+                                if let Some(range) = editor.color_swatch_at(event.position) {
+                                    editor.open_color_picker(range, event.position, window, cx);
+                                    return;
+                                }
+                                match editor.row_click(logical, event.position) {
+                                    RowClick::Gutter => editor.begin_gutter_click(
+                                        logical,
+                                        event.modifiers.shift,
+                                        window,
+                                        cx,
+                                    ),
+                                    RowClick::Text(index) => editor.begin_left_click(
+                                        index,
+                                        event.click_count,
+                                        event.modifiers.shift,
+                                        window,
+                                        cx,
+                                    ),
+                                }
+                            });
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                            right_entity.update(cx, |editor, cx| {
+                                let index = editor.click_line_at(logical, event.position);
+                                editor.begin_right_click(index, event.position, window, cx);
+                            });
+                            cx.stop_propagation();
+                        })
                         .when(line_error, |row| {
                             let selector = format!("editor-error-marker-{logical}");
                             row.child(
@@ -8545,7 +10236,7 @@ impl Render for CodeEditor {
                                         )))
                                         .flex_1()
                                         .min_w_0()
-                                        .pr(px(4.))
+                                        .pr(LINE_NUMBER_RIGHT_PAD)
                                         .whitespace_nowrap()
                                         .text_right()
                                         .text_size(px(13.))
@@ -8587,7 +10278,14 @@ impl Render for CodeEditor {
             .child(
                 canvas(
                     move |bounds, _, cx| {
-                        input.update(cx, |editor, _| editor.bounds = Some(bounds));
+                        input.update(cx, |editor, _| {
+                            #[cfg(test)]
+                            let bounds = Bounds {
+                                origin: bounds.origin + editor.test_origin,
+                                ..bounds
+                            };
+                            editor.bounds = Some(bounds);
+                        });
                     },
                     move |bounds, _, window, cx| {
                         let focus = painted.read(cx).focus.clone();
@@ -8635,7 +10333,7 @@ impl Render for CodeEditor {
             .when_some(code_actions_panel, |editor, panel| editor.child(panel))
             .when_some(hover_panel, |editor, panel| editor.child(panel))
             .when_some(signature_panel, |editor, panel| editor.child(panel))
-            .when_some(diagnostic_banner, |editor, banner| editor.child(banner))
+            .when_some(color_picker_panel, |editor, panel| editor.child(panel))
     }
 }
 
@@ -8690,7 +10388,8 @@ mod tests {
         expand_tabs, find_occurrences, goto_line_offset, insert_line_at, join_lines_at,
         delete_duplicate_lines_at, duplicate_selection_at, filter_symbols, move_line_block,
         line_end_cursor_targets, line_edge_cursor_targets,
-        pair_context, palette_matches, parse_goto_line, remove_brackets_at, reverse_lines_at,
+        html_typing_action, pair_context, palette_matches, parse_goto_line, remove_brackets_at,
+        reverse_lines_at, HtmlTypingAction,
         previous_occurrence, next_occurrence_after,
         shift_line_edits, sort_lines_at, spaces_to_next_tab_stop, title_case,
         translate_line_offset, transpose_at,
@@ -8699,9 +10398,103 @@ mod tests {
         fold_ranges_for, fold_ranges_for_language, fold_regions_except,
         visible_lines_after_folds,
     };
+    use super::CodeEditor;
+    use super::{
+        ActiveBracketGuide, CODE_FONT_SIZE, ColorSwatch, PaintedBracketGuide, SWATCH_MARGIN_EM,
+        SWATCH_SIZE_EM,
+    };
     use crate::theme::Theme;
-    use gpui::AppContext;
-    use std::collections::BTreeSet;
+    use gpui::{
+        AppContext, Bounds, Entity, IntoElement, Modifiers, MouseButton, Pixels, Size,
+        TestAppContext, VisualTestContext, point, px, size,
+    };
+    use std::{
+        cell::RefCell,
+        collections::BTreeSet,
+        ops::Range,
+        rc::Rc,
+    };
+    use vela_core::document::{DocumentKey, Documents};
+
+    /// The diagnostics product data a test can assert on, independent of how
+    /// (or whether) the editor paints them.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct TestDiagnostic {
+        line: usize,
+        column: usize,
+        message: String,
+        severity: TestSeverity,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TestSeverity {
+        Error,
+        Warning,
+    }
+
+    #[cfg(test)]
+    impl CodeEditor {
+        fn test_diagnostics(&self) -> Vec<TestDiagnostic> {
+            self.diagnostics
+                .iter()
+                .map(|diagnostic| TestDiagnostic {
+                    line: diagnostic.line,
+                    column: diagnostic.column,
+                    message: diagnostic.message.clone(),
+                    severity: if diagnostic.is_warning() {
+                        TestSeverity::Warning
+                    } else {
+                        TestSeverity::Error
+                    },
+                })
+                .collect()
+        }
+    }
+
+    fn diagnostics_of(
+        editor: &gpui::Entity<CodeEditor>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> Vec<TestDiagnostic> {
+        editor.read_with(cx, |editor, _| editor.test_diagnostics())
+    }
+
+    fn assert_no_diagnostics(
+        editor: &gpui::Entity<CodeEditor>,
+        cx: &mut gpui::VisualTestContext,
+        label: &str,
+    ) {
+        let diagnostics = diagnostics_of(editor, cx);
+        assert!(
+            diagnostics.is_empty(),
+            "{label}: expected no diagnostics, got {diagnostics:#?}"
+        );
+    }
+
+    fn assert_diagnostics(
+        editor: &gpui::Entity<CodeEditor>,
+        cx: &mut gpui::VisualTestContext,
+        label: &str,
+        expected: &[(usize, usize, &str, TestSeverity)],
+    ) {
+        let diagnostics = diagnostics_of(editor, cx);
+        assert_eq!(
+            diagnostics.len(),
+            expected.len(),
+            "{label}: expected {expected:#?}, got {diagnostics:#?}"
+        );
+        for (diagnostic, (line, column, message, severity)) in diagnostics.iter().zip(expected) {
+            assert_eq!(
+                (
+                    diagnostic.line,
+                    diagnostic.column,
+                    diagnostic.message.as_str(),
+                    diagnostic.severity,
+                ),
+                (*line, *column, *message, *severity),
+                "{label}: {diagnostics:#?}"
+            );
+        }
+    }
 
     #[test]
     fn fold_ranges_follow_indentation_and_hide_only_nested_bodies() {
@@ -11886,7 +13679,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "validation_diagnostics_render_and_clear_after_edit/1",
+            &[(1, 1, "Bad markup", TestSeverity::Error)],
+        );
         assert!(cx.debug_bounds("editor-error-marker-0").is_some());
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
@@ -11903,6 +13701,7 @@ mod tests {
         });
         draw(cx);
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "validation_diagnostics_render_and_clear_after_edit/2");
         assert!(cx.debug_bounds("editor-error-marker-0").is_none());
     }
 
@@ -11930,7 +13729,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "unused_import_diagnostics_render_and_clear_after_use/1",
+            &[(1, 16, "Import 'unused' is declared but never used.", TestSeverity::Error)],
+        );
         assert!(cx.debug_bounds("editor-error-marker-0").is_some());
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
@@ -11943,6 +13747,7 @@ mod tests {
         });
         draw(cx);
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "unused_import_diagnostics_render_and_clear_after_use/2");
         assert!(cx.debug_bounds("editor-error-marker-0").is_none());
     }
 
@@ -11970,7 +13775,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "missing_return_diagnostics_render_and_clear_after_return/1",
+            &[(1, 10, "Function returns 'string' but has no return statement.", TestSeverity::Error)],
+        );
         assert!(cx.debug_bounds("editor-error-marker-0").is_some());
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
@@ -11987,6 +13797,7 @@ mod tests {
         });
         draw(cx);
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "missing_return_diagnostics_render_and_clear_after_return/2");
         assert!(cx.debug_bounds("editor-error-marker-0").is_none());
     }
 
@@ -12034,6 +13845,7 @@ mod tests {
         );
         editor.read_with(cx, |editor, _| assert!(!editor.code_actions_open));
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "quick_fixes_apply_unused_parameter_and_declaration_actions/1");
 
         retained.borrow_mut().edit(&key, |buffer| {
             buffer.select_all();
@@ -12051,6 +13863,7 @@ mod tests {
             "console.log('x');\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "quick_fixes_apply_unused_parameter_and_declaration_actions/2");
 
         retained.borrow_mut().edit(&key, |buffer| {
             buffer.select_all();
@@ -12074,6 +13887,7 @@ mod tests {
             "console.log('x');\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "quick_fixes_apply_unused_parameter_and_declaration_actions/3");
 
         retained.borrow_mut().edit(&key, |buffer| {
             buffer.select_all();
@@ -12097,6 +13911,7 @@ mod tests {
             "import { used } from \"pkg\";\nconsole.log(used);\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "quick_fixes_apply_unused_parameter_and_declaration_actions/4");
 
         retained.borrow_mut().edit(&key, |buffer| {
             buffer.select_all();
@@ -12120,6 +13935,7 @@ mod tests {
             "import { used } from \"pkg\";\nconsole.log(used);\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "quick_fixes_apply_unused_parameter_and_declaration_actions/5");
 
         retained.borrow_mut().edit(&key, |buffer| {
             buffer.select_all();
@@ -12143,6 +13959,7 @@ mod tests {
             "import Default from \"pkg\";\nconsole.log(Default);\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "quick_fixes_apply_unused_parameter_and_declaration_actions/6");
 
         retained.borrow_mut().edit(&key, |buffer| {
             buffer.select_all();
@@ -12151,7 +13968,12 @@ mod tests {
             buffer.select(caret, caret);
         });
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "quick_fixes_apply_unused_parameter_and_declaration_actions/7",
+            &[(3, 3, "Import 'unused' is declared but never used.", TestSeverity::Error)],
+        );
         cx.simulate_keystrokes("cmd-.");
         draw(cx);
         editor.read_with(cx, |editor, _| {
@@ -12168,6 +13990,7 @@ mod tests {
             "import {\n  used,\n} from \"pkg\";\nconsole.log(used);\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "quick_fixes_apply_unused_parameter_and_declaration_actions/8");
 
         retained.borrow_mut().edit(&key, |buffer| {
             buffer.select_all();
@@ -12185,6 +14008,7 @@ mod tests {
             "import {\n  used\n} from \"pkg\";\nconsole.log(used);\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "quick_fixes_apply_unused_parameter_and_declaration_actions/9");
 
         retained.borrow_mut().edit(&key, |buffer| {
             buffer.select_all();
@@ -12204,6 +14028,7 @@ mod tests {
             "import Default,\n{\n  used,\n} from \"pkg\";\nconsole.log(Default, used);\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "quick_fixes_apply_unused_parameter_and_declaration_actions/10");
 
         retained.borrow_mut().edit(&key, |buffer| {
             buffer.select_all();
@@ -12221,6 +14046,7 @@ mod tests {
             "import { used }\nfrom \"pkg\";\nconsole.log(used);\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "quick_fixes_apply_unused_parameter_and_declaration_actions/11");
     }
 
     #[gpui::test]
@@ -12247,7 +14073,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "unused_parameter_diagnostics_render_and_clear_after_use/1",
+            &[(1, 22, "Parameter 'age' is declared but never used.", TestSeverity::Error)],
+        );
         assert!(cx.debug_bounds("editor-error-marker-0").is_some());
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
@@ -12260,6 +14091,7 @@ mod tests {
         });
         draw(cx);
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "unused_parameter_diagnostics_render_and_clear_after_use/2");
         assert!(cx.debug_bounds("editor-error-marker-0").is_none());
     }
 
@@ -12287,7 +14119,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "unused_declaration_diagnostics_render_and_clear_after_use/1",
+            &[(1, 7, "Unused declaration 'answer'.", TestSeverity::Error)],
+        );
         assert!(cx.debug_bounds("editor-error-marker-0").is_some());
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
@@ -12304,6 +14141,7 @@ mod tests {
         });
         draw(cx);
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "unused_declaration_diagnostics_render_and_clear_after_use/2");
         assert!(cx.debug_bounds("editor-error-marker-0").is_none());
     }
 
@@ -12343,7 +14181,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "lowercase_function_auto_import_inserts_a_named_import/1",
+            &[(1, 22, "Cannot find name 'helper'.", TestSeverity::Error)],
+        );
         cx.simulate_keystrokes("cmd-.");
         draw(cx);
         cx.simulate_keystrokes("enter");
@@ -12353,6 +14196,7 @@ mod tests {
             "import { helper } from \"./lower-util\";\nexport const value = helper();\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "lowercase_function_auto_import_inserts_a_named_import/2");
     }
 
     #[gpui::test]
@@ -12385,7 +14229,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "duplicate_anonymous_function_type_parameter_offers_a_safe_removal/1",
+            &[(1, 31, "Duplicate type parameter 'T' (first declared on line 1).", TestSeverity::Error)],
+        );
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
             assert!(
@@ -12403,6 +14252,7 @@ mod tests {
             "export const f = function <T>(value: T) { return value; };\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "duplicate_anonymous_function_type_parameter_offers_a_safe_removal/2");
     }
 
     #[gpui::test]
@@ -12433,7 +14283,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "duplicate_arrow_type_parameter_offers_a_safe_removal/1",
+            &[(1, 22, "Duplicate type parameter 'T' (first declared on line 1).", TestSeverity::Error)],
+        );
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
             assert!(
@@ -12451,6 +14306,7 @@ mod tests {
             "export const f = <T>(value: T) => value;\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "duplicate_arrow_type_parameter_offers_a_safe_removal/2");
     }
 
     #[gpui::test]
@@ -12481,7 +14337,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "duplicate_type_parameter_offers_a_safe_removal/1",
+            &[(1, 15, "Duplicate type parameter 'T' (first declared on line 1).", TestSeverity::Error)],
+        );
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
             assert!(
@@ -12506,6 +14367,7 @@ mod tests {
             "function f<T>(value: T) { return value; }\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "duplicate_type_parameter_offers_a_safe_removal/2");
     }
 
     #[gpui::test]
@@ -12539,7 +14401,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "nested_object_type_property_offers_a_safe_removal/1",
+            &[(5, 5, "Duplicate object type property 'read' (first declared on line 3).", TestSeverity::Error)],
+        );
         assert!(cx.debug_bounds("editor-error-marker-4").is_some());
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
@@ -12558,6 +14425,7 @@ mod tests {
             "type Options = {\n  outer: {\n    read: string;\n    write: string;\n  };\n};\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "nested_object_type_property_offers_a_safe_removal/2");
     }
 
     #[gpui::test]
@@ -12591,7 +14459,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "function_parameter_type_literal_offers_a_safe_removal/1",
+            &[(4, 3, "Duplicate object type property 'read' (first declared on line 2).", TestSeverity::Error)],
+        );
         assert!(cx.debug_bounds("editor-error-marker-3").is_some());
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
@@ -12617,6 +14490,7 @@ mod tests {
             "function f(options: {\n  read: string;\n  write: string;\n}) {\n  return options;\n}\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "function_parameter_type_literal_offers_a_safe_removal/2");
     }
 
     #[gpui::test]
@@ -12650,7 +14524,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "annotation_object_type_property_offers_a_safe_removal/1",
+            &[(4, 3, "Duplicate object type property 'read' (first declared on line 2).", TestSeverity::Error)],
+        );
         assert!(cx.debug_bounds("editor-error-marker-3").is_some());
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
@@ -12676,6 +14555,7 @@ mod tests {
             "const options: {\n  read: string;\n  write: string;\n} = value;\nconsole.log(options);\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "annotation_object_type_property_offers_a_safe_removal/2");
     }
 
     #[gpui::test]
@@ -12708,7 +14588,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "duplicate_object_type_property_offers_a_safe_removal/1",
+            &[(4, 3, "Duplicate object type property 'read' (first declared on line 2).", TestSeverity::Error)],
+        );
         assert!(cx.debug_bounds("editor-error-marker-3").is_some());
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
@@ -12734,6 +14619,7 @@ mod tests {
             "type Options = {\n  read: string;\n  write: string;\n};\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "duplicate_object_type_property_offers_a_safe_removal/2");
     }
 
     #[gpui::test]
@@ -12764,7 +14650,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "duplicate_union_member_offers_a_safe_removal/1",
+            &[(1, 32, "Duplicate union member '\"read\"' (first declared on line 1).", TestSeverity::Error)],
+        );
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
             assert!(
@@ -12789,6 +14680,7 @@ mod tests {
             "type Mode = \"read\" | \"write\";\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "duplicate_union_member_offers_a_safe_removal/2");
     }
 
     #[gpui::test]
@@ -12822,7 +14714,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "duplicate_interface_property_offers_a_safe_removal/1",
+            &[(4, 3, "Duplicate interface property 'read' (first declared on line 2).", TestSeverity::Error)],
+        );
         assert!(cx.debug_bounds("editor-error-marker-3").is_some());
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
@@ -12848,6 +14745,7 @@ mod tests {
             "interface Reader {\n  read: string;\n  write: string;\n}\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "duplicate_interface_property_offers_a_safe_removal/2");
     }
 
     #[gpui::test]
@@ -12878,7 +14776,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "duplicate_enum_member_offers_a_safe_removal/1",
+            &[(4, 3, "Duplicate enum member 'Up' (first declared on line 2).", TestSeverity::Error)],
+        );
         assert!(cx.debug_bounds("editor-error-marker-3").is_some());
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
@@ -12904,6 +14807,7 @@ mod tests {
             "enum Direction {\n  Up = 1,\n  Down = 2,\n}\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "duplicate_enum_member_offers_a_safe_removal/2");
     }
 
     #[gpui::test]
@@ -12934,7 +14838,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "duplicate_switch_case_offers_a_safe_removal/1",
+            &[(3, 8, "Duplicate switch case label '1'.", TestSeverity::Error)],
+        );
         assert!(cx.debug_bounds("editor-error-marker-2").is_some());
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
@@ -12960,6 +14869,7 @@ mod tests {
             "switch (value) {\n  case 1:\n  case 2:\n    work();\n}\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "duplicate_switch_case_offers_a_safe_removal/2");
     }
 
     #[gpui::test]
@@ -12990,7 +14900,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "duplicate_multiline_class_member_offers_a_safe_removal/1",
+            &[(3, 3, "Duplicate class member 'read'.", TestSeverity::Error)],
+        );
         assert!(cx.debug_bounds("editor-error-marker-2").is_some());
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
@@ -13009,6 +14924,7 @@ mod tests {
             "class Reader {\n  read() { return 2; }\n}\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "duplicate_multiline_class_member_offers_a_safe_removal/2");
     }
 
     #[gpui::test]
@@ -13042,7 +14958,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "duplicate_class_expression_member_offers_a_safe_removal/1",
+            &[(1, 45, "Duplicate class member 'read'.", TestSeverity::Error)],
+        );
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
             assert!(
@@ -13067,6 +14988,7 @@ mod tests {
             "const Reader = class { read() { return 2; } };\nconsole.log(Reader);\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "duplicate_class_expression_member_offers_a_safe_removal/2");
     }
 
     #[gpui::test]
@@ -13097,7 +15019,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "duplicate_class_member_diagnostic_offers_a_safe_removal/1",
+            &[(1, 37, "Duplicate class member 'read'.", TestSeverity::Error)],
+        );
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
             assert!(
@@ -13122,6 +15049,7 @@ mod tests {
             "class Reader { read() { return 2; } }\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "duplicate_class_member_diagnostic_offers_a_safe_removal/2");
     }
 
     #[gpui::test]
@@ -13152,7 +15080,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "duplicate_destructuring_diagnostic_offers_a_safe_removal/1",
+            &[(1, 15, "Duplicate destructuring binding 'read'.", TestSeverity::Error)],
+        );
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
             assert!(
@@ -13177,6 +15110,7 @@ mod tests {
             "const { read } = source;\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "duplicate_destructuring_diagnostic_offers_a_safe_removal/2");
     }
 
     #[gpui::test]
@@ -13210,7 +15144,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "duplicate_quoted_export_diagnostic_offers_a_safe_removal/1",
+            &[(2, 36, "Duplicate export name 'value'.", TestSeverity::Error)],
+        );
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
             assert!(
@@ -13235,6 +15174,7 @@ mod tests {
             "const read = 1;\nexport { read as \"value\" };\nconsole.log(read);\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "duplicate_quoted_export_diagnostic_offers_a_safe_removal/2");
     }
 
     #[gpui::test]
@@ -13265,7 +15205,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "duplicate_export_diagnostic_offers_a_safe_removal/1",
+            &[(2, 16, "Duplicate export name 'read'.", TestSeverity::Error)],
+        );
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
             assert!(
@@ -13290,6 +15235,7 @@ mod tests {
             "const read = 1;\nexport { read };\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "duplicate_export_diagnostic_offers_a_safe_removal/2");
     }
 
     #[gpui::test]
@@ -13323,7 +15269,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "duplicate_quoted_import_diagnostic_offers_a_safe_removal/1",
+            &[(1, 30, "Duplicate import binding 'read'.", TestSeverity::Error)],
+        );
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
             assert!(
@@ -13348,6 +15299,7 @@ mod tests {
             "import { \"a\" as read } from \"./pkg\";\nconsole.log(read);\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "duplicate_quoted_import_diagnostic_offers_a_safe_removal/2");
     }
 
     #[gpui::test]
@@ -13378,7 +15330,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "duplicate_import_diagnostic_offers_a_safe_removal/1",
+            &[(1, 16, "Duplicate import binding 'read'.", TestSeverity::Error)],
+        );
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
             assert!(
@@ -13403,6 +15360,7 @@ mod tests {
             "import { read } from \"./io\";\nconsole.log(read);\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "duplicate_import_diagnostic_offers_a_safe_removal/2");
     }
 
     #[gpui::test]
@@ -13433,7 +15391,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "method_duplicate_parameter_offers_a_shadow_safe_quick_fix/1",
+            &[(1, 23, "Duplicate parameter 'value' (the later parameter wins).", TestSeverity::Error)],
+        );
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
             assert!(
@@ -13458,6 +15421,7 @@ mod tests {
             "class A { read(_value, value) { return value; } }\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "method_duplicate_parameter_offers_a_shadow_safe_quick_fix/2");
     }
 
     #[gpui::test]
@@ -13490,7 +15454,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "duplicate_parameter_diagnostic_offers_a_shadow_safe_quick_fix/1",
+            &[(1, 22, "Duplicate parameter 'value' (the later parameter wins).", TestSeverity::Error)],
+        );
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
             assert!(
@@ -13515,6 +15484,7 @@ mod tests {
             "function pick(_value, value) {\n  return value;\n}\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "duplicate_parameter_diagnostic_offers_a_shadow_safe_quick_fix/2");
         assert!(cx.debug_bounds("editor-error-marker-0").is_none());
     }
 
@@ -13549,7 +15519,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "duplicate_object_key_diagnostic_offers_a_safe_quick_fix/1",
+            &[(4, 3, "Duplicate object key 'size' (first key on line 2).", TestSeverity::Error)],
+        );
         assert!(cx.debug_bounds("editor-error-marker-3").is_some());
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
@@ -13575,6 +15550,7 @@ mod tests {
             "const options = {\n  color: 'red',\n  size: 2,\n};\nconsole.log(options);\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "duplicate_object_key_diagnostic_offers_a_safe_quick_fix/2");
         assert!(cx.debug_bounds("editor-error-marker-3").is_none());
     }
 
@@ -13614,7 +15590,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "lowercase_arrow_auto_import_inserts_a_named_import/1",
+            &[(1, 22, "Cannot find name 'format'.", TestSeverity::Error)],
+        );
         cx.simulate_keystrokes("cmd-.");
         draw(cx);
         editor.read_with(cx, |editor, _| {
@@ -13628,6 +15609,7 @@ mod tests {
             "import { format } from \"./arrow-util\";\nexport const value = format();\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "lowercase_arrow_auto_import_inserts_a_named_import/2");
     }
 
     #[gpui::test]
@@ -13668,7 +15650,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "auto_import_inserts_after_use_strict_and_refreshes_with_other_documents/1",
+            &[(2, 21, "Cannot find name 'Widget'.", TestSeverity::Error)],
+        );
         cx.simulate_keystrokes("cmd-.");
         draw(cx);
         cx.simulate_keystrokes("enter");
@@ -13678,30 +15665,40 @@ mod tests {
             "\"use strict\";\nimport { Widget } from \"./strict-widget\";\nexport const view = Widget();\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "auto_import_inserts_after_use_strict_and_refreshes_with_other_documents/2");
 
         retained.borrow_mut().edit(&app, |buffer| {
             buffer.select_all();
             buffer.insert("\"use strict\";\nexport const view = Widget();\n");
         });
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "auto_import_inserts_after_use_strict_and_refreshes_with_other_documents/3",
+            &[(2, 21, "Cannot find name 'Widget'.", TestSeverity::Error)],
+        );
         retained.borrow_mut().edit(&widget, |buffer| {
             buffer.select_all();
             buffer.insert("export function Other() { return null; }\n");
         });
         draw(cx);
-        assert!(
-            cx.debug_bounds("editor-diagnostics-banner").is_none(),
-            "removing the export must refresh unresolved diagnostics"
+        assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(
+            &editor,
+            cx,
+            "auto_import_inserts_after_use_strict_and_refreshes_with_other_documents/4",
         );
         retained.borrow_mut().edit(&widget, |buffer| {
             buffer.select_all();
             buffer.insert("export function Widget() { return null; }\n");
         });
         draw(cx);
-        assert!(
-            cx.debug_bounds("editor-diagnostics-banner").is_some(),
-            "restoring the export must refresh unresolved diagnostics"
+        assert_diagnostics(
+            &editor,
+            cx,
+            "auto_import_inserts_after_use_strict_and_refreshes_with_other_documents/5",
+            &[(2, 21, "Cannot find name 'Widget'.", TestSeverity::Error)],
         );
     }
 
@@ -13741,7 +15738,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "unresolved_identifier_quick_fix_inserts_an_auto_import/1",
+            &[(1, 21, "Cannot find name 'Widget'.", TestSeverity::Error)],
+        );
         editor.read_with(cx, |editor, _| {
             assert!(
                 editor
@@ -13763,6 +15765,7 @@ mod tests {
             "import { Widget } from \"./widget\";\nexport const view = Widget();\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "unresolved_identifier_quick_fix_inserts_an_auto_import/2");
     }
 
     #[gpui::test]
@@ -13793,7 +15796,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "argument_count_quick_fix_fills_and_trims_calls/1",
+            &[(2, 1, "Function 'f' expects 2 arguments but got 1.", TestSeverity::Error)],
+        );
         cx.simulate_keystrokes("cmd-.");
         draw(cx);
         editor.read_with(cx, |editor, _| {
@@ -13807,6 +15815,7 @@ mod tests {
             "function f(a, b) { return a + b; }\nf(1, undefined);\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "argument_count_quick_fix_fills_and_trims_calls/2");
 
         retained.borrow_mut().edit(&key, |buffer| {
             buffer.select_all();
@@ -13827,6 +15836,7 @@ mod tests {
             "function f(a, b) { return a + b; }\nf(1, 2);\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "argument_count_quick_fix_fills_and_trims_calls/3");
     }
 
     #[gpui::test]
@@ -13854,7 +15864,12 @@ mod tests {
             .borrow_mut()
             .edit(&key, |buffer| buffer.select(0, 0));
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "syntax_quick_fix_adds_or_removes_delimiters/1",
+            &[(1, 14, "Unclosed '{'", TestSeverity::Error)],
+        );
         cx.simulate_keystrokes("cmd-.");
         draw(cx);
         editor.read_with(cx, |editor, _| {
@@ -13868,6 +15883,7 @@ mod tests {
             "function f() {\n  work();\n}\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "syntax_quick_fix_adds_or_removes_delimiters/2");
 
         retained.borrow_mut().edit(&key, |buffer| {
             buffer.select_all();
@@ -13888,6 +15904,7 @@ mod tests {
             "export let x = 1;\n\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "syntax_quick_fix_adds_or_removes_delimiters/3");
     }
 
     #[gpui::test]
@@ -13917,7 +15934,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "missing_return_quick_fix_changes_or_removes_the_annotation/1",
+            &[(1, 17, "Function returns 'string' but has no return statement.", TestSeverity::Error)],
+        );
         cx.simulate_keystrokes("cmd-.");
         draw(cx);
         editor.read_with(cx, |editor, _| {
@@ -13939,6 +15961,7 @@ mod tests {
             "export function greet(): void {\n  console.log('hi');\n}\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "missing_return_quick_fix_changes_or_removes_the_annotation/2");
 
         retained.borrow_mut().edit(&key, |buffer| {
             buffer.select_all();
@@ -13955,6 +15978,7 @@ mod tests {
             "export function greet() {\n  console.log('hi');\n}\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "missing_return_quick_fix_changes_or_removes_the_annotation/3");
     }
 
     #[gpui::test]
@@ -13984,7 +16008,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "type_mismatch_quick_fix_changes_or_removes_the_annotation/1",
+            &[(1, 29, "Type 'number' is not assignable to type 'string'.", TestSeverity::Error)],
+        );
         cx.simulate_keystrokes("cmd-.");
         draw(cx);
         editor.read_with(cx, |editor, _| {
@@ -14003,6 +16032,7 @@ mod tests {
             "export const name: number = 42;\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "type_mismatch_quick_fix_changes_or_removes_the_annotation/2");
 
         retained.borrow_mut().edit(&key, |buffer| {
             buffer.select_all();
@@ -14019,6 +16049,7 @@ mod tests {
             "export const name = 42;\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "type_mismatch_quick_fix_changes_or_removes_the_annotation/3");
     }
 
     #[gpui::test]
@@ -14051,7 +16082,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "duplicate_declaration_quick_fix_renames_the_second_declaration/1",
+            &[(2, 14, "Duplicate top-level declaration 'value' (first declared on line 1).", TestSeverity::Error)],
+        );
         cx.simulate_keystrokes("cmd-.");
         draw(cx);
         editor.read_with(cx, |editor, _| {
@@ -14064,6 +16100,7 @@ mod tests {
             "export const value = 1;\nexport const value2 = 2;\n"
         );
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "duplicate_declaration_quick_fix_renames_the_second_declaration/2");
     }
 
     #[gpui::test]
@@ -14092,7 +16129,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "duplicate_declaration_diagnostics_render_and_clear_after_fixing/1",
+            &[(2, 7, "Duplicate top-level declaration 'value' (first declared on line 1).", TestSeverity::Error)],
+        );
         assert!(cx.debug_bounds("editor-error-marker-1").is_some());
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
@@ -14111,6 +16153,7 @@ mod tests {
         });
         draw(cx);
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "duplicate_declaration_diagnostics_render_and_clear_after_fixing/2");
         assert!(cx.debug_bounds("editor-error-marker-1").is_none());
     }
 
@@ -14140,7 +16183,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "typescript_literal_type_diagnostics_render_and_clear_after_fixing/1",
+            &[(1, 22, "Type 'number' is not assignable to type 'string'.", TestSeverity::Error)],
+        );
         assert!(cx.debug_bounds("editor-error-marker-0").is_some());
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
@@ -14154,6 +16202,7 @@ mod tests {
         });
         draw(cx);
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "typescript_literal_type_diagnostics_render_and_clear_after_fixing/2");
         assert!(cx.debug_bounds("editor-error-marker-0").is_none());
     }
 
@@ -14179,7 +16228,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "css_lint_findings_render_a_warning_marker/1",
+            &[(1, 1, "Do not use empty rulesets", TestSeverity::Warning)],
+        );
         assert!(cx.debug_bounds("editor-warning-marker-0").is_some());
         assert!(
             cx.debug_bounds("editor-error-marker-0").is_none(),
@@ -14197,6 +16251,7 @@ mod tests {
         });
         draw(cx);
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "css_lint_findings_render_a_warning_marker/2");
         assert!(cx.debug_bounds("editor-warning-marker-0").is_none());
     }
 
@@ -14318,7 +16373,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "json_diagnostics_render_a_line_marker_and_clear_after_fixing/1",
+            &[(2, 8, "Value expected", TestSeverity::Error)],
+        );
         assert!(cx.debug_bounds("editor-error-marker-1").is_some());
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
@@ -14331,6 +16391,7 @@ mod tests {
         });
         draw(cx);
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "json_diagnostics_render_a_line_marker_and_clear_after_fixing/2");
         assert!(cx.debug_bounds("editor-error-marker-1").is_none());
     }
 
@@ -14358,7 +16419,12 @@ mod tests {
             });
         };
         draw(cx);
-        assert!(cx.debug_bounds("editor-diagnostics-banner").is_some());
+        assert_diagnostics(
+            &editor,
+            cx,
+            "javascript_diagnostics_render_and_clear_after_fixing/1",
+            &[(1, 14, "Unclosed '{'", TestSeverity::Error)],
+        );
         assert!(cx.debug_bounds("editor-error-marker-0").is_some());
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.diagnostics.len(), 1);
@@ -14372,6 +16438,7 @@ mod tests {
         });
         draw(cx);
         assert!(cx.debug_bounds("editor-diagnostics-banner").is_none());
+        assert_no_diagnostics(&editor, cx, "javascript_diagnostics_render_and_clear_after_fixing/2");
         assert!(cx.debug_bounds("editor-error-marker-0").is_none());
     }
 
@@ -14588,6 +16655,166 @@ mod tests {
         (editor, cx)
     }
 
+    #[gpui::test]
+    fn enter_at_last_visible_line_does_not_jump_the_viewport(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let (editor, cx) = scroll_fixture(cx, 200);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..2 {
+                cx.draw(point(px(0.), px(0.)), size(px(600.), px(320.)), |_, _| {
+                    editor.clone().into_any_element()
+                });
+            }
+        };
+        draw(cx);
+        // End of the last row the 320px viewport can paint, derived from the
+        // rendered bounds rather than a hard-coded document line.
+        let caret = editor.read_with(cx, |editor, _| {
+            let rows =
+                (f32::from(editor.bounds.expect("paint records bounds").size.height) / LINE_HEIGHT)
+                    .floor() as usize;
+            let line = rows - 1;
+            editor.starts[line + 1].saturating_sub(1)
+        });
+        editor.update(cx, |editor, cx| {
+            editor.edit(|buffer| buffer.select(caret, caret), cx);
+        });
+        draw(cx);
+        let before = editor.read_with(cx, |editor, _| editor.list.logical_scroll_top());
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        editor.read_with(cx, |editor, _| {
+            let after = editor.list.logical_scroll_top();
+            assert!(
+                after.item_ix <= before.item_ix + 1,
+                "Enter on the last visible row scrolled {before:?} -> {after:?}"
+            );
+            let caret = editor.read(|buffer| buffer.caret()).expect("caret");
+            let position = editor.position_at(caret).expect("the inserted line painted");
+            let bounds = editor.bounds.expect("paint records bounds");
+            assert!(
+                position.y > bounds.top() + bounds.size.height / 2.,
+                "the new line was revealed at the top: {position:?} in {bounds:?}"
+            );
+            assert!(
+                position.y + px(LINE_HEIGHT) <= bounds.bottom() + px(0.5),
+                "the caret row left the viewport: {position:?} in {bounds:?}, scroll={after:?}"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn caret_above_the_viewport_is_revealed_at_the_top(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let (editor, cx) = scroll_fixture(cx, 400);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..2 {
+                cx.draw(point(px(0.), px(0.)), size(px(600.), px(320.)), |_, _| {
+                    editor.clone().into_any_element()
+                });
+            }
+        };
+        draw(cx);
+        editor.update(cx, |editor, _| {
+            editor.list.scroll_to(ListOffset {
+                item_ix: 120,
+                offset_in_item: px(0.),
+            });
+        });
+        draw(cx);
+        let before = editor.read_with(cx, |editor, _| editor.list.logical_scroll_top());
+        assert!(before.item_ix >= 120, "the fixture scrolled down: {before:?}");
+        // A restored/pasted caret above the viewport must still come back.
+        editor.update(cx, |editor, cx| {
+            editor.edit(|buffer| buffer.select(0, 0), cx);
+        });
+        draw(cx);
+        editor.read_with(cx, |editor, _| {
+            let after = editor.list.logical_scroll_top();
+            assert_eq!(after.item_ix, 0, "revealed at the top, not scrolled short");
+            let position = editor.position_at(0).expect("caret painted");
+            let bounds = editor.bounds.expect("paint records bounds");
+            assert!(
+                position.y <= bounds.top() + px(LINE_HEIGHT),
+                "the caret is not aligned with the top row: {position:?} in {bounds:?}"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn goto_line_far_below_the_viewport_still_reveals_the_target(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::*;
+        let (editor, cx) = scroll_fixture(cx, 400);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..2 {
+                cx.draw(point(px(0.), px(0.)), size(px(600.), px(320.)), |_, _| {
+                    editor.clone().into_any_element()
+                });
+            }
+        };
+        draw(cx);
+        cx.simulate_keystrokes("ctrl-g");
+        draw(cx);
+        editor.update_in(cx, |editor, _window, cx| {
+            editor
+                .goto_input
+                .update(cx, |input, cx| input.set_text("200".into(), cx));
+        });
+        draw(cx);
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        editor.read_with(cx, |editor, _| {
+            let top = editor.list.logical_scroll_top();
+            assert!(top.item_ix > 180, "goto 200 did not scroll there: {top:?}");
+            let caret = editor.read(|buffer| buffer.caret()).expect("caret");
+            let position = editor.position_at(caret).expect("goto target painted");
+            let bounds = editor.bounds.expect("paint records bounds");
+            assert!(
+                position.y >= bounds.top() && position.y + px(LINE_HEIGHT) <= bounds.bottom(),
+                "goto target is not visible: {position:?} in {bounds:?}, scroll={top:?}"
+            );
+            assert!(
+                position.y > bounds.top() + bounds.size.height / 2.,
+                "a downward jump was revealed at the top: {position:?} in {bounds:?}"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn arrow_down_between_visible_lines_does_not_scroll(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let (editor, cx) = scroll_fixture(cx, 200);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..2 {
+                cx.draw(point(px(0.), px(0.)), size(px(600.), px(320.)), |_, _| {
+                    editor.clone().into_any_element()
+                });
+            }
+        };
+        draw(cx);
+        let start = editor.read_with(cx, |editor, _| editor.starts[5]);
+        editor.update(cx, |editor, cx| {
+            editor.edit(|buffer| buffer.select(start, start), cx);
+        });
+        draw(cx);
+        let before = editor.read_with(cx, |editor, _| editor.list.logical_scroll_top());
+        cx.simulate_keystrokes("down");
+        draw(cx);
+        editor.read_with(cx, |editor, _| {
+            let after = editor.list.logical_scroll_top();
+            assert_eq!(
+                (after.item_ix, after.offset_in_item),
+                (before.item_ix, before.offset_in_item),
+                "moving the caret within the viewport scrolled the list"
+            );
+            assert!(
+                editor.read(|buffer| buffer.caret()).is_some_and(|caret| caret > start),
+                "the arrow key moved the caret"
+            );
+        });
+    }
 
     #[gpui::test]
     fn precise_wheel_input_scrolls_without_animation_frames(cx: &mut gpui::TestAppContext) {
@@ -15805,13 +18032,315 @@ mod tests {
         assert!(cx.debug_bounds("editor-current-line-number-1").is_none());
     }
 
-    #[test]
-    fn indentation_guide_levels_match_monaco_counts() {
+    #[gpui::test]
+    fn the_line_number_is_visually_separate_from_the_code(cx: &mut gpui::TestAppContext) {
         use super::*;
-        let text = "<body>\n    <div>\n        <svg>\n            fill\n            stroke\n        </svg>\n    </div>\n</body>";
-        assert_eq!(indent_guide_levels(text), vec![0, 1, 2, 3, 3, 2, 1, 0]);
-        assert_eq!(indent_guide_levels("    one\n\n        two"), vec![1, 2, 2]);
-        assert_eq!(indent_guide_levels("\n    one"), vec![0, 1]);
+        let key = DocumentKey::new("/fixture".into(), "one-line.js".into());
+        let documents = Rc::new(RefCell::new(Documents::default()));
+        documents.borrow_mut().open(1, key.clone(), true);
+        documents.borrow_mut().finish_load(
+            1,
+            &key.rel,
+            Some("console.log('hello world!');\n".into()),
+        );
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let editor = CodeEditor::new(key.clone(), documents.clone(), cx);
+            window.focus(&editor.focus, cx);
+            editor
+        });
+        cx.simulate_resize(size(px(675.), px(320.)));
+        cx.draw(point(px(0.), px(0.)), size(px(675.), px(320.)), |_, _| {
+            editor.clone().into_any_element()
+        });
+        let number = cx
+            .debug_bounds("editor-current-line-number-0")
+            .expect("line number");
+        let code = cx.debug_bounds("editor-line-0").expect("code row");
+        // The gutter and the code column are contiguous; the air lives inside
+        // the gutter as right padding on the right-aligned number.
+        assert_eq!(
+            code.origin.x,
+            number.origin.x + number.size.width,
+            "the code column starts where the gutter ends"
+        );
+        assert!(
+            LINE_NUMBER_RIGHT_PAD >= px(10.),
+            "the number must keep at least 10px of air before the code, got {LINE_NUMBER_RIGHT_PAD:?}"
+        );
+    }
+
+    fn draw_editor(cx: &mut VisualTestContext, editor: &Entity<CodeEditor>) {
+        cx.draw(point(px(0.), px(0.)), size(px(675.), px(320.)), |_, _| {
+            editor.clone().into_any_element()
+        });
+    }
+
+    /// Focused markup editor with the caret placed at `caret`, drawn twice so
+    /// the virtualized list has painted rows. Returns the retained documents so
+    /// a test can move the caret and redraw.
+    fn draw_markup_editor<'a>(
+        cx: &'a mut TestAppContext,
+        rel: &str,
+        text: &str,
+        caret: usize,
+    ) -> (
+        Entity<CodeEditor>,
+        Rc<RefCell<Documents>>,
+        DocumentKey,
+        &'a mut VisualTestContext,
+    ) {
+        use super::*;
+        let key = DocumentKey::new("/fixture".into(), rel.into());
+        let documents = Rc::new(RefCell::new(Documents::default()));
+        documents.borrow_mut().open(1, key.clone(), true);
+        documents
+            .borrow_mut()
+            .finish_load(1, &key.rel, Some(text.to_owned()));
+        documents
+            .borrow_mut()
+            .edit(&key, |buffer| buffer.select(caret, caret));
+        let retained = documents.clone();
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let editor = CodeEditor::new(key.clone(), documents, cx);
+            window.focus(&editor.focus, cx);
+            editor
+        });
+        cx.simulate_resize(size(px(675.), px(320.)));
+        draw_editor(cx, &editor);
+        draw_editor(cx, &editor);
+        (editor, retained, key, cx)
+    }
+
+    fn guide_and_paints(
+        cx: &mut VisualTestContext,
+        editor: &Entity<CodeEditor>,
+    ) -> (Option<ActiveBracketGuide>, Vec<PaintedBracketGuide>) {
+        editor.read_with(cx, |editor, _| {
+            (
+                editor.active_bracket_guide.clone(),
+                editor.painted_guides.borrow().clone(),
+            )
+        })
+    }
+
+    #[test]
+    fn scanner_chooses_the_innermost_element_containing_the_caret() {
+        use super::*;
+        let text = "<div>\n  <p>\n    inner\n  </p>\n</div>";
+        let guide = active_element_guide(text, text.find("inner").unwrap()).expect("nested pair");
+        assert_eq!(
+            (guide.open_line, guide.close_line, guide.open_col),
+            (1, 3, 2)
+        );
+
+        // Caret between elements: the enclosing body wins, not the sibling div.
+        let text = "<html>\n  <body>\n    <div>x</div>\n\n  </body>\n</html>";
+        let caret = text.find("\n\n").unwrap() + 1;
+        let guide = active_element_guide(text, caret).expect("body pair");
+        assert_eq!(
+            (guide.open_line, guide.close_line, guide.open_col),
+            (1, 4, 2)
+        );
+
+        // Caret at the document top level, before <html>, has no pair.
+        let text = "<!doctype html>\n<html>\n  <body>\n  </body>\n</html>";
+        assert!(
+            active_element_guide(text, text.find("doctype").unwrap()).is_none(),
+            "top-level caret must not get a guide"
+        );
+    }
+
+    #[test]
+    fn scanner_ignores_quoted_gt_void_tags_comments_and_mismatches() {
+        use super::*;
+        let text = "<div data-note=\"a > b\">\n  <span title='c > d'>\n    ok\n  </span>\n</div>";
+        let guide = active_element_guide(text, text.find("ok").unwrap()).expect("span pair");
+        assert_eq!(
+            (guide.open_line, guide.close_line, guide.open_col),
+            (1, 3, 2),
+            "a > inside an attribute must not end the start tag"
+        );
+
+        // <img> is void, so the caret after it belongs to <body>.
+        let text = "<body>\n  <img src=\"a.png\">\n  text\n</body>";
+        let guide = active_element_guide(text, text.find("text").unwrap()).expect("body pair");
+        assert_eq!((guide.open_line, guide.close_line), (0, 3));
+
+        // Comments are opaque even when they contain tag-shaped text.
+        let text = "<div>\n  <!-- <p> > -->\n  x\n</div>";
+        let guide = active_element_guide(text, text.find('x').unwrap()).expect("div pair");
+        assert_eq!((guide.open_line, guide.close_line), (0, 3));
+
+        // Unclosed elements never pair, and a mismatched close must not panic
+        // or spin; the enclosing same-name tag still wins.
+        assert!(active_element_guide("<div>\n  <p>text\n", 11).is_none());
+        let text = "<div>\n  <p>text</div>";
+        let guide = active_element_guide(text, text.find("text").unwrap()).expect("div pair");
+        assert_eq!((guide.open_line, guide.close_line), (0, 1));
+    }
+
+    #[gpui::test]
+    fn caret_inside_nested_elements_paints_one_guide_at_the_inner_tag_column(
+        cx: &mut TestAppContext,
+    ) {
+        let text = "<div>\n  <p>\n    inner\n  </p>\n</div>";
+        let caret = text.find("inner").unwrap();
+        let (editor, _, _, cx) = draw_markup_editor(cx, "index.html", text, caret);
+        let (guide, paints) = guide_and_paints(cx, &editor);
+        let guide = guide.expect("caret has an active pair");
+        assert_eq!(
+            (guide.open_line, guide.close_line, guide.open_col),
+            (1, 3, 2)
+        );
+        assert_eq!(
+            paints.len(),
+            2,
+            "the rule starts below the opening tag and reaches the closing tag: {paints:?}"
+        );
+        assert_eq!(paints[0].line, 2, "the opening tag's own row has no rule");
+        assert!(paints.iter().all(|paint| paint.line <= 3));
+        // The closing tag's segment stops at the row centre: painting the full
+        // row made the rule look like it ran one line past `</div>`.
+        let closing = paints
+            .iter()
+            .find(|paint| paint.line == 3)
+            .expect("closing-line segment");
+        assert!(
+            (closing.height - 10.0).abs() < 0.01,
+            "closing segment must end at the tag, got {}",
+            closing.height
+        );
+        assert!(paints.iter().all(|paint| paint.column == 2));
+        let x = paints[0].x;
+        assert!(paints.iter().all(|paint| (paint.x - x).abs() < 0.01));
+    }
+
+    #[gpui::test]
+    fn caret_between_elements_guides_the_enclosing_body(cx: &mut TestAppContext) {
+        let text = "<html>\n  <body>\n    <div>x</div>\n\n  </body>\n</html>";
+        let caret = text.find("\n\n").unwrap() + 1;
+        let (editor, _, _, cx) = draw_markup_editor(cx, "index.html", text, caret);
+        let (guide, paints) = guide_and_paints(cx, &editor);
+        let guide = guide.expect("body pair");
+        assert_eq!(
+            (guide.open_line, guide.close_line, guide.open_col),
+            (1, 4, 2)
+        );
+        assert_eq!(
+            paints.len(),
+            3,
+            "body lines 2..=4: below the opening tag through the closing tag"
+        );
+        assert_eq!(paints[0].line, 2, "the opening tag's own row has no rule");
+        assert!(paints.iter().all(|paint| paint.line <= 4));
+    }
+
+    #[gpui::test]
+    fn a_blank_line_inside_a_container_keeps_the_guide_at_its_column(
+        cx: &mut TestAppContext,
+    ) {
+        // Regression: a blank line has no glyph to measure, so the guide fell
+        // back to the line's width (zero) and painted a stray stub at the left
+        // edge while leaving a gap in the real guide.
+        let text = "<html>\n  <body>\n    <div>x</div>\n\n  </body>\n</html>";
+        let caret = text.find("\n\n").unwrap() + 1;
+        let (editor, _documents, _key, cx) =
+            draw_markup_editor(cx, "index.html", text, caret);
+        let (guide, paints) = guide_and_paints(cx, &editor);
+        let guide = guide.expect("body pair");
+        assert_eq!(guide.open_col, 2);
+        assert_eq!(
+            paints.len(),
+            3,
+            "lines 2, the blank line 3 and the closing tag: {paints:?}"
+        );
+        let x = paints[0].x;
+        assert!(
+            x > 1.,
+            "the guide must sit at its column, not the left edge: {x}"
+        );
+        for paint in &paints {
+            assert!(
+                (paint.x - x).abs() < 0.01,
+                "line {} moved the guide off its column: {:?}",
+                paint.line,
+                paints
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn caret_outside_every_element_paints_no_guide(cx: &mut TestAppContext) {
+        let text = "<!doctype html>\n<html>\n  <body>\n    <p>hi</p>\n  </body>\n</html>";
+        let (editor, documents, key, cx) =
+            draw_markup_editor(cx, "index.html", text, text.find("doctype").unwrap());
+        let (guide, paints) = guide_and_paints(cx, &editor);
+        assert!(guide.is_none());
+        assert!(paints.is_empty(), "top-level caret painted {paints:?}");
+
+        // Moving the caret into the paragraph adds the pair; moving it back to
+        // the top-level doctype removes it again.
+        documents.borrow_mut().edit(&key, |buffer| {
+            buffer.select(text.find("hi").unwrap(), text.find("hi").unwrap())
+        });
+        draw_editor(cx, &editor);
+        let (guide, paints) = guide_and_paints(cx, &editor);
+        let guide = guide.expect("paragraph pair");
+        assert_eq!((guide.open_line, guide.close_line), (3, 3));
+        assert!(
+            paints.is_empty(),
+            "a pair that opens and closes on one line paints nothing"
+        );
+
+        documents.borrow_mut().edit(&key, |buffer| {
+            buffer.select(
+                text.find("doctype").unwrap(),
+                text.find("doctype").unwrap(),
+            )
+        });
+        draw_editor(cx, &editor);
+        let (guide, paints) = guide_and_paints(cx, &editor);
+        assert!(guide.is_none(), "moving out must clear the guide");
+        assert!(paints.is_empty());
+    }
+
+    #[gpui::test]
+    fn editor_paints_no_persistent_indentation_guides(cx: &mut TestAppContext) {
+        // Deeply indented markup with the caret at the top level: the old
+        // per-level indentation guides would paint many rules here.
+        let text = "<!doctype html>\n<html>\n  <body>\n    <div>\n      <p>hi</p>\n    </div>\n  </body>\n</html>";
+        let (editor, _, _, cx) =
+            draw_markup_editor(cx, "index.html", text, text.find("doctype").unwrap());
+        let (guide, paints) = guide_and_paints(cx, &editor);
+        assert!(guide.is_none());
+        assert!(
+            paints.is_empty(),
+            "persistent indentation guides must not be painted: {paints:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn active_guide_scan_is_cached_between_frames(cx: &mut TestAppContext) {
+        let text = "<div>\n  <p>inner</p>\n</div>";
+        let (editor, documents, key, cx) =
+            draw_markup_editor(cx, "index.html", text, text.find("inner").unwrap());
+        draw_editor(cx, &editor);
+        let settled = editor.read_with(cx, |editor, _| editor.active_guide_scan_count);
+        draw_editor(cx, &editor);
+        assert_eq!(
+            editor.read_with(cx, |editor, _| editor.active_guide_scan_count),
+            settled,
+            "a frame that does not change revision or caret must not rescan"
+        );
+
+        documents
+            .borrow_mut()
+            .edit(&key, |buffer| buffer.select(0, 0));
+        draw_editor(cx, &editor);
+        assert!(
+            editor.read_with(cx, |editor, _| editor.active_guide_scan_count) > settled,
+            "moving the caret must refresh the active guide"
+        );
     }
 
     #[gpui::test]
@@ -16079,20 +18608,122 @@ mod tests {
 
     #[test]
     fn quick_suggestion_trigger_and_comment_detection_match_source_rules() {
+        let prose = "alpha beta";
         for ch in ['a', 'Z', '0', '_', '$', '.'] {
-            assert!(quick_suggestion_trigger("x.ts", ch), "{ch}");
+            assert!(
+                quick_suggestion_trigger("x.ts", ch, prose, prose.len()),
+                "{ch}"
+            );
         }
         for ch in [' ', '(', ')', '/', '-'] {
-            assert!(!quick_suggestion_trigger("x.ts", ch), "{ch}");
+            assert!(
+                !quick_suggestion_trigger("x.ts", ch, prose, prose.len()),
+                "{ch}"
+            );
         }
-        assert!(quick_suggestion_trigger("x.css", '-'));
-        assert!(quick_suggestion_trigger("x.html", '-'));
-        assert!(quick_suggestion_trigger("x.html", '>'));
-        assert!(!quick_suggestion_trigger("x.css", '>'));
-        assert!(!quick_suggestion_trigger("x.ts", '-'));
+        assert!(quick_suggestion_trigger("x.css", '-', prose, prose.len()));
+        assert!(!quick_suggestion_trigger("x.css", '>', prose, prose.len()));
+        assert!(!quick_suggestion_trigger("x.ts", '-', prose, prose.len()));
+
+        let tag = "<link ";
+        for extension in ["x.html", "x.htm", "x.xml"] {
+            for ch in ['-', '>', '=', '"', '\'', '<', ' '] {
+                assert!(
+                    quick_suggestion_trigger(extension, ch, tag, tag.len()),
+                    "{extension} should trigger on {ch:?}"
+                );
+            }
+        }
+        for extension in ["x.ts", "x.css"] {
+            for ch in ['=', '"', '\'', '<', ' ', '>'] {
+                assert!(
+                    !quick_suggestion_trigger(extension, ch, tag, tag.len()),
+                    "{extension} must not trigger on {ch:?}"
+                );
+            }
+        }
+        assert!(!quick_suggestion_trigger("x.html", ' ', "alpha beta ", 11));
+        assert!(!quick_suggestion_trigger("x.html", ' ', "<p>alpha ", 9));
+        assert!(!quick_suggestion_trigger("x.html", ' ', "<!-- <link ", 11));
+        assert!(!quick_suggestion_trigger("x.html", ' ', "</link ", 7));
+        // Attribute/value triggers need an unclosed start tag: prose never
+        // pops the list for `=`, quotes, `-` or a closing `>`.
+        for ch in ['=', '"', '\'', '-', '>'] {
+            assert!(
+                !quick_suggestion_trigger("x.html", ch, "alpha beta", 10),
+                "prose must not trigger on {ch:?}"
+            );
+        }
+        assert!(quick_suggestion_trigger("x.html", '<', "alpha beta", 10));
+        assert!(!quick_suggestion_trigger("x.html", '>', "<link >", 8));
+
         assert!(quick_suggestion_in_comment("// value", 4));
         assert!(!quick_suggestion_in_comment("value // note", 3));
         assert!(!quick_suggestion_in_comment("\"value\"", 2));
+    }
+
+    #[test]
+    fn html_typing_rules_cover_equals_quotes_and_values() {
+        // `=` completes an attribute name with `=""`.
+        assert_eq!(
+            html_typing_action('=', "<div class", 10),
+            HtmlTypingAction::AttributeEquals
+        );
+        assert_eq!(
+            html_typing_action('=', "<input type", 11),
+            HtmlTypingAction::AttributeEquals
+        );
+        // Not after a space, the element name, an existing value, or prose.
+        for (text, caret) in [
+            ("<div ", 5),
+            ("<div", 4),
+            ("<div class=", 11),
+            ("<div class=\"flex", 16),
+            ("alpha = beta", 8),
+        ] {
+            assert_eq!(
+                html_typing_action('=', text, caret),
+                HtmlTypingAction::Plain,
+                "{text:?} at {caret}"
+            );
+        }
+        // Quotes already follow: `=` stays plain instead of doubling them.
+        assert_eq!(
+            html_typing_action('=', "<div class\"\"", 10),
+            HtmlTypingAction::Plain
+        );
+
+        // Quotes pair between attributes, not in prose, comments or values.
+        assert_eq!(
+            html_typing_action('"', "<div ", 5),
+            HtmlTypingAction::Pair('"')
+        );
+        assert_eq!(
+            html_typing_action('\'', "<div ", 5),
+            HtmlTypingAction::Pair('\'')
+        );
+        assert_eq!(
+            html_typing_action('"', "<p>hello ", 10),
+            HtmlTypingAction::Plain
+        );
+        assert_eq!(
+            html_typing_action('"', "<!-- ", 5),
+            HtmlTypingAction::Plain
+        );
+        assert_eq!(
+            html_typing_action('"', "<div class=\"flex", 17),
+            HtmlTypingAction::Plain
+        );
+        // The same quote steps over the closing quote instead of doubling.
+        assert_eq!(
+            html_typing_action('"', "<div class=\"flex\"", 16),
+            HtmlTypingAction::Skip
+        );
+        // Nothing pairs after an escape.
+        assert_eq!(
+            html_typing_action('"', "<div \\", 6),
+            HtmlTypingAction::Plain
+        );
     }
 
     #[gpui::test]
@@ -16129,6 +18760,350 @@ mod tests {
     }
 
     #[gpui::test]
+    fn typing_equals_after_an_html_attribute_opens_value_suggestions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::*;
+        let key = DocumentKey::new("/fixture".into(), "quick.html".into());
+        let documents = Rc::new(RefCell::new(Documents::default()));
+        documents.borrow_mut().open(1, key.clone(), true);
+        documents
+            .borrow_mut()
+            .finish_load(1, &key.rel, Some("<link rel".into()));
+        let retained = documents.clone();
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let editor = CodeEditor::new(key.clone(), documents, cx);
+            window.focus(&editor.focus, cx);
+            editor
+        });
+        retained
+            .borrow_mut()
+            .edit(&key, |buffer| buffer.select(9, 9));
+        editor.update_in(cx, |editor, window, cx| {
+            editor.replace_text_in_range(None, "=", window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(30));
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, _| {
+            assert!(
+                editor.completion_open,
+                "value suggestions open after '=' in a tag"
+            );
+            assert!(
+                editor
+                    .completion_items
+                    .iter()
+                    .any(|item| item == "stylesheet"),
+                "{:?}",
+                editor.completion_items
+            );
+        });
+    }
+
+    fn html_typing_editor<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        rel: &str,
+        source: &str,
+    ) -> (
+        gpui::Entity<CodeEditor>,
+        &'a mut VisualTestContext,
+        Rc<RefCell<Documents>>,
+        DocumentKey,
+    ) {
+        let key = DocumentKey::new("/fixture".into(), rel.into());
+        let documents = Rc::new(RefCell::new(Documents::default()));
+        documents.borrow_mut().open(1, key.clone(), true);
+        documents
+            .borrow_mut()
+            .finish_load(1, &key.rel, Some(source.into()));
+        let retained = documents.clone();
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let editor = CodeEditor::new(key.clone(), documents, cx);
+            window.focus(&editor.focus, cx);
+            editor
+        });
+        retained
+            .borrow_mut()
+            .edit(&key, |buffer| buffer.select(source.len(), source.len()));
+        (editor, cx, retained, key)
+    }
+
+    fn draw_html_editor(editor: &gpui::Entity<CodeEditor>, cx: &mut VisualTestContext) {
+        cx.draw(point(px(0.), px(0.)), size(px(675.), px(400.)), |_, _| {
+            editor.clone().into_any_element()
+        });
+    }
+
+    /// Type one real key event at a time and let the 25 ms suggestion debounce
+    /// expire, so the popup has to stay open across keystrokes, not just appear
+    /// once at the end.
+    fn html_keystrokes(cx: &mut VisualTestContext, text: &str) {
+        use std::time::Duration;
+        for ch in text.chars() {
+            cx.simulate_input(&ch.to_string());
+            cx.executor().advance_clock(Duration::from_millis(30));
+            cx.run_until_parked();
+        }
+    }
+
+    fn html_text(documents: &Rc<RefCell<Documents>>, key: &DocumentKey) -> String {
+        documents.borrow().get(key).unwrap().buffer.text().to_owned()
+    }
+
+    fn html_caret(documents: &Rc<RefCell<Documents>>, key: &DocumentKey) -> usize {
+        documents.borrow().get(key).unwrap().buffer.caret()
+    }
+
+    fn html_labels(editor: &gpui::Entity<CodeEditor>, cx: &mut VisualTestContext) -> Vec<String> {
+        editor.read_with(cx, |editor, _| {
+            editor
+                .completion_items
+                .iter()
+                .map(|item| item.label.clone())
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn typing_html_attributes_keeps_suggestions_open_and_accepts_class(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (editor, cx, documents, key) = html_typing_editor(cx, "typing.html", "");
+        draw_html_editor(&editor, cx);
+        for ch in "<div ".chars() {
+            html_keystrokes(cx, &ch.to_string());
+            assert!(
+                editor.read_with(cx, |editor, _| editor.completion_open),
+                "suggestions stay open after {ch:?}"
+            );
+        }
+        assert_eq!(
+            html_labels(&editor, cx).first().map(String::as_str),
+            Some("class")
+        );
+        html_keystrokes(cx, "cl");
+        assert_eq!(html_text(&documents, &key), "<div cl");
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.completion_open, "popup open after `<div cl`");
+            assert_eq!(
+                editor
+                    .completion_items
+                    .first()
+                    .map(|item| item.label.as_str()),
+                Some("class"),
+                "{:?}",
+                editor.completion_items
+            );
+        });
+        // Accepting the attribute replaces the typed prefix and leaves the
+        // caret between the inserted quotes, without duplicating `class`.
+        cx.simulate_keystrokes("enter");
+        assert_eq!(html_text(&documents, &key), "<div class=\"\"");
+        assert_eq!(html_caret(&documents, &key), 12);
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(html_text(&documents, &key), "<div cl", "one undo step");
+    }
+
+    #[gpui::test]
+    fn typing_a_complete_html_attribute_keeps_the_popup_open(cx: &mut gpui::TestAppContext) {
+        let (editor, cx, documents, key) = html_typing_editor(cx, "typing.html", "");
+        draw_html_editor(&editor, cx);
+        html_keystrokes(cx, "<div");
+        assert!(
+            editor.read_with(cx, |editor, _| editor.completion_open),
+            "the fully typed element name still offers its snippet"
+        );
+        html_keystrokes(cx, " class");
+        assert_eq!(html_text(&documents, &key), "<div class");
+        editor.read_with(cx, |editor, _| {
+            assert!(
+                editor.completion_open,
+                "the fully typed attribute name still offers class"
+            );
+            assert_eq!(
+                editor
+                    .completion_items
+                    .first()
+                    .map(|item| item.label.as_str()),
+                Some("class"),
+                "{:?}",
+                editor.completion_items
+            );
+        });
+        // `=` finishes the name with a quoted empty value and the caret inside.
+        html_keystrokes(cx, "=");
+        assert_eq!(html_text(&documents, &key), "<div class=\"\"");
+        assert_eq!(html_caret(&documents, &key), 12);
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(html_text(&documents, &key), "<div class", "one undo step");
+    }
+
+    #[gpui::test]
+    fn typing_equals_after_an_attribute_name_inserts_quotes_and_values(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (editor, cx, documents, key) = html_typing_editor(cx, "typing.html", "<input type");
+        draw_html_editor(&editor, cx);
+        html_keystrokes(cx, "=");
+        assert_eq!(html_text(&documents, &key), "<input type=\"\"");
+        assert_eq!(html_caret(&documents, &key), 13);
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.completion_open, "type values after the quote");
+            let labels = editor
+                .completion_items
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect::<Vec<_>>();
+            assert!(labels.contains(&"email"), "{labels:?}");
+        });
+        // Typing a value filters the list (caret is inside `type=""`).
+        html_keystrokes(cx, "em");
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.completion_open);
+            assert_eq!(
+                editor
+                    .completion_items
+                    .first()
+                    .map(|item| item.label.as_str()),
+                Some("email")
+            );
+        });
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(
+            html_text(&documents, &key),
+            "<input type=\"\"",
+            "typing the value is its own undo group"
+        );
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(
+            html_text(&documents, &key),
+            "<input type",
+            "the `=` pair is one undo step back to the pre-typing text"
+        );
+    }
+
+    #[gpui::test]
+    fn typing_a_quote_opens_value_suggestions_after_an_attribute(cx: &mut gpui::TestAppContext) {
+        let (editor, cx, documents, key) =
+            html_typing_editor(cx, "typing.html", "<a target=\"");
+        draw_html_editor(&editor, cx);
+        html_keystrokes(cx, "_b");
+        assert!(editor.read_with(cx, |editor, _| editor.completion_open));
+        assert_eq!(
+            html_labels(&editor, cx).first().map(String::as_str),
+            Some("_blank")
+        );
+        assert_eq!(html_text(&documents, &key), "<a target=\"_b");
+    }
+
+    #[gpui::test]
+    fn html_quotes_pair_only_between_attributes(cx: &mut gpui::TestAppContext) {
+        // A quote between attributes inserts its pair with the caret inside.
+        let (_editor, cx, documents, key) = html_typing_editor(cx, "typing.html", "<div ");
+        draw_html_editor(&_editor, cx);
+        html_keystrokes(cx, "\"");
+        assert_eq!(html_text(&documents, &key), "<div \"\"");
+        assert_eq!(html_caret(&documents, &key), 6);
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(html_text(&documents, &key), "<div ", "one undo step");
+
+        // Prose gets one quote, not a pair.
+        let (_editor, cx, documents, key) =
+            html_typing_editor(cx, "typing.html", "<p>hello ");
+        draw_html_editor(&_editor, cx);
+        html_keystrokes(cx, "\"");
+        assert_eq!(html_text(&documents, &key), "<p>hello \"");
+        assert_eq!(html_caret(&documents, &key), 10);
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(html_text(&documents, &key), "<p>hello ");
+
+        // A comment gets one quote too.
+        let (_editor, cx, documents, key) =
+            html_typing_editor(cx, "typing.html", "<!-- ");
+        draw_html_editor(&_editor, cx);
+        html_keystrokes(cx, "\"");
+        assert_eq!(html_text(&documents, &key), "<!-- \"");
+
+        // An escape cancels auto-pairing inside a tag.
+        let (_editor, cx, documents, key) = html_typing_editor(cx, "typing.html", "<div ");
+        draw_html_editor(&_editor, cx);
+        html_keystrokes(cx, "\\\"");
+        assert_eq!(html_text(&documents, &key), "<div \\\"");
+    }
+
+    #[gpui::test]
+    fn typing_a_quote_inside_a_value_closes_it_or_steps_over(cx: &mut gpui::TestAppContext) {
+        // An open quoted value is not re-paired: the next quote just closes it.
+        let (_editor, cx, documents, key) =
+            html_typing_editor(cx, "typing.html", "<div class=\"flex");
+        draw_html_editor(&_editor, cx);
+        html_keystrokes(cx, "\"");
+        assert_eq!(html_text(&documents, &key), "<div class=\"flex\"");
+        assert_eq!(html_caret(&documents, &key), 17);
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(html_text(&documents, &key), "<div class=\"flex");
+
+        // The same quote steps over the existing closing quote instead of
+        // doubling it.
+        let (_editor, cx, documents, key) =
+            html_typing_editor(cx, "typing.html", "<div class=\"flex\"");
+        documents
+            .borrow_mut()
+            .edit(&key, |buffer| buffer.select(16, 16));
+        draw_html_editor(&_editor, cx);
+        html_keystrokes(cx, "\"");
+        assert_eq!(html_text(&documents, &key), "<div class=\"flex\"");
+        assert_eq!(html_caret(&documents, &key), 17);
+    }
+
+    #[gpui::test]
+    fn backspace_between_empty_html_attribute_quotes_removes_the_pair(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_editor, cx, documents, key) = html_typing_editor(cx, "typing.html", "<div class");
+        draw_html_editor(&_editor, cx);
+        html_keystrokes(cx, "=");
+        assert_eq!(html_text(&documents, &key), "<div class=\"\"");
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(html_text(&documents, &key), "<div class=");
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(html_text(&documents, &key), "<div class=\"\"");
+        assert_eq!(html_caret(&documents, &key), 12);
+    }
+
+    #[gpui::test]
+    fn typing_an_anchor_tag_offers_elements_not_document_words(cx: &mut gpui::TestAppContext) {
+        let source = "absolute alpha\n";
+        let (editor, cx, documents, key) = html_typing_editor(cx, "typing.html", source);
+        draw_html_editor(&editor, cx);
+        html_keystrokes(cx, "<a");
+
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.completion_open);
+            assert_eq!(
+                editor
+                    .completion_items
+                    .first()
+                    .map(|item| item.label.as_str()),
+                Some("a"),
+                "{:?}",
+                editor.completion_items
+            );
+            assert!(
+                !editor
+                    .completion_items
+                    .iter()
+                    .any(|item| matches!(item.label.as_str(), "absolute" | "alpha")),
+                "document words must not leak into a tag: {:?}",
+                editor.completion_items
+            );
+        });
+        cx.simulate_keystrokes("enter");
+        assert!(html_text(&documents, &key).ends_with("<a></a>"));
+        assert_eq!(html_caret(&documents, &key), source.len() + 3);
+    }
+
+    #[gpui::test]
     fn completion_popup_filters_document_words_and_accepts_with_enter(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -16159,7 +19134,14 @@ mod tests {
         draw(cx);
         editor.read_with(cx, |editor, _| {
             assert!(editor.completion_open);
-            assert_eq!(editor.completion_items, vec!["alpha".to_owned()]);
+            assert_eq!(
+                editor
+                    .completion_items
+                    .iter()
+                    .map(|item| item.label.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["alpha"]
+            );
             assert_eq!(editor.completion_selected, 0);
         });
         let popup = cx
@@ -16218,7 +19200,7 @@ mod tests {
         draw(cx);
         editor.read_with(cx, |editor, _| {
             assert!(editor.completion_open);
-            assert_eq!(editor.completion_items.first().map(String::as_str), Some("display"));
+            assert_eq!(editor.completion_items.first().map(|item| item.label.as_str()), Some("display"));
         });
     }
 
@@ -16253,7 +19235,7 @@ mod tests {
         editor.read_with(cx, |editor, _| {
             assert!(editor.completion_open);
             assert_eq!(
-                editor.completion_items.first().map(String::as_str),
+                editor.completion_items.first().map(|item| item.label.as_str()),
                 Some("flex")
             );
         });
@@ -16290,7 +19272,7 @@ mod tests {
         editor.read_with(cx, |editor, _| {
             assert!(editor.completion_open);
             assert_eq!(
-                editor.completion_items.first().map(String::as_str),
+                editor.completion_items.first().map(|item| item.label.as_str()),
                 Some("rgb(")
             );
         });
@@ -16327,7 +19309,7 @@ mod tests {
         editor.read_with(cx, |editor, _| {
             assert!(editor.completion_open);
             assert_eq!(
-                editor.completion_items.first().map(String::as_str),
+                editor.completion_items.first().map(|item| item.label.as_str()),
                 Some("--brand-color")
             );
         });
@@ -16370,7 +19352,7 @@ mod tests {
         editor.read_with(cx, |editor, _| {
             assert!(editor.completion_open);
             assert_eq!(
-                editor.completion_items.first().map(String::as_str),
+                editor.completion_items.first().map(|item| item.label.as_str()),
                 Some("dark")
             );
         });
@@ -16407,7 +19389,7 @@ mod tests {
         editor.read_with(cx, |editor, _| {
             assert!(editor.completion_open);
             assert_eq!(
-                editor.completion_items.first().map(String::as_str),
+                editor.completion_items.first().map(|item| item.label.as_str()),
                 Some("media")
             );
         });
@@ -16444,7 +19426,7 @@ mod tests {
         editor.read_with(cx, |editor, _| {
             assert!(editor.completion_open);
             assert_eq!(
-                editor.completion_items.first().map(String::as_str),
+                editor.completion_items.first().map(|item| item.label.as_str()),
                 Some("div>")
             );
         });
@@ -16489,7 +19471,7 @@ mod tests {
         editor.read_with(cx, |editor, _| {
             assert!(editor.completion_open);
             assert_eq!(
-                editor.completion_items.first().map(String::as_str),
+                editor.completion_items.first().map(|item| item.label.as_str()),
                 Some("</div>")
             );
         });
@@ -16532,7 +19514,7 @@ mod tests {
         editor.read_with(cx, |editor, _| {
             assert!(editor.completion_open);
             assert_eq!(
-                editor.completion_items.first().map(String::as_str),
+                editor.completion_items.first().map(|item| item.label.as_str()),
                 Some("stylesheet")
             );
         });
@@ -17062,4 +20044,1773 @@ mod tests {
             );
         });
     }
+
+
+    fn accept_quick_completion(
+        cx: &mut gpui::TestAppContext,
+        rel: &str,
+        source: &str,
+        accept_key: &str,
+    ) -> (String, usize, bool) {
+        use super::*;
+        let key = DocumentKey::new("/fixture".into(), rel.into());
+        let documents = Rc::new(RefCell::new(Documents::default()));
+        documents.borrow_mut().open(1, key.clone(), true);
+        documents
+            .borrow_mut()
+            .finish_load(1, &key.rel, Some(source.into()));
+        let retained = documents.clone();
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let editor = CodeEditor::new(key.clone(), documents, cx);
+            window.focus(&editor.focus, cx);
+            editor
+        });
+        let caret = source.len();
+        retained
+            .borrow_mut()
+            .edit(&key, |buffer| buffer.select(caret, caret));
+        cx.simulate_resize(size(px(675.), px(300.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(675.), px(300.)), |_, _| {
+                editor.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        cx.simulate_keystrokes("ctrl-space");
+        draw(cx);
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.completion_open, "completion opened for {source:?}");
+        });
+        cx.simulate_keystrokes(accept_key);
+        draw(cx);
+        let text = retained.borrow().get(&key).unwrap().buffer.text().to_owned();
+        let caret = retained
+            .borrow()
+            .get(&key)
+            .unwrap()
+            .buffer
+            .selection()
+            .start;
+        let open = editor.read_with(cx, |editor, _| editor.completion_open);
+        (text, caret, open)
+    }
+
+    #[gpui::test]
+    fn html_tag_completions_insert_skeletons_with_a_usable_caret(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (text, caret, open) = accept_quick_completion(cx, "snippet.html", "<im", "enter");
+        assert_eq!(text, "<img src=\"\" alt=\"\">");
+        assert_eq!(caret, "<img src=\"".len(), "caret sits inside src quotes");
+        assert!(!open, "accepting closes the popup");
+
+        let (text, caret, _) = accept_quick_completion(cx, "snippet.html", "<di", "enter");
+        assert_eq!(text, "<div></div>");
+        assert_eq!(caret, "<div>".len(), "caret sits between the tags");
+
+        let (text, caret, _) = accept_quick_completion(cx, "snippet.html", "<link re", "enter");
+        assert_eq!(text, "<link rel=\"\"");
+        assert_eq!(caret, "<link rel=\"".len(), "caret sits inside rel quotes");
+
+        let (text, caret, _) = accept_quick_completion(cx, "snippet.html", "<inp", "enter");
+        assert_eq!(text, "<input type=\"\" name=\"\">");
+        assert_eq!(caret, "<input type=\"".len(), "caret sits inside type quotes");
+
+        let (text, caret, open) = accept_quick_completion(cx, "snippet.html", "<im", "tab");
+        assert_eq!(text, "<img src=\"\" alt=\"\">");
+        assert_eq!(caret, "<img src=\"".len());
+        assert!(!open, "Tab accepts and closes the popup");
+    }
+
+    fn fixture_workspace_paths() -> Vec<crate::completion::WorkspacePath> {
+        vec![
+            crate::completion::WorkspacePath::new("css", true),
+            crate::completion::WorkspacePath::new("css/styles.css", false),
+            crate::completion::WorkspacePath::new("images", true),
+            crate::completion::WorkspacePath::new("images/hero.png", false),
+            crate::completion::WorkspacePath::new("index.html", false),
+            crate::completion::WorkspacePath::new("pages", true),
+            crate::completion::WorkspacePath::new("pages/about.html", false),
+        ]
+    }
+
+    #[gpui::test]
+    fn path_completion_keeps_quotes_and_places_the_caret_after_the_path(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::*;
+        let key = DocumentKey::new("/fixture".into(), "index.html".into());
+        let documents = Rc::new(RefCell::new(Documents::default()));
+        documents.borrow_mut().open(1, key.clone(), true);
+        let source = "<img src=\"images/hero\"";
+        documents
+            .borrow_mut()
+            .finish_load(1, &key.rel, Some(source.into()));
+        let retained = documents.clone();
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let editor = CodeEditor::new(key.clone(), documents, cx);
+            window.focus(&editor.focus, cx);
+            editor
+        });
+        editor.update(cx, |editor, cx| {
+            editor.set_workspace_paths(fixture_workspace_paths(), cx)
+        });
+        let caret = source.len() - 1;
+        retained
+            .borrow_mut()
+            .edit(&key, |buffer| buffer.select(caret, caret));
+        cx.simulate_resize(size(px(675.), px(300.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(675.), px(300.)), |_, _| {
+                editor.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        cx.simulate_keystrokes("ctrl-space");
+        draw(cx);
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.completion_open);
+            assert!(
+                editor
+                    .completion_items
+                    .iter()
+                    .any(|item| item.label == "images/hero.png"),
+                "{:?}",
+                editor.completion_items
+            );
+        });
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        let document = retained.borrow();
+        let buffer = &document.get(&key).unwrap().buffer;
+        assert_eq!(buffer.text(), "<img src=\"images/hero.png\"");
+        assert_eq!(buffer.selection().start, "<img src=\"images/hero.png".len());
+    }
+
+    #[gpui::test]
+    fn path_completion_offers_relative_paths_from_a_nested_document(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::*;
+        let key = DocumentKey::new("/fixture".into(), "pages/about.html".into());
+        let documents = Rc::new(RefCell::new(Documents::default()));
+        documents.borrow_mut().open(1, key.clone(), true);
+        let source = "<img src=\"../images/h\"";
+        documents
+            .borrow_mut()
+            .finish_load(1, &key.rel, Some(source.into()));
+        let retained = documents.clone();
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let editor = CodeEditor::new(key.clone(), documents, cx);
+            window.focus(&editor.focus, cx);
+            editor
+        });
+        editor.update(cx, |editor, cx| {
+            editor.set_workspace_paths(fixture_workspace_paths(), cx)
+        });
+        let caret = source.len() - 1;
+        retained
+            .borrow_mut()
+            .edit(&key, |buffer| buffer.select(caret, caret));
+        cx.simulate_resize(size(px(675.), px(300.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(675.), px(300.)), |_, _| {
+                editor.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        cx.simulate_keystrokes("ctrl-space");
+        draw(cx);
+        editor.read_with(cx, |editor, _| {
+            assert!(
+                editor
+                    .completion_items
+                    .iter()
+                    .any(|item| item.label == "../images/hero.png"),
+                "{:?}",
+                editor.completion_items
+            );
+        });
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        let document = retained.borrow();
+        let buffer = &document.get(&key).unwrap().buffer;
+        assert_eq!(buffer.text(), "<img src=\"../images/hero.png\"");
+        assert_eq!(
+            buffer.selection().start,
+            "<img src=\"../images/hero.png".len()
+        );
+    }
+
+    #[gpui::test]
+    fn flat_script_completion_lands_at_the_end_without_a_snippet(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (text, caret, open) = accept_quick_completion(cx, "flat.ts", "con", "enter");
+        assert_eq!(text, "const");
+        assert_eq!(caret, text.len());
+        assert!(!open);
+    }
+
+    #[gpui::test]
+    fn completing_a_snippet_is_one_undo_step(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::*;
+        let key = DocumentKey::new("/fixture".into(), "undo.html".into());
+        let documents = Rc::new(RefCell::new(Documents::default()));
+        documents.borrow_mut().open(1, key.clone(), true);
+        documents
+            .borrow_mut()
+            .finish_load(1, &key.rel, Some("<im".into()));
+        let retained = documents.clone();
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let editor = CodeEditor::new(key.clone(), documents, cx);
+            window.focus(&editor.focus, cx);
+            editor
+        });
+        retained.borrow_mut().edit(&key, |buffer| buffer.select(3, 3));
+        cx.simulate_resize(size(px(675.), px(300.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(675.), px(300.)), |_, _| {
+                editor.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        cx.simulate_keystrokes("ctrl-space");
+        draw(cx);
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        assert_eq!(
+            retained.borrow().get(&key).unwrap().buffer.text(),
+            "<img src=\"\" alt=\"\">"
+        );
+        editor.update(cx, |editor, cx| editor.edit(TextBuffer::undo, cx));
+        draw(cx);
+        assert_eq!(
+            retained.borrow().get(&key).unwrap().buffer.text(),
+            "<im",
+            "acceptance is a single undo step"
+        );
+    }
+
+
+    fn click_below_wrapped_meta_fixture(cx: &mut gpui::TestAppContext) -> (usize, usize) {
+        use super::*;
+        let key = DocumentKey::new("/fixture".into(), "click.html".into());
+        let documents = Rc::new(RefCell::new(Documents::default()));
+        documents.borrow_mut().open(1, key.clone(), true);
+        let source = "<!DOCTYPE html>\n<title>Document</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n</title>\n<p>text</p>";
+        let lines = source.split('\n').collect::<Vec<_>>();
+        let start = lines[..3].iter().map(|line| line.len() + 1).sum::<usize>();
+        let end = start + lines[3].len();
+        documents
+            .borrow_mut()
+            .finish_load(1, &key.rel, Some(source.into()));
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let editor = CodeEditor::new(key, documents, cx);
+            let focus = editor.focus.clone();
+            window.focus(&focus, cx);
+            editor
+        });
+        cx.simulate_resize(size(px(600.), px(600.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(600.), px(600.)), |_, _| {
+                editor.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        let meta = cx.debug_bounds("editor-row-2").expect("meta row");
+        let short = cx.debug_bounds("editor-row-3").expect("title close row");
+        assert!(
+            meta.size.height > px(LINE_HEIGHT * 1.5),
+            "meta line must wrap at width 420: {meta:?}"
+        );
+        assert!(
+            short.size.height <= px(LINE_HEIGHT + 1.),
+            "closing title row must be short: {short:?}"
+        );
+        let click = point(short.right() - px(8.), short.center().y);
+        cx.simulate_mouse_down(click, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(click, MouseButton::Left, Modifiers::default());
+        draw(cx);
+        let caret = editor.read_with(cx, |editor, _| editor.read(|b| b.caret())).unwrap();
+        (caret, end)
+    }
+
+    #[gpui::test]
+    fn real_mouse_click_below_a_wrapped_meta_line_lands_on_the_short_row(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (caret, end) = click_below_wrapped_meta_fixture(cx);
+        assert_eq!(caret, end, "window-origin editor: far-right click");
+    }
+
+    #[gpui::test]
+    fn far_right_click_lands_at_the_end_of_the_clicked_short_line(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::*;
+        let key = DocumentKey::new("/fixture".into(), "click.html".into());
+        let documents = Rc::new(RefCell::new(Documents::default()));
+        documents.borrow_mut().open(1, key.clone(), true);
+        let source = "<!DOCTYPE html>\n<title>Document</title>\n\n<link rel=\"stylesheet\">\n<p>text</p>";
+        documents
+            .borrow_mut()
+            .finish_load(1, &key.rel, Some(source.into()));
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let editor = CodeEditor::new(key, documents, cx);
+            let focus = editor.focus.clone();
+            window.focus(&focus, cx);
+            editor
+        });
+        cx.simulate_resize(size(px(675.), px(400.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(675.), px(400.)), |_, _| {
+                editor.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        for (logical, selector, end) in [
+            (0usize, "editor-row-0", 15usize),
+            (1, "editor-row-1", 39),
+            (2, "editor-row-2", 40),
+            (3, "editor-row-3", 64),
+            (4, "editor-row-4", 76),
+        ] {
+            let row = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("row {logical} not painted"));
+            let click = point(row.right() - px(2.), row.center().y);
+            cx.simulate_click(click, Modifiers::default());
+            draw(cx);
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(
+                    editor.read(|b| b.caret()),
+                    Some(end),
+                    "far-right click on row {logical} must land at its end"
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn click_in_a_wrapped_rows_second_visual_row_stays_on_that_line(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::*;
+        let key = DocumentKey::new("/fixture".into(), "wrapped.html".into());
+        let documents = Rc::new(RefCell::new(Documents::default()));
+        documents.borrow_mut().open(1, key.clone(), true);
+        let long = format!("<span>{}</span>", "alpha ".repeat(80));
+        let source = format!("<!DOCTYPE html>\n<title>Document</title>\n{long}\n<p>text</p>");
+        let long_start = source.find("<span>").unwrap();
+        let long_end = source.find("</span>").unwrap() + "</span>".len();
+        documents
+            .borrow_mut()
+            .finish_load(1, &key.rel, Some(source));
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let editor = CodeEditor::new(key, documents, cx);
+            let focus = editor.focus.clone();
+            window.focus(&focus, cx);
+            editor
+        });
+        cx.simulate_resize(size(px(675.), px(400.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(675.), px(400.)), |_, _| {
+                editor.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        let row = cx
+            .debug_bounds("editor-row-2")
+            .expect("wrapped row is painted");
+        assert!(
+            row.size.height > px(LINE_HEIGHT * 1.5),
+            "fixture line must wrap: {row:?}"
+        );
+        let click = point(
+            row.left() + px(300.),
+            row.top() + px(LINE_HEIGHT * 1.5),
+        );
+        cx.simulate_click(click, Modifiers::default());
+        draw(cx);
+        editor.read_with(cx, |editor, _| {
+            let caret = editor.read(|b| b.caret()).unwrap();
+            assert!(
+                caret > long_start && caret < long_end,
+                "wrapped-row click stayed on its line: caret={caret}, range={long_start}..{long_end}"
+            );
+        });
+        // The wrapped row's band overlaps the row below it under the list's
+        // uniform item height; a far-right click on that short row must still
+        // resolve to the short row, not the taller row above it.
+        let short_end = long_end + 1 + "<p>text</p>".len();
+        let row = cx.debug_bounds("editor-row-3").expect("short row below wraps");
+        let click = point(row.right() - px(2.), row.center().y);
+        cx.simulate_click(click, Modifiers::default());
+        draw(cx);
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(
+                editor.read(|b| b.caret()),
+                Some(short_end),
+                "far-right click below a wrapped row must land on the short row"
+            );
+        });
+    }
+    fn click_test_editor<'a>(
+        cx: &'a mut TestAppContext,
+        rel: &str,
+        source: &str,
+        window_size: Size<Pixels>,
+    ) -> (Entity<CodeEditor>, &'a mut VisualTestContext) {
+        use super::*;
+        let key = DocumentKey::new("/fixture".into(), rel.into());
+        let documents = Rc::new(RefCell::new(Documents::default()));
+        documents.borrow_mut().open(1, key.clone(), true);
+        documents
+            .borrow_mut()
+            .finish_load(1, &key.rel, Some(source.into()));
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let editor = CodeEditor::new(key, documents, cx);
+            let focus = editor.focus.clone();
+            window.focus(&focus, cx);
+            editor
+        });
+        cx.simulate_resize(window_size);
+        (editor, cx)
+    }
+
+    fn draw_click_test_editor(
+        editor: &Entity<CodeEditor>,
+        cx: &mut VisualTestContext,
+        window_size: Size<Pixels>,
+    ) {
+        cx.draw(point(px(0.), px(0.)), window_size, |_, _| {
+            editor.clone().into_any_element()
+        });
+    }
+
+    #[gpui::test]
+    fn click_line_resolves_the_column_and_clamps_past_the_last_glyph(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::*;
+        let window_size = size(px(675.), px(400.));
+        let source = "<!DOCTYPE html>\n<title>Document</title>\n<p>text</p>";
+        let (editor, cx) =
+            click_test_editor(cx, "columns.html", source, window_size);
+        draw_click_test_editor(&editor, cx, window_size);
+        editor.read_with(cx, |editor, _| {
+            let painted = editor.painted.borrow();
+            let line = painted.get(&1).expect("title line is painted");
+            assert_eq!(line.start, 16);
+            assert_eq!(line.end, 39);
+            assert_eq!(
+                editor.click_line(1, px(0.)),
+                line.start,
+                "x=0 is the first column"
+            );
+            let mid_display = line.layout.len() / 2;
+            let mid_x = line.layout.unwrapped_layout.x_for_index(mid_display);
+            let mid = editor.click_line(1, mid_x);
+            assert_eq!(
+                mid,
+                line.start + mid_display,
+                "the middle glyph resolves to the middle column"
+            );
+            assert!(mid > line.start && mid < line.end);
+            assert_eq!(
+                editor.click_line(1, line.layout.width() + px(80.)),
+                line.end,
+                "x past the last glyph clamps to line.end"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn far_right_click_after_a_wrapped_row_stays_on_the_short_row_at_an_offset_origin(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::*;
+        let window_size = size(px(600.), px(600.));
+        let source = "<!DOCTYPE html>\n<title>Document</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n</title>\n<p>text</p>";
+        let end = source.rfind("</title>").unwrap() + "</title>".len();
+        let (editor, cx) =
+            click_test_editor(cx, "offset.html", source, window_size);
+        draw_click_test_editor(&editor, cx, window_size);
+        let short = cx
+            .debug_bounds("editor-row-3")
+            .expect("short row under the wrapped meta line");
+        // The harness cannot move the editor (VisualTestContext ignores the
+        // draw origin), so shift the recorded bounds and every painted origin
+        // together to emulate a pane offset. Layout/hitboxes stay put, which
+        // is exactly the mismatch the old global-y mapping could not survive.
+        editor.update(cx, |editor, _| {
+            editor.set_test_origin(point(px(31.), px(LINE_HEIGHT * 2.)));
+        });
+        draw_click_test_editor(&editor, cx, window_size);
+        let click = point(short.right() - px(2.), short.center().y);
+        let global = editor.read_with(cx, |editor, _| editor.index_at(click));
+        editor.read_with(cx, |editor, _| {
+            let painted = editor.painted.borrow();
+            assert_eq!(painted.get(&3).map(|line| line.end), Some(end));
+        });
+        assert_ne!(
+            global, end,
+            "the offset must reproduce the old global-y mismatch for this regression test to mean anything"
+        );
+        assert_eq!(
+            editor.read_with(cx, |editor, _| editor.click_line_at(3, click)),
+            end,
+            "the row-indexed path resolves the line from the row, not from the global y"
+        );
+        cx.simulate_click(click, Modifiers::default());
+        draw_click_test_editor(&editor, cx, window_size);
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(
+                editor.read(|b| b.caret()),
+                Some(end),
+                "row identity, not the global y, chooses the clicked line"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn click_right_of_the_last_line_lands_at_its_end(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let window_size = size(px(675.), px(400.));
+        let source = "<!DOCTYPE html>\n<title>Document</title>\n<p>text</p>";
+        let (editor, cx) =
+            click_test_editor(cx, "last-line.html", source, window_size);
+        draw_click_test_editor(&editor, cx, window_size);
+        let last = cx.debug_bounds("editor-row-2").expect("last row");
+        // Put the caret somewhere else so document start cannot pass by
+        // accident.
+        let title = cx.debug_bounds("editor-row-1").expect("title row");
+        cx.simulate_click(
+            point(title.left() + px(40.), title.center().y),
+            Modifiers::default(),
+        );
+        let last_right = point(last.right() - px(2.), last.center().y);
+        cx.simulate_click(last_right, Modifiers::default());
+        draw_click_test_editor(&editor, cx, window_size);
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(editor.read(|b| b.caret()), Some(source.len()));
+        });
+        // The empty padding below the last row must still resolve to the last
+        // line's end rather than the document start.
+        let below = point(last.right() - px(2.), last.bottom() + px(8.));
+        cx.simulate_click(below, Modifiers::default());
+        draw_click_test_editor(&editor, cx, window_size);
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(editor.read(|b| b.caret()), Some(source.len()));
+        });
+    }
+
+    /// A repaint on the same revision, width and font reuses every cached row
+    /// layout instead of reshaping the line on every frame.
+    #[gpui::test]
+    fn cached_row_layouts_are_reused_across_repaints(cx: &mut TestAppContext) {
+        use super::*;
+        let window_size = size(px(600.), px(400.));
+        let long = format!("    <span>{}</span>", "alpha ".repeat(60));
+        let source = format!("<html>\n  <body>\n{long}\n  </body>\n</html>");
+        let (editor, cx) = click_test_editor(cx, "cache.html", &source, window_size);
+        draw_click_test_editor(&editor, cx, window_size);
+        let shaped = editor.read_with(cx, |editor, _| editor.row_shapes.get());
+        assert!(shaped > 0, "the first frame shapes every visible row");
+        // A caret move repaints the editor without touching the text.
+        let row = cx.debug_bounds("editor-row-2").expect("wrapped row bounds");
+        let click = point(row.left() + px(40.), row.center().y);
+        cx.simulate_click(click, Modifiers::default());
+        draw_click_test_editor(&editor, cx, window_size);
+        assert_eq!(
+            editor.read_with(cx, |editor, _| editor.row_shapes.get()),
+            shaped,
+            "a repaint on unchanged text, width and font must reuse every row"
+        );
+        // A narrower pane changes the wrap width, so the rows must reshape.
+        draw_click_test_editor(&editor, cx, size(px(520.), px(400.)));
+        assert!(
+            editor.read_with(cx, |editor, _| editor.row_shapes.get()) > shaped,
+            "a new wrap width must reshape the visible rows"
+        );
+    }
+
+    /// A frame painted before a document loads must not leave an empty row
+    /// cached over the loaded text. Both states report revision zero, so only
+    /// a content-addressed row key catches this.
+    #[gpui::test]
+    fn a_placeholder_frame_does_not_cache_an_empty_row_over_loaded_text(
+        cx: &mut TestAppContext,
+    ) {
+        use super::*;
+        let key = DocumentKey::new("/fixture".into(), "late.html".into());
+        let documents = Rc::new(RefCell::new(Documents::default()));
+        documents.borrow_mut().open(1, key.clone(), true);
+        let retained = documents.clone();
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let editor = CodeEditor::new(key.clone(), documents, cx);
+            let focus = editor.focus.clone();
+            window.focus(&focus, cx);
+            editor
+        });
+        let window_size = size(px(600.), px(400.));
+        cx.simulate_resize(window_size);
+        // First frame: the document has not arrived, so the line is empty.
+        draw_click_test_editor(&editor, cx, window_size);
+        retained
+            .borrow_mut()
+            .finish_load(1, &key.rel, Some("<html>\n  <body>text</body>\n</html>".into()));
+        draw_click_test_editor(&editor, cx, window_size);
+        editor.read_with(cx, |editor, _| {
+            let painted = editor.painted.borrow();
+            let line = painted.get(&0).expect("the first line is painted");
+            assert_eq!(line.end, "<html>".len());
+            assert_eq!(line.rows[0].start, 0);
+            assert_eq!(line.rows[0].end, "<html>".len());
+            assert!(
+                line.rows[0].layout.unwrapped_layout.width > px(0.),
+                "the loaded text must shape, not reuse the empty placeholder row"
+            );
+        });
+    }
+
+    /// A wrapped logical line's first row keeps the text origin; every
+    /// continuation row starts at the line's own leading indentation, so it
+    /// never restarts at column zero of the pane.
+    #[gpui::test]
+    fn wrapped_rows_continue_at_the_lines_leading_indentation(cx: &mut TestAppContext) {
+        use super::*;
+        let window_size = size(px(600.), px(400.));
+        let long = format!(
+            "    <meta name=\"viewport\" content=\"{}\">",
+            "width=device-width, initial-scale=1.0 ".repeat(6)
+        );
+        let source = format!("<html>\n  <body>\n{long}\n  </body>\n</html>");
+        let (editor, cx) = click_test_editor(cx, "indent.html", &source, window_size);
+        draw_click_test_editor(&editor, cx, window_size);
+        let (line_origin, indent, row_origins) = editor.read_with(cx, |editor, _| {
+            let painted = editor.painted.borrow();
+            let line = painted.get(&2).expect("the meta line is painted");
+            assert!(line.rows.len() > 1, "the fixture must wrap");
+            let indent = line.rows[0].layout.unwrapped_layout.x_for_index(4);
+            assert!(indent > px(0.), "four spaces must have width");
+            assert_eq!(
+                line.rows[0].origin.x, line.origin.x,
+                "the first row keeps the line's text origin"
+            );
+            for (index, row) in line.rows.iter().enumerate().skip(1) {
+                assert_eq!(
+                    row.origin.x,
+                    line.origin.x + indent,
+                    "row {index} must start at the line's four-space indent"
+                );
+                assert_eq!(
+                    row.origin.y,
+                    line.origin.y + px(LINE_HEIGHT) * index as f32,
+                    "row {index} sits on its own visual line"
+                );
+            }
+            (
+                line.origin.x,
+                indent,
+                line.rows
+                    .iter()
+                    .map(|row| (row.start, row.origin.x, row.origin.y))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        // The paint pass itself must use those origins, not the line's.
+        let painted_rows = editor.read_with(cx, |editor, _| {
+            editor
+                .painted_rows
+                .borrow()
+                .iter()
+                .filter(|row| row.line == 2)
+                .map(|row| (row.start, row.x, row.y))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            painted_rows.len(),
+            row_origins.len(),
+            "every visual row painted its own text"
+        );
+        assert_eq!(
+            painted_rows[0].1,
+            f32::from(line_origin),
+            "row 1 painted at the text origin"
+        );
+        for (index, (start, x, y)) in painted_rows.iter().enumerate() {
+            assert_eq!(
+                (*x, *y),
+                (f32::from(row_origins[index].1), f32::from(row_origins[index].2)),
+                "row {index} painted where the row model placed it"
+            );
+            assert_eq!(
+                *start, row_origins[index].0,
+                "row {index} painted its own byte range"
+            );
+            if index == 0 {
+                continue;
+            }
+            assert!(
+                (x - f32::from(line_origin) - f32::from(indent)).abs() < 0.5,
+                "continuation row {index} must paint at the four-space indent, got {x}"
+            );
+            assert!(
+                *start > painted_rows[index - 1].0,
+                "row {index} continues after the previous row"
+            );
+        }
+    }
+
+    /// Continuation rows stay at or right of both their own indentation origin
+    /// and an enclosing container's active guide column.
+    #[gpui::test]
+    fn continuation_rows_never_cross_an_enclosing_guide(cx: &mut TestAppContext) {
+        let long = format!("    <meta content=\"{}\">", "viewport ".repeat(24));
+        let source = format!("<html>\n  <body>\n{long}\n    text\n  </body>\n</html>");
+        let caret = source.find("text").unwrap();
+        let (editor, _, _, cx) = draw_markup_editor(cx, "index.html", &source, caret);
+        let (guide, paints) = guide_and_paints(cx, &editor);
+        let guide = guide.expect("the body pair is active");
+        assert_eq!((guide.open_line, guide.open_col), (1, 2));
+        let first = paints.first().expect("a rule below the opening tag");
+        let guide_offset = first.x;
+        editor.read_with(cx, |editor, _| {
+            let painted = editor.painted.borrow();
+            let line = painted.get(&2).expect("the meta line is painted");
+            assert!(line.rows.len() > 1, "the fixture must wrap");
+            let indent = line.rows[0].layout.unwrapped_layout.x_for_index(4);
+            let indent_origin = line.origin.x + indent;
+            assert!(
+                f32::from(indent) > guide_offset,
+                "the child's indent must sit right of the container guide"
+            );
+            for row in line.rows.iter().skip(1) {
+                assert!(
+                    row.origin.x >= indent_origin,
+                    "continuation row origin must not start left of the line's indent origin"
+                );
+                assert!(
+                    f32::from(row.origin.x - line.origin.x) >= guide_offset,
+                    "continuation text must not paint left of the enclosing guide column"
+                );
+            }
+        });
+    }
+
+    /// An indented wrapped line narrows its wrapping column by its own hanging
+    /// indent, so no painted row runs past the text area's right edge and the
+    /// unindented line keeps the full column.
+    #[gpui::test]
+    fn indented_wrap_rows_stay_inside_the_text_area(cx: &mut TestAppContext) {
+        use super::*;
+        let window_size = size(px(420.), px(700.));
+        let body = "alpha ".repeat(60);
+        let source = format!("<html>\n        {body}\n{body}\n</html>");
+        let (editor, cx) = click_test_editor(cx, "narrow-indent.html", &source, window_size);
+        draw_click_test_editor(&editor, cx, window_size);
+        let text_right = cx
+            .debug_bounds("editor-line-1")
+            .expect("the code column is painted")
+            .right();
+        let (indented, plain) = editor.read_with(cx, |editor, _| {
+            let painted = editor.painted.borrow();
+            let indented = painted.get(&1).expect("the indented line is painted");
+            let plain = painted.get(&2).expect("the unindented line is painted");
+            assert!(indented.rows.len() > 1, "the indented line must wrap");
+            assert!(plain.rows.len() > 1, "the unindented line must wrap");
+            let indent = indented.rows[0].layout.unwrapped_layout.x_for_index(8);
+            assert!(indent > px(0.), "eight spaces must have width");
+            assert_eq!(
+                indented.rows[0].origin.x, indented.origin.x,
+                "row 1 keeps the text origin"
+            );
+            for row in indented.rows.iter().skip(1) {
+                assert_eq!(
+                    row.origin.x,
+                    indented.origin.x + indent,
+                    "continuation rows still start at the indent column"
+                );
+            }
+            // The pane's wrap column and the indented line's narrowed column,
+            // measured from the same text area the clamp below uses.
+            let wrap = (text_right - indented.origin.x) - px(12.);
+            assert!(wrap > indent, "the fixture needs room beside the indent");
+            let mut indented_width = px(0.);
+            let mut plain_width = px(0.);
+            for row in &indented.rows {
+                let right = row.origin.x + row.layout.unwrapped_layout.width;
+                assert!(
+                    right <= text_right + px(0.5),
+                    "no indented row may run past the text area: {right:?} > {text_right:?}"
+                );
+                assert!(
+                    right <= indented.origin.x + wrap + px(0.5),
+                    "the indented right edge stays at the wrap column"
+                );
+                indented_width = indented_width.max(row.layout.unwrapped_layout.width);
+            }
+            for row in &plain.rows {
+                let right = row.origin.x + row.layout.unwrapped_layout.width;
+                assert!(
+                    right <= text_right + px(0.5),
+                    "no row may run past the text area: {right:?} > {text_right:?}"
+                );
+                plain_width = plain_width.max(row.layout.unwrapped_layout.width);
+            }
+            (
+                (indented.rows.len(), indented_width, wrap - indent),
+                (plain.rows.len(), plain_width),
+            )
+        });
+        let (indented_rows, indented_width, narrowed) = indented;
+        let (plain_rows, plain_width) = plain;
+        assert!(
+            indented_width <= narrowed + px(1.),
+            "the indented line wraps to the narrowed column: {indented_width:?} vs {narrowed:?}"
+        );
+        assert!(
+            indented_rows > plain_rows,
+            "the narrowed column must produce more rows: {indented_rows} vs {plain_rows}"
+        );
+        assert!(
+            plain_width > narrowed,
+            "the unindented line keeps the wider column: {plain_width:?} vs {narrowed:?}"
+        );
+        let height = cx
+            .debug_bounds("editor-row-1")
+            .expect("the wrapped row is measured")
+            .size
+            .height;
+        let expected = px(LINE_HEIGHT) * indented_rows as f32;
+        assert!(
+            (height - expected).abs() <= px(1.),
+            "scroll height follows the narrowed row count: {height:?} vs {expected:?}"
+        );
+    }
+
+    /// Caret placement and hit-testing on a continuation row resolve to that
+    /// row's own bytes, at that row's own origin.
+    #[gpui::test]
+    fn caret_and_hit_testing_resolve_on_a_continuation_row(cx: &mut TestAppContext) {
+        use super::*;
+        let window_size = size(px(600.), px(400.));
+        let long = format!("    <span>{}</span>", "alpha ".repeat(60));
+        let source = format!("<html>\n  <body>\n{long}\n  </body>\n</html>");
+        let (editor, cx) = click_test_editor(cx, "continuation.html", &source, window_size);
+        draw_click_test_editor(&editor, cx, window_size);
+        let (line_start, line_origin, row_start, row_end, row_origin, far_right, probe, probe_source) =
+            editor.read_with(cx, |editor, _| {
+                let painted = editor.painted.borrow();
+                let line = painted.get(&2).expect("the span line is painted");
+                assert!(line.rows.len() > 2, "the fixture needs several rows");
+                let row = &line.rows[1];
+                let probe = 10.min(row.end - row.start - 1);
+                (
+                    line.start,
+                    line.origin,
+                    line.source_index(row.start),
+                    line.source_index(row.end),
+                    row.origin,
+                    point(
+                        row.origin.x + row.layout.width() + px(40.),
+                        row.origin.y + px(2.),
+                    ),
+                    point(
+                        row.origin.x + row.layout.unwrapped_layout.x_for_index(probe) - px(0.1),
+                        row.origin.y + px(2.),
+                    ),
+                    line.source_index(row.start + probe),
+                )
+            });
+        assert!(
+            row_start > line_start,
+            "row 2 starts past the logical line's first column"
+        );
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(
+                editor.index_at(point(row_origin.x, row_origin.y + px(2.))),
+                row_start,
+                "a click on a continuation row's origin resolves to its first byte"
+            );
+            assert_eq!(
+                editor.index_at(far_right),
+                row_end,
+                "a far-right click on a continuation row lands at that row's end"
+            );
+            assert_eq!(
+                editor.index_at(probe),
+                probe_source,
+                "a click ten glyphs into a continuation row resolves to that byte"
+            );
+            let caret = editor.position_at(row_start).expect("the continuation caret paints");
+            assert_eq!((caret.x, caret.y), (row_origin.x, row_origin.y));
+            assert!(
+                caret.x >= line_origin.x + px(LINE_HEIGHT / 2.),
+                "the caret on a continuation row must not paint at column zero"
+            );
+        });
+        let row_bounds = cx.debug_bounds("editor-row-2").expect("row bounds");
+        let click = point(row_bounds.right() - px(2.), row_origin.y + px(2.));
+        cx.simulate_click(click, Modifiers::default());
+        draw_click_test_editor(&editor, cx, window_size);
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(
+                editor.read(|b| b.caret()),
+                Some(row_end),
+                "a real mouse click on the far right of a continuation row lands there"
+            );
+        });
+    }
+
+    /// A selection crossing a soft wrap paints one span per row, each starting
+    /// at that row's own origin rather than at the text origin.
+    #[gpui::test]
+    fn selection_across_a_wrapped_row_paints_one_span_per_row(cx: &mut TestAppContext) {
+        use super::*;
+        let window_size = size(px(600.), px(400.));
+        let long = format!("    <span>{}</span>", "alpha ".repeat(60));
+        let source = format!("<html>\n  <body>\n{long}\n  </body>\n</html>");
+        let (editor, cx) = click_test_editor(cx, "selection.html", &source, window_size);
+        draw_click_test_editor(&editor, cx, window_size);
+        editor.read_with(cx, |editor, _| {
+            let painted = editor.painted.borrow();
+            let line = painted.get(&2).expect("the span line is painted");
+            assert!(line.rows.len() > 2, "the fixture needs several rows");
+            let start = line.source_index(line.rows[1].start);
+            let end = line.source_index(line.rows[2].start + 6);
+            let selection = start..end;
+            let second = line
+                .range_on_row(&line.rows[1], &selection)
+                .expect("row 2 paints the selection");
+            assert_eq!(
+                second.0, line.rows[1].origin.x,
+                "row 2's span starts at its hanging indent"
+            );
+            assert!(second.1 > second.0, "row 2's span has width");
+            assert_eq!(
+                line.range_on_row(&line.rows[0], &selection),
+                None,
+                "row 1 is outside the selection"
+            );
+            let third = line
+                .range_on_row(&line.rows[2], &selection)
+                .expect("row 3 paints the selection tail");
+            assert_eq!(third.0, line.rows[2].origin.x);
+            assert!(third.1 > third.0);
+            let whole = line.start..line.end;
+            for (index, row) in line.rows.iter().enumerate() {
+                let (left, right) = line
+                    .range_on_row(row, &whole)
+                    .unwrap_or_else(|| panic!("row {index} paints the whole-line selection"));
+                assert!(
+                    left >= row.origin.x,
+                    "row {index} span starts at or right of its own origin"
+                );
+                assert!(right > left, "row {index} span has width");
+                if index > 0 {
+                    assert_eq!(
+                        left, row.origin.x,
+                        "continuation row {index} starts at its hanging indent"
+                    );
+                }
+            }
+        });
+    }
+
+    /// The rule covers every visual row of a wrapped line inside the container
+    /// instead of stopping at its first row. The opening tag's own row has no
+    /// segment, matching VS Code.
+    #[gpui::test]
+    fn active_guide_spans_every_visual_row_of_a_wrapped_line(
+        cx: &mut TestAppContext,
+    ) {
+        let long = format!("    {}", "alpha ".repeat(40));
+        let source = format!("<html>\n  <body>\n{long}\n  </body>\n</html>");
+        let caret = source.find("alpha").unwrap() + 3;
+        let (editor, _, _, cx) = draw_markup_editor(cx, "index.html", &source, caret);
+        let (guide, paints) = guide_and_paints(cx, &editor);
+        let guide = guide.expect("the body is the innermost pair");
+        assert_eq!((guide.open_line, guide.close_line), (1, 3));
+        assert_eq!(
+            paints.first().map(|paint| paint.line),
+            Some(2),
+            "the rule starts below the opening tag: {paints:?}"
+        );
+        let paint = paints
+            .iter()
+            .find(|paint| paint.line == 2)
+            .expect("the wrapped content line is guided");
+        editor.read_with(cx, |editor, _| {
+            let painted = editor.painted.borrow();
+            let line = painted.get(&2).expect("the content line is painted");
+            assert!(line.rows.len() > 1, "the content line must wrap");
+            assert_eq!(
+                paint.rows,
+                line.rows.len(),
+                "the guide covers every visual row of the wrapped line"
+            );
+            let indent = line.rows[0].layout.unwrapped_layout.x_for_index(2);
+            assert!(
+                (paint.x - f32::from(indent)).abs() < 0.5,
+                "the rule sits on the container column: {paint:?}"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn double_click_on_a_row_still_selects_the_word(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let window_size = size(px(675.), px(400.));
+        let source = "<title>Document</title>";
+        let word_start = source.find("Document").unwrap();
+        let word_end = word_start + "Document".len();
+        let (editor, cx) =
+            click_test_editor(cx, "double.html", source, window_size);
+        draw_click_test_editor(&editor, cx, window_size);
+        let row = cx.debug_bounds("editor-row-0").expect("title row");
+        let x = editor.read_with(cx, |editor, _| {
+            let painted = editor.painted.borrow();
+            let line = painted.get(&0).expect("line");
+            line.origin.x + line.layout.unwrapped_layout.x_for_index(word_start + 2)
+        });
+        let click = point(x, row.center().y);
+        cx.simulate_event(gpui::MouseDownEvent {
+            button: MouseButton::Left,
+            position: click,
+            modifiers: Modifiers::default(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_mouse_up(click, MouseButton::Left, Modifiers::default());
+        draw_click_test_editor(&editor, cx, window_size);
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(
+                editor.read(|b| b.selection()),
+                Some(word_start..word_end),
+                "row handler keeps double-click word selection"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn dragging_from_a_row_still_extends_the_selection(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let window_size = size(px(675.), px(400.));
+        let source = "<title>Document</title>";
+        let (editor, cx) =
+            click_test_editor(cx, "drag.html", source, window_size);
+        draw_click_test_editor(&editor, cx, window_size);
+        let row = cx.debug_bounds("editor-row-0").expect("title row");
+        let x_for = |index: usize| {
+            editor.read_with(&*cx, |editor, _| {
+                let painted = editor.painted.borrow();
+                let line = painted.get(&0).expect("line");
+                line.origin.x + line.layout.unwrapped_layout.x_for_index(index)
+            })
+        };
+        let start = point(x_for(2), row.center().y);
+        let end = point(x_for(12), row.center().y);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        draw_click_test_editor(&editor, cx, window_size);
+        editor.read_with(cx, |editor, _| {
+            let selection = editor.read(|b| b.selection()).expect("document");
+            assert!(
+                selection.start <= 2 && selection.end >= 12,
+                "row mousedown must arm drag selection: {selection:?}"
+            );
+        });
+    }
+
+
+    #[gpui::test]
+    fn click_on_a_line_number_selects_the_whole_line(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let window_size = size(px(675.), px(400.));
+        let source = "line one\nline two\nline three\nline four\nline five\n";
+        let line3 = source.find("line three").expect("line 3");
+        let line3_end = line3 + "line three".len();
+        let (editor, cx) = click_test_editor(cx, "gutter-click.txt", source, window_size);
+        draw_click_test_editor(&editor, cx, window_size);
+        let row = cx.debug_bounds("editor-row-2").expect("line 3 row");
+        let gutter = point(row.left() + px(20.), row.center().y);
+        cx.simulate_click(gutter, Modifiers::default());
+        draw_click_test_editor(&editor, cx, window_size);
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(
+                editor.read(|b| b.selection()),
+                Some(line3..line3_end),
+                "a gutter press selects exactly the pressed logical line"
+            );
+            assert_eq!(
+                editor.read(|b| b.caret()),
+                Some(line3_end),
+                "the head is the line end, not a gutter column"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn gutter_click_caret_sits_at_the_text_origin(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let window_size = size(px(675.), px(400.));
+        let source = "line one\nline two\nline three\nline four\n";
+        let line3 = source.find("line three").expect("line 3");
+        let (editor, cx) = click_test_editor(cx, "gutter-caret.txt", source, window_size);
+        draw_click_test_editor(&editor, cx, window_size);
+        let row = cx.debug_bounds("editor-row-2").expect("line 3 row");
+        let code = cx.debug_bounds("editor-line-2").expect("line 3 code");
+        cx.simulate_click(
+            point(row.left() + px(20.), row.center().y),
+            Modifiers::default(),
+        );
+        draw_click_test_editor(&editor, cx, window_size);
+        let (caret, start) = editor.read_with(cx, |editor, _| {
+            let selection = editor.read(|b| b.selection()).expect("document");
+            let caret = editor.position_at(selection.start).expect("column zero caret");
+            (caret, selection.start)
+        });
+        assert_eq!(start, line3, "the anchor is the line start");
+        assert!(
+            caret.x >= code.left(),
+            "caret {caret:?} must never paint left of the text origin {code:?}"
+        );
+        assert!(
+            (f32::from(caret.x) - f32::from(code.left())).abs() < 0.5,
+            "column zero paints at the text origin: {caret:?} vs {code:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn dragging_from_text_into_the_gutter_selects_whole_lines(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let window_size = size(px(675.), px(400.));
+        let source = "line one\nline two\nline three\nline four\nline five\n";
+        let line2 = source.find("line two").expect("line 2");
+        let line4_start = source.find("line four").expect("line 4");
+        let line4_end = line4_start + "line four".len();
+        let (editor, cx) = click_test_editor(cx, "gutter-drag.txt", source, window_size);
+        draw_click_test_editor(&editor, cx, window_size);
+        let from = cx.debug_bounds("editor-line-1").expect("line 2 code");
+        let to = cx.debug_bounds("editor-row-3").expect("line 4 row");
+        let start = point(from.left() + px(1.), from.center().y);
+        let end = point(to.left() + px(20.), to.center().y);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        draw_click_test_editor(&editor, cx, window_size);
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(
+                editor.read(|b| b.selection()),
+                Some(line2..line4_end),
+                "a drag ending in the gutter must grow line-wise to the last line's end"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn clicking_a_gutter_fold_chevron_still_folds(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let window_size = size(px(675.), px(300.));
+        let source = "<div>\n  <p>one</p>\n</div>\n";
+        let (editor, cx) = click_test_editor(cx, "gutter-fold.html", source, window_size);
+        draw_click_test_editor(&editor, cx, window_size);
+        let fold = cx.debug_bounds("editor-fold-0").expect("fold chevron");
+        cx.simulate_click(fold.center(), Modifiers::default());
+        draw_click_test_editor(&editor, cx, window_size);
+        editor.read_with(cx, |editor, _| {
+            assert!(
+                editor.folded.contains(&0),
+                "the gutter chevron must still toggle the fold"
+            );
+            assert_eq!(editor.visible_lines, vec![0, 3]);
+        });
+    }
+
+    #[gpui::test]
+    fn pointer_over_the_gutter_uses_the_arrow_cursor(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let window_size = size(px(675.), px(400.));
+        let source = "line one\nline two\nline three\n";
+        let (editor, cx) = click_test_editor(cx, "gutter-cursor.txt", source, window_size);
+        draw_click_test_editor(&editor, cx, window_size);
+        let row = cx.debug_bounds("editor-row-1").expect("row");
+        let gutter = point(row.left() + px(20.), row.center().y);
+        cx.simulate_event(gpui::MouseMoveEvent {
+            position: gutter,
+            ..Default::default()
+        });
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.gutter_hover, "gutter hover is tracked");
+            assert_eq!(editor.cursor_style(), CursorStyle::Arrow);
+        });
+        let code = cx.debug_bounds("editor-line-1").expect("code");
+        cx.simulate_event(gpui::MouseMoveEvent {
+            position: point(code.left() + px(10.), code.center().y),
+            ..Default::default()
+        });
+        editor.read_with(cx, |editor, _| {
+            assert!(!editor.gutter_hover, "text hover clears the gutter state");
+            assert_eq!(editor.cursor_style(), CursorStyle::IBeam);
+        });
+    }
+
+
+    fn color_editor<'a>(
+        cx: &'a mut TestAppContext,
+        text: &str,
+    ) -> (
+        Entity<CodeEditor>,
+        Rc<RefCell<Documents>>,
+        DocumentKey,
+        &'a mut VisualTestContext,
+    ) {
+        let key = DocumentKey::new("/fixture".into(), "colors.css".into());
+        let documents = Rc::new(RefCell::new(Documents::default()));
+        documents.borrow_mut().open(1, key.clone(), true);
+        documents
+            .borrow_mut()
+            .finish_load(1, &key.rel, Some(text.into()));
+        let retained = documents.clone();
+        let view_key = key.clone();
+        let (editor, cx) = cx.add_window_view(move |window, cx| {
+            let editor = CodeEditor::new(view_key, documents, cx);
+            window.focus(&editor.focus, cx);
+            editor
+        });
+        cx.simulate_resize(size(px(675.), px(320.)));
+        (editor, retained, key, cx)
+    }
+
+    fn draw_color_editor(editor: &Entity<CodeEditor>, cx: &mut VisualTestContext) {
+        for _ in 0..3 {
+            cx.draw(point(px(0.), px(0.)), size(px(675.), px(320.)), |_, _| {
+                editor.clone().into_any_element()
+            });
+        }
+    }
+
+    fn swatch_bounds(
+        editor: &Entity<CodeEditor>,
+        cx: &mut VisualTestContext,
+        range: std::ops::Range<usize>,
+    ) -> Option<Bounds<Pixels>> {
+        editor.read_with(cx, |editor, _| {
+            editor
+                .color_swatches
+                .borrow()
+                .iter()
+                .find(|swatch| swatch.range == range)
+                .map(|swatch| swatch.bounds)
+        })
+    }
+
+    fn color_text(
+        documents: &Rc<RefCell<Documents>>,
+        key: &DocumentKey,
+    ) -> String {
+        documents
+            .borrow()
+            .get(key)
+            .expect("document")
+            .buffer
+            .text()
+            .to_owned()
+    }
+
+    fn swatch(
+        editor: &Entity<CodeEditor>,
+        cx: &mut VisualTestContext,
+        range: Range<usize>,
+    ) -> ColorSwatch {
+        editor
+            .read_with(cx, |editor, _| {
+                editor
+                    .color_swatches
+                    .borrow()
+                    .iter()
+                    .find(|swatch| swatch.range == range)
+                    .cloned()
+            })
+            .unwrap_or_else(|| panic!("no swatch for {range:?}"))
+    }
+
+    #[gpui::test]
+    fn color_swatches_exist_only_for_detected_literals(cx: &mut TestAppContext) {
+        let text = "a {\n  color: #ff0000;\n  /* #00ff00 */\n  border: mycolor;\n}\n";
+        let (editor, _documents, _key, cx) = color_editor(cx, text);
+        draw_color_editor(&editor, cx);
+        let literal = text.find("#ff0000").expect("literal");
+        let comment = text.find("#00ff00").expect("comment literal");
+        let swatches = editor.read_with(cx, |editor, _| editor.color_swatches.borrow().clone());
+        assert_eq!(swatches.len(), 1, "only the declaration literal: {swatches:?}");
+        assert_eq!(swatches[0].range, literal..literal + 7);
+        assert!(
+            swatches.iter().all(|swatch| swatch.range.start != comment),
+            "comment literals are masked"
+        );
+        // An inline decoration: it starts after the colon and ends before the
+        // value, so the value text itself is pushed right.
+        let space = editor
+            .read_with(cx, |editor, _| editor.position_at(literal - 1))
+            .expect("space before the literal");
+        assert!(f32::from(swatches[0].bounds.left()) >= f32::from(space.x));
+        assert!(f32::from(swatches[0].reserved.right()) > f32::from(swatches[0].bounds.right()));
+    }
+
+    #[gpui::test]
+    fn the_inline_swatch_is_a_bordered_square_that_reserves_its_margins(
+        cx: &mut TestAppContext,
+    ) {
+        let text = "a {\n  color: #ff0000;\n}\n";
+        let (editor, _documents, _key, cx) = color_editor(cx, text);
+        draw_color_editor(&editor, cx);
+        let literal = text.find("#ff0000").expect("literal");
+        let swatch = swatch(&editor, cx, literal..literal + 7);
+        let side = f32::from(swatch.bounds.size.width);
+        let height = f32::from(swatch.bounds.size.height);
+        let em = f32::from(swatch.font_size);
+        assert_eq!(em, CODE_FONT_SIZE, "the em comes from the code style");
+        assert!((side - height).abs() < 0.01, "square, not a rectangle: {side} x {height}");
+        let expected = SWATCH_SIZE_EM * em;
+        assert!(
+            (side - expected).abs() < 0.5,
+            "0.8em square: {side} vs {expected}"
+        );
+        assert_eq!(swatch.border, 1.0, "1px border");
+        assert_eq!(swatch.radius, 1.0, "1px corner radius");
+        assert!(
+            swatch.radius * 2.0 < side,
+            "a corner radius, not a circle: radius {} on {side}",
+            swatch.radius
+        );
+        let reserved = f32::from(swatch.reserved.size.width);
+        let margin = SWATCH_MARGIN_EM * em;
+        assert!(
+            (reserved - (side + margin * 2.0)).abs() < 0.5,
+            "the reserved run is the square plus both 0.2em margins: {reserved} vs {}",
+            side + margin * 2.0
+        );
+        let left_margin = f32::from(swatch.bounds.left() - swatch.reserved.left());
+        let right_margin = f32::from(swatch.reserved.right() - swatch.bounds.right());
+        assert!((left_margin - margin).abs() < 0.5, "left margin {left_margin}");
+        assert!((right_margin - margin).abs() < 0.5, "right margin {right_margin}");
+        let top = f32::from(swatch.bounds.top() - swatch.reserved.top());
+        let bottom = f32::from(swatch.reserved.bottom() - swatch.bounds.bottom());
+        assert!((top - bottom).abs() < 0.5, "centred vertically: {top} vs {bottom}");
+        assert!(top > 0.0 && bottom > 0.0, "the square is shorter than the line");
+    }
+
+    #[gpui::test]
+    fn the_inline_swatch_shifts_the_value_by_its_reserved_advance(cx: &mut TestAppContext) {
+        let text = "a {\n  color: #ff0000;\n}\n";
+        let literal = text.find("#ff0000").expect("literal");
+        let (reserved, value_x) = {
+            let (editor, _documents, _key, cx) = color_editor(cx, text);
+            draw_color_editor(&editor, cx);
+            let swatch = swatch(&editor, cx, literal..literal + 7);
+            (swatch.reserved, swatch.reserved.right())
+        };
+        // The identical text in a document without colour decorations: the
+        // value glyphs sit at their undecorated position.
+        let window_size = size(px(675.), px(320.));
+        let (plain, cx) = click_test_editor(cx, "plain.txt", text, window_size);
+        draw_click_test_editor(&plain, cx, window_size);
+        let plain_x = plain
+            .read_with(cx, |editor, _| editor.position_at(literal))
+            .expect("value glyph without a swatch");
+        let reserved_width = f32::from(reserved.size.width);
+        assert!(
+            f32::from(reserved.left()) > f32::from(plain_x.x) - 0.01,
+            "the reserved run starts where the value used to: {} vs {plain_x:?}",
+            reserved.left()
+        );
+        assert!(
+            (f32::from(reserved.left()) - f32::from(plain_x.x)).abs() < 0.5,
+            "the reserved run starts at the undecorated glyph: {} vs {plain_x:?}",
+            reserved.left()
+        );
+        assert!(
+            f32::from(value_x) - f32::from(plain_x.x) > 1.0,
+            "the value moved right by the reserved advance"
+        );
+        assert!(
+            (f32::from(value_x) - f32::from(plain_x.x) - reserved_width).abs() < 0.01,
+            "the shift is exactly the reserved advance: {} vs {reserved_width}",
+            f32::from(value_x) - f32::from(plain_x.x)
+        );
+    }
+
+    #[gpui::test]
+    fn the_inline_swatch_never_overlaps_the_property_colon(cx: &mut TestAppContext) {
+        let text = "a {\n  background-color: rgb(246, 246, 246);\n  color: #eeefeb;\n}\n";
+        let (editor, _documents, _key, cx) = color_editor(cx, text);
+        draw_color_editor(&editor, cx);
+        for (needle, len) in [("rgb(246, 246, 246)", 18), ("#eeefeb", 7)] {
+            let literal = text.find(needle).expect("literal");
+            let swatch = swatch(&editor, cx, literal..literal + len);
+            // The space before the literal starts exactly at the colon's right
+            // edge; the square must never reach left of it.
+            let colon_right = editor
+                .read_with(cx, |editor, _| editor.position_at(literal - 1))
+                .expect("space after the colon");
+            assert!(
+                f32::from(swatch.bounds.left()) >= f32::from(colon_right.x),
+                "swatch {needle} overlaps the colon: left {:?} < {:?}",
+                swatch.bounds.left(),
+                colon_right.x
+            );
+            assert!(
+                f32::from(swatch.bounds.right()) <= f32::from(swatch.reserved.right()) + 0.01,
+                "the square stays inside its reserved run"
+            );
+            assert!(
+                f32::from(swatch.reserved.right()) - f32::from(colon_right.x) > 1.0,
+                "the value no longer starts immediately after the colon"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn clicking_the_placeholder_sets_the_caret_to_the_literal_start(cx: &mut TestAppContext) {
+        let text = "a {\n  color: #ff0000;\n}\n";
+        let (editor, documents, key, cx) = color_editor(cx, text);
+        draw_color_editor(&editor, cx);
+        documents.borrow_mut().edit(&key, |buffer| buffer.move_to(0, false));
+        draw_color_editor(&editor, cx);
+        let literal = text.find("#ff0000").expect("literal");
+        let swatch = swatch(&editor, cx, literal..literal + 7);
+        // The margin between the square's left edge and the reserved run's
+        // start is placeholder space, not the picker control.
+        let margin = point(swatch.bounds.left() - px(0.5), swatch.bounds.center().y);
+        assert!(!swatch.bounds.contains(&margin), "the point misses the square");
+        cx.simulate_click(margin, Modifiers::default());
+        draw_color_editor(&editor, cx);
+        editor.read_with(cx, |editor, _| {
+            assert!(
+                editor.color_picker.is_none(),
+                "the placeholder margin must not open the picker"
+            );
+            assert_eq!(
+                editor.read(|buffer| buffer.caret()),
+                Some(literal),
+                "a click inside the placeholder resolves to the literal start"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn selection_across_the_placeholder_paints_one_span_and_copies_source_text(
+        cx: &mut TestAppContext,
+    ) {
+        let text = "a {\n  color: #ff0000;\n}\n";
+        let (editor, documents, key, cx) = color_editor(cx, text);
+        draw_color_editor(&editor, cx);
+        let literal = text.find("#ff0000").expect("literal");
+        let swatch = swatch(&editor, cx, literal..literal + 7);
+        // A real drag: press inside the placeholder's left margin (which
+        // resolves to the literal's first byte) and drag past the value.
+        let start = point(swatch.reserved.left() + px(0.5), swatch.bounds.center().y);
+        let after_literal = editor
+            .read_with(cx, |editor, _| editor.position_at(literal + 7))
+            .expect("glyph after the literal");
+        let end = point(after_literal.x, swatch.bounds.center().y);
+        cx.simulate_event(gpui::MouseDownEvent {
+            button: MouseButton::Left,
+            position: start,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui::MouseMoveEvent {
+            position: end,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        draw_color_editor(&editor, cx);
+        let selection = literal..literal + 7;
+        assert_eq!(
+            documents
+                .borrow()
+                .get(&key)
+                .expect("document")
+                .buffer
+                .selection(),
+            selection,
+            "the drag anchor inside the placeholder is the literal's first byte"
+        );
+        let spans = editor.read_with(cx, |editor, _| {
+            let painted = editor.painted.borrow();
+            let line = painted.get(&1).expect("colour line");
+            line.rows
+                .iter()
+                .filter_map(|row| line.range_on_row(row, &selection))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(spans.len(), 1, "one continuous span across the placeholder");
+        let (left, right) = spans[0];
+        assert!(
+            (f32::from(left) - f32::from(swatch.reserved.left())).abs() < 0.6,
+            "the span starts at the reserved run, not midway through it"
+        );
+        assert!(
+            f32::from(right) >= f32::from(swatch.reserved.right()) - 0.5,
+            "the span covers the reserved run without a gap"
+        );
+        cx.simulate_keystrokes("cmd-c");
+        draw_color_editor(&editor, cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(&text[selection]),
+            "copy reads source bytes; the placeholder never leaks"
+        );
+    }
+
+    #[gpui::test]
+    fn wrapped_rows_carry_the_placeholder_and_keep_caret_mapping(cx: &mut TestAppContext) {
+        let text = "a {\n  color: #ff0000; border: 1px solid #00ff00; padding: 12px 16px 12px 16px;\n}\n";
+        let (editor, _documents, _key, cx) = color_editor(cx, text);
+        draw_color_editor(&editor, cx);
+        cx.simulate_resize(size(px(280.), px(400.)));
+        draw_color_editor(&editor, cx);
+        let literal = text.find("#ff0000").expect("literal");
+        let (second_origin, second_start_source) = editor.read_with(cx, |editor, _| {
+            let painted = editor.painted.borrow();
+            let line = painted.get(&1).expect("colour line");
+            assert!(line.rows.len() >= 2, "the line wraps at 280px");
+            let placeholder = line.placeholder(literal).expect("placeholder");
+            assert!(
+                placeholder.end <= line.rows[0].end,
+                "the reserved run is part of the first wrap row"
+            );
+            assert!(
+                line.layout.len() > line.end - line.start,
+                "the display text carries the placeholder"
+            );
+            (
+                line.rows[1].origin,
+                line.source_index(line.rows[1].start),
+            )
+        });
+        let click = point(second_origin.x + px(1.), second_origin.y + px(5.));
+        cx.simulate_click(click, Modifiers::default());
+        draw_color_editor(&editor, cx);
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(
+                editor.read(|buffer| buffer.caret()),
+                Some(second_start_source),
+                "a continuation-row click maps back through the placeholder mapping"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn multiple_literals_on_one_line_each_reserve_their_own_space(cx: &mut TestAppContext) {
+        let text = "a {\n  color: #ff0000; border-color: #00ff00;\n}\n";
+        let (editor, _documents, _key, cx) = color_editor(cx, text);
+        draw_color_editor(&editor, cx);
+        let first = text.find("#ff0000").expect("first literal");
+        let second = text.find("#00ff00").expect("second literal");
+        let (a, b, display_len, source_len) = editor.read_with(cx, |editor, _| {
+            let painted = editor.painted.borrow();
+            let line = painted.get(&1).expect("colour line");
+            (
+                line.placeholder(first).expect("first placeholder"),
+                line.placeholder(second).expect("second placeholder"),
+                line.layout.len(),
+                line.end - line.start,
+            )
+        });
+        assert!(a.len() > 1 && b.len() > 1, "each literal reserves a run");
+        assert_eq!(a.len(), b.len(), "equal literals reserve equal runs");
+        assert!(b.start >= a.end, "the runs are distinct and ordered");
+        assert_eq!(
+            display_len,
+            source_len + a.len() + b.len(),
+            "exactly two placeholder runs were inserted into the display text"
+        );
+        let swatch_a = swatch(&editor, cx, first..first + 7);
+        let swatch_b = swatch(&editor, cx, second..second + 7);
+        assert!(swatch_b.reserved.left() >= swatch_a.reserved.right());
+        assert!(
+            (f32::from(swatch_a.reserved.size.width) - f32::from(swatch_b.reserved.size.width))
+                .abs()
+                < 0.01
+        );
+    }
+
+    #[gpui::test]
+    fn clicking_a_swatch_opens_the_picker_without_moving_the_caret(cx: &mut TestAppContext) {
+        let text = "a {\n  color: #ff0000;\n}\n";
+        let (editor, documents, key, cx) = color_editor(cx, text);
+        draw_color_editor(&editor, cx);
+        documents.borrow_mut().edit(&key, |buffer| buffer.move_to(0, false));
+        draw_color_editor(&editor, cx);
+        let literal = text.find("#ff0000").expect("literal");
+        let swatch =
+            swatch_bounds(&editor, cx, literal..literal + 7).expect("swatch geometry");
+        cx.simulate_click(swatch.center(), Modifiers::default());
+        draw_color_editor(&editor, cx);
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.color_picker.is_some(), "click must open the picker");
+            assert_eq!(editor.read(|buffer| buffer.caret()), Some(0), "caret must not move");
+        });
+        assert_eq!(color_text(&documents, &key), text);
+    }
+
+    #[gpui::test]
+    fn color_changed_replaces_the_literal_and_undoes_in_one_step(cx: &mut TestAppContext) {
+        let text = "a {\n  color: #ff0000;\n}\n";
+        let (editor, documents, key, cx) = color_editor(cx, text);
+        draw_color_editor(&editor, cx);
+        let literal = text.find("#ff0000").expect("literal");
+        let swatch =
+            swatch_bounds(&editor, cx, literal..literal + 7).expect("swatch geometry");
+        cx.simulate_click(swatch.center(), Modifiers::default());
+        draw_color_editor(&editor, cx);
+        // Several live changes: one per typed hex digit.
+        cx.simulate_input("00ff00");
+        draw_color_editor(&editor, cx);
+        assert_eq!(
+            color_text(&documents, &key),
+            text.replacen("#ff0000", "#00ff00", 1),
+            "live edit rewrites only the literal"
+        );
+        let expected = editor
+            .read_with(cx, |editor, cx| {
+                editor
+                    .color_picker
+                    .as_ref()
+                    .map(|session| session.picker.read(cx).css_text())
+            })
+            .expect("picker session");
+        cx.simulate_keystrokes("enter");
+        draw_color_editor(&editor, cx);
+        assert!(editor.read_with(cx, |editor, _| editor.color_picker.is_none()));
+        assert_eq!(
+            color_text(&documents, &key),
+            text.replacen("#ff0000", &expected, 1)
+        );
+        let range_end = literal + expected.len();
+        editor.read_with(cx, |editor, _| {
+            let caret = editor.read(|buffer| buffer.caret()).expect("buffer");
+            assert!(
+                caret <= literal || caret >= range_end,
+                "caret {caret} stayed outside {literal}..{range_end}"
+            );
+        });
+        documents.borrow_mut().edit(&key, |buffer| buffer.undo());
+        assert_eq!(
+            color_text(&documents, &key),
+            text,
+            "one undo restores the original literal, not one step per hue change"
+        );
+    }
+
+    #[gpui::test]
+    fn escape_restores_the_original_colour_text(cx: &mut TestAppContext) {
+        let text = "a {\n  color: #ff0000;\n}\n";
+        let (editor, documents, key, cx) = color_editor(cx, text);
+        draw_color_editor(&editor, cx);
+        let literal = text.find("#ff0000").expect("literal");
+        let swatch =
+            swatch_bounds(&editor, cx, literal..literal + 7).expect("swatch geometry");
+        cx.simulate_click(swatch.center(), Modifiers::default());
+        draw_color_editor(&editor, cx);
+        cx.simulate_input("0000ff");
+        draw_color_editor(&editor, cx);
+        assert_eq!(
+            color_text(&documents, &key),
+            text.replacen("#ff0000", "#0000ff", 1)
+        );
+        cx.simulate_keystrokes("escape");
+        draw_color_editor(&editor, cx);
+        assert_eq!(
+            color_text(&documents, &key),
+            text,
+            "Escape restores original_text() over the live range"
+        );
+        assert!(editor.read_with(cx, |editor, _| editor.color_picker.is_none()));
+    }
+
+    #[gpui::test]
+    fn clicks_outside_the_swatch_move_the_caret_normally(cx: &mut TestAppContext) {
+        let text = "a {\n  color: #ff0000;\n}\n";
+        let (editor, documents, key, cx) = color_editor(cx, text);
+        draw_color_editor(&editor, cx);
+        documents.borrow_mut().edit(&key, |buffer| buffer.move_to(0, false));
+        draw_color_editor(&editor, cx);
+        let literal = text.find("#ff0000").expect("literal");
+        let swatch =
+            swatch_bounds(&editor, cx, literal..literal + 7).expect("swatch geometry");
+        let outside = point(swatch.right() + px(4.), swatch.center().y);
+        cx.simulate_click(outside, Modifiers::default());
+        draw_color_editor(&editor, cx);
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.color_picker.is_none(), "click missed the swatch");
+            assert_ne!(
+                editor.read(|buffer| buffer.caret()),
+                Some(0),
+                "caret moves normally outside the swatch"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn clicking_elsewhere_commits_and_closes_the_picker(cx: &mut TestAppContext) {
+        let text = "a {\n  color: #ff0000;\n}\n";
+        let (editor, documents, key, cx) = color_editor(cx, text);
+        draw_color_editor(&editor, cx);
+        let literal = text.find("#ff0000").expect("literal");
+        let swatch =
+            swatch_bounds(&editor, cx, literal..literal + 7).expect("swatch geometry");
+        cx.simulate_click(swatch.center(), Modifiers::default());
+        draw_color_editor(&editor, cx);
+        cx.simulate_input("00ff00");
+        draw_color_editor(&editor, cx);
+        let line = cx.debug_bounds("editor-line-0").expect("first row");
+        cx.simulate_click(point(line.left() + px(4.), line.center().y), Modifiers::default());
+        draw_color_editor(&editor, cx);
+        assert!(
+            editor.read_with(cx, |editor, _| editor.color_picker.is_none()),
+            "a click on another line dismisses the popup"
+        );
+        assert_eq!(
+            color_text(&documents, &key),
+            text.replacen("#ff0000", "#00ff00", 1),
+            "dismissal commits the live colour"
+        );
+    }
+
+    #[gpui::test]
+    fn picker_closes_when_the_document_changes(cx: &mut TestAppContext) {
+        let text = "a {\n  color: #ff0000;\n}\n";
+        let (editor, documents, key, cx) = color_editor(cx, text);
+        draw_color_editor(&editor, cx);
+        let literal = text.find("#ff0000").expect("literal");
+        let swatch =
+            swatch_bounds(&editor, cx, literal..literal + 7).expect("swatch geometry");
+        cx.simulate_click(swatch.center(), Modifiers::default());
+        draw_color_editor(&editor, cx);
+        assert!(editor.read_with(cx, |editor, _| editor.color_picker.is_some()));
+        documents.borrow_mut().edit(&key, |buffer| {
+            let end = buffer.text().len();
+            buffer.replace(end..end, "/* external */\n");
+        });
+        draw_color_editor(&editor, cx);
+        assert!(
+            editor.read_with(cx, |editor, _| editor.color_picker.is_none()),
+            "an unprompted document change closes the popup"
+        );
+    }
+
 }

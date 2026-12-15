@@ -86,11 +86,18 @@ outermost composition layer.
   unbounded channel; state changes are announced with `EngineUpdate`
   notifications. Some updates also carry targeted payloads (terminal bytes,
   file content, directory entries); full state is pulled through snapshots.
+- **Runtime seam:** `Settings.harness` selects exactly one runtime and the
+  engine registry constructs that adapter; the unselected runtime is not left
+  connected. Session ids stay runtime-local (composite keys are not implemented).
 - **OpenCode shared service:** a separate process normally reached over
   authenticated loopback HTTP + SSE. Vela discovers a registered V2 service or
   starts `opencode serve --service`. The registration file is trusted local
   state; the adapter does not independently enforce loopback. OpenCode owns
   conversations, credentials, and service registration.
+- **DeepSeek Harness:** the adapter owns one `dsh --profile web` child, its
+  authenticated HTTP endpoint, and a multiplexed WebSocket; it translates DSH
+  frames onto the engine's runtime-neutral IR. The engine keeps the concrete
+  adapter for an awaited shutdown on harness switch or app quit.
 - **Native surfaces:** one WKWebView per browser tab through Wry; one PTY per
   terminal tab through `portable-pty`; the terminal grid is interpreted by
   `alacritty_terminal`.

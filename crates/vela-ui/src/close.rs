@@ -94,6 +94,8 @@ impl VelaApp {
         if self.close_approved.is_some() {
             return true;
         }
+        // Quit/window close must not wait for (or lose) a debounced write.
+        self.flush_autosave(cx);
         if let Some(request) = &mut self.closing {
             if intent == Intent::Quit {
                 request.intent = intent;

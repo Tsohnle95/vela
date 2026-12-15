@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-/// The only runtime Vela Native enables today. Kept explicit so provider
-/// adapters can be added without leaking runtime details into the transcript.
+use crate::runtime::RuntimeId;
+
+/// Stable id of the default runtime. Kept explicit so provider adapters can be
+/// added without leaking runtime details into the transcript.
 pub const OPENCODE_RUNTIME_ID: &str = "opencode";
 
 /// Live view capacity shared by the desktop panel grid and engine retention.
@@ -18,6 +20,10 @@ pub struct SessionSummary {
     pub parent_id: Option<String>,
     #[serde(default)]
     pub agent: Option<String>,
+    /// Harness this session belongs to. Defaults to OpenCode so persisted and
+    /// previously-constructed summaries keep their exact serialized shape.
+    #[serde(default, skip_serializing_if = "RuntimeId::is_opencode")]
+    pub runtime: RuntimeId,
 }
 
 impl SessionSummary {
@@ -68,5 +74,43 @@ impl SessionUsage {
             .saturating_add(self.reasoning_tokens)
             .saturating_add(self.cache_read_tokens)
             .saturating_add(self.cache_write_tokens)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(runtime: RuntimeId) -> SessionSummary {
+        SessionSummary {
+            id: "ses_1".into(),
+            title: "Fix the build".into(),
+            directory: "/repo".into(),
+            updated_at: 9,
+            parent_id: None,
+            agent: Some("build".into()),
+            runtime,
+        }
+    }
+
+    #[test]
+    fn opencode_summaries_keep_their_persisted_json_shape() {
+        let value = serde_json::to_value(summary(RuntimeId::OpenCode)).unwrap();
+        assert!(
+            value.get("runtime").is_none(),
+            "OpenCode summaries keep their persisted shape without a runtime field"
+        );
+        let decoded: SessionSummary = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.runtime, RuntimeId::OpenCode);
+    }
+
+    #[test]
+    fn a_second_runtime_is_discoverable_on_the_summary() {
+        let value = serde_json::to_value(summary(RuntimeId::DeepSeek)).unwrap();
+        assert_eq!(value["runtime"], "deepseek");
+        let decoded: SessionSummary = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.runtime, RuntimeId::DeepSeek);
+        assert_eq!(RuntimeId::from_id(decoded.runtime.id()), Some(decoded.runtime));
+        assert_eq!(String::from("opencode"), RuntimeId::OpenCode.id());
     }
 }

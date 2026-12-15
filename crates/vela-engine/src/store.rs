@@ -7,7 +7,7 @@ use vela_core::session::{SessionPhase, SessionSummary, SessionUsage};
 use vela_core::transcript::{Block, Transcript};
 use vela_core::markdown::PreparedMarkdown;
 use vela_core::warm::WarmCache;
-use vela_opencode::ModelInfo;
+use vela_core::runtime::ModelInfo;
 
 use crate::engine::ConnectionState;
 
@@ -353,6 +353,7 @@ mod markdown_tests {
         SessionView::new(SessionSummary {
             id: "test".into(), title: "Test".into(), directory: String::new(),
             updated_at: 0, parent_id: None, agent: None,
+            runtime: vela_core::runtime::RuntimeId::OpenCode,
         })
     }
 

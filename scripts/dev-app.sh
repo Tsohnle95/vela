@@ -109,10 +109,29 @@ args=()
 if [[ -n "$workspace" ]]; then
   args+=(--workspace "$workspace")
 fi
-nohup "${launch_env[@]}" "$binary" "${args[@]}" >>"$log" 2>&1 &
-pid=$!
-sleep 2
-if ! kill -0 "$pid" 2>/dev/null; then
+# Launch through LaunchServices rather than exec'ing the Mach-O directly.
+# A bare binary has no bundle identity, so macOS draws the generic application
+# icon in the Dock no matter what CFBundleIconFile says. The installed bundle
+# carries the same binary, its LSEnvironment (so the profile is unchanged) and
+# the icon.
+bash scripts/install-dev-app.sh >/dev/null 2>&1 || true
+installed_app="$HOME/Applications/Vela Dev.app"
+open_env=()
+if [[ -n "${VELA_WINDOW_SCREEN:-}" ]]; then
+  open_env+=(--env "VELA_WINDOW_SCREEN=$VELA_WINDOW_SCREEN")
+fi
+if [[ ${#open_env[@]} -gt 0 ]]; then
+  open -n "${open_env[@]}" "$installed_app" --args "${args[@]}"
+else
+  open -n "$installed_app" --args "${args[@]}"
+fi
+pid=""
+for _ in $(seq 1 40); do
+  pid="$(pgrep -f "$installed_dev" | head -1 || true)"
+  [[ -n "$pid" ]] && break
+  sleep 0.25
+done
+if [[ -z "$pid" ]]; then
   if pgrep -f "$binary" >/dev/null 2>&1 || pgrep -f "$installed_dev" >/dev/null 2>&1; then
     echo "A Vela window was already running, so this launch was forwarded to it." >&2
     echo "That window may not include your latest build. Quit it with Cmd+Q, then run this command again." >&2

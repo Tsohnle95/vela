@@ -3,6 +3,31 @@ use super::*;
 use crate::scroll::{AutoScroll, AutoScrollHandle};
 use gpui::{AvailableSpace, Pixels, canvas};
 
+/// File-tree row geometry shared by both interfaces. The Codex explorer is the
+/// reference, so every shell lays these rows out identically: a 22px row, a
+/// 16px disclosure cell, a 14px language glyph and a 12.5px tracked label,
+/// with a 15px indentation step per depth.
+pub(crate) const EXPLORER_ROW_HEIGHT: f32 = 22.;
+pub(crate) const EXPLORER_DISCLOSURE_SIZE: f32 = 16.;
+pub(crate) const EXPLORER_ICON_SIZE: f32 = 14.;
+pub(crate) const EXPLORER_LABEL_SIZE: f32 = 12.5;
+pub(crate) const EXPLORER_INDENT: f32 = 15.;
+pub(crate) const EXPLORER_ROW_PADDING_LEFT: f32 = 2.;
+pub(crate) const EXPLORER_ROW_PADDING_RIGHT: f32 = 8.;
+pub(crate) const EXPLORER_ROW_GAP: f32 = 7.;
+/// x of a disclosure cell's centre relative to the row list's content edge.
+pub(crate) const EXPLORER_GUIDE_X: f32 = 16.;
+/// The resting row paints no fill; hover and selection tint the whole row.
+pub(crate) fn row_fill(theme: &Theme, selected: bool, active: bool) -> gpui::Rgba {
+    if selected {
+        mix(theme.accent, theme.panel, 0.22)
+    } else if active {
+        theme.selected
+    } else {
+        theme::rgba(0, 0, 0, 0.)
+    }
+}
+
 /// Observed files are watched files, not changed files. Compare each captured
 /// file with its baseline so the explorer only marks real external changes.
 fn observed_changes(files: &[vela_engine::observation::ObservedFile]) -> HashSet<String> {
@@ -214,6 +239,11 @@ impl Tree {
         self.selected.clear();
         self.anchor = None;
     }
+    /// The tree's own tab-stop handle, for returning focus after an inline
+    /// create/rename row closes.
+    pub(super) fn focus_handle(&self) -> Option<gpui::FocusHandle> {
+        self.focus.clone()
+    }
     pub(super) fn remove_prefix(&mut self, prefix: &str) {
         let within = |rel: &str| {
             rel == prefix
@@ -414,14 +444,13 @@ impl VelaApp {
                     .id("single-file-entry")
                     .role(Role::Button)
                     .aria_label(SharedString::from(title))
-                    .h(px(28.))
-                    .mx(px(4.))
-                    .pl(px(8.))
-                    .pr(px(8.))
-                    .rounded(px(if self.is_default_shell() { 10. } else { 999. }))
+                    .h(px(EXPLORER_ROW_HEIGHT))
+                    .mx(px(6.))
+                    .pl(px(EXPLORER_ROW_PADDING_LEFT))
+                    .pr(px(EXPLORER_ROW_PADDING_RIGHT))
                     .flex()
                     .items_center()
-                    .gap(px(7.))
+                    .gap(px(EXPLORER_ROW_GAP))
                     .cursor_pointer()
                     .bg(theme.selected)
                     .hover(|style| style.bg(theme.inset))
@@ -435,13 +464,22 @@ impl VelaApp {
                             );
                         }),
                     )
-                    .child(crate::tree_icons::glyph(&name))
+                    .child(
+                        div()
+                            .debug_selector(|| "single-file-icon".into())
+                            .size(px(EXPLORER_ICON_SIZE))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(crate::tree_icons::glyph(&name)),
+                    )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(12.5))
+                            .text_size(px(EXPLORER_LABEL_SIZE))
                             .line_height(px(20.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text)
@@ -563,7 +601,6 @@ impl VelaApp {
             .collect::<HashSet<_>>();
         let active = self.active_document_key().map(|key| key.rel);
         let expanded = self.expanded.clone();
-        let default_shell = self.is_default_shell();
         let weak = cx.weak_entity();
         let row_directory = directory.clone();
         let root_directory = directory.clone();
@@ -571,7 +608,7 @@ impl VelaApp {
         let empty = rows.is_empty();
         let heights = rows
             .iter()
-            .map(|(_, depth)| px(if *depth == 0 { 30. } else { 29. }))
+            .map(|_| px(EXPLORER_ROW_HEIGHT))
             .collect();
         let list = known_height_rows(state, heights, move |index, _, _| {
             let Some((entry, depth)) = rows.get(index) else {
@@ -599,20 +636,22 @@ impl VelaApp {
             let drop_weak = weak.clone();
             let drop_workspace = directory.clone();
             let drop_parent = if is_dir { rel.clone() } else { String::new() };
-            let selection = if active { 0.28 } else { 0.22 };
             let actions_group = format!("explorer-row:{}", entry.rel);
-            // Nested block rows collapse adjacent 1px vertical margins in the
-            // reference; top-level workspace children are flex items (30px).
+            let row_debug = format!("file-{}", entry.rel);
+            let disclosure_debug = format!("explorer-disclosure:{}", entry.rel);
+            let icon_debug = format!("explorer-icon:{}", entry.rel);
+            let label_debug = format!("explorer-label:{}", entry.rel);
+            // Every shell shares this row box; only the fill differs by state.
             let mut row = div()
                 .relative()
-                .h(px(if *depth == 0 { 30. } else { 29. }))
+                .h(px(EXPLORER_ROW_HEIGHT))
                 .w_full()
                 .flex_shrink_0();
             for ancestor in 0..*depth {
                 row = row.child(
                     div()
                         .absolute()
-                        .left(px(14. + ancestor as f32 * 15.))
+                        .left(px(EXPLORER_GUIDE_X + ancestor as f32 * EXPLORER_INDENT))
                         .top_0()
                         .bottom_0()
                         .w(px(1.))
@@ -622,6 +661,7 @@ impl VelaApp {
             row.child(
                 div()
                     .id(SharedString::from(format!("file-{}", entry.rel)))
+                    .debug_selector(move || row_debug.clone())
                     .group(actions_group.clone())
                     .role(gpui::Role::Button)
                     .aria_label(SharedString::from(entry.rel.clone()))
@@ -694,32 +734,15 @@ impl VelaApp {
                             )
                         });
                     })
-                    .ml(px(*depth as f32 * 15.))
-                    .mt(px(1.))
-                    .h(px(28.))
-                    .pl(px(4.))
-                    .pr(px(8.))
-                    .rounded(px(if default_shell { 10. } else { 999. }))
+                    .ml(px(*depth as f32 * EXPLORER_INDENT))
+                    .h(px(EXPLORER_ROW_HEIGHT))
+                    .pl(px(EXPLORER_ROW_PADDING_LEFT))
+                    .pr(px(EXPLORER_ROW_PADDING_RIGHT))
                     .flex()
                     .items_center()
-                    .gap(px(7.))
+                    .gap(px(EXPLORER_ROW_GAP))
                     .cursor_pointer()
-                    .bg(if selected {
-                        mix(theme.accent, theme.panel, selection)
-                    } else if active {
-                        theme.selected
-                    } else {
-                        theme.panel
-                    })
-                    .when(selected, |row| {
-                        row.shadow(vec![gpui::BoxShadow {
-                            inset: true,
-                            offset: point(px(0.), px(0.)),
-                            blur_radius: px(0.),
-                            spread_radius: px(1.),
-                            color: theme.accent.opacity(0.42).into(),
-                        }])
-                    })
+                    .bg(row_fill(&theme, selected, active))
                     .hover(move |style| {
                         style.bg(if selected {
                             mix(theme.accent, theme.panel, 0.28)
@@ -749,25 +772,55 @@ impl VelaApp {
                     })
                     .child(if is_dir {
                         div()
-                            .size(px(16.))
+                            .debug_selector({
+                                let selector = disclosure_debug.clone();
+                                move || selector.clone()
+                            })
+                            .size(px(EXPLORER_DISCLOSURE_SIZE))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_center()
                             .font_family("codicon")
-                            .text_size(px(16.))
-                            .text_color(theme.faint)
+                            .text_size(px(EXPLORER_DISCLOSURE_SIZE))
+                            .line_height(px(EXPLORER_DISCLOSURE_SIZE))
+                            .text_color(theme.dim)
                             .child(icon(if open { "eab4" } else { "eab6" }))
                             .into_any_element()
                     } else {
-                        crate::tree_icons::glyph(&entry.name).into_any_element()
+                        div()
+                            // The cell matches the disclosure box so labels line
+                            // up between folders and files at the same depth;
+                            // the glyph itself paints at 14px inside it.
+                            .size(px(EXPLORER_DISCLOSURE_SIZE))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .debug_selector({
+                                        let selector = icon_debug.clone();
+                                        move || selector.clone()
+                                    })
+                                    .size(px(EXPLORER_ICON_SIZE))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(crate::tree_icons::glyph(&entry.name)),
+                            )
+                            .into_any_element()
                     })
                     .child(
                         div()
+                            .debug_selector({
+                                let selector = label_debug.clone();
+                                move || selector.clone()
+                            })
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(12.5))
+                            .text_size(px(EXPLORER_LABEL_SIZE))
                             .line_height(px(20.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text)
@@ -891,8 +944,8 @@ impl VelaApp {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .px(px(4.))
-                            .text_size(px(12.5))
+                            .px(px(3.))
+                            .text_size(px(EXPLORER_LABEL_SIZE))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text)
                             .child(SharedString::from(root_name)),
@@ -937,6 +990,7 @@ impl VelaApp {
                 root.child(
                     div()
                         .id("explorer-drop-area")
+                        .debug_selector(|| "explorer-drop-area".into())
                         .map(|row| {
                             drop_target(
                                 row,

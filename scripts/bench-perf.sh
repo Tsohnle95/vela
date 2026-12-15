@@ -38,6 +38,8 @@ trap 'rm -rf "$run_root"' EXIT
 
 export VELA_PERF_GIT_HEAD="$(git rev-parse HEAD)"
 export VELA_PERF_GIT_DIRTY="$(git status --short | wc -l | tr -d ' ')"
+# Measured windows never appear on the user's primary display.
+export VELA_WINDOW_SCREEN="non-main"
 mkdir -p "$(dirname "$VELA_PERF_OUT")"
 
 echo "vela perf: building release example (target dir: $VELA_TARGET_DIR)"
@@ -98,9 +100,15 @@ print(f"    draw work      p50 {sw['frame_draw_ms'].get('p50_ms', 0):.2f}  "
 print("  scroll")
 for region in regions:
     interval = region["interval_ms"]
+    input = region.get("input_to_frame_ms", {})
     print(f"    {region['name']:<7} {region['direction']:<4} {region['frames']} frames  "
           f"p50 {interval.get('p50_ms', 0):.2f}  p95 {interval.get('p95_ms', 0):.2f}  "
           f"max {interval.get('max_ms', 0):.2f} ms  dropped {region['dropped_frames_target_hz']}")
+    print(f"            input->frame p50 {input.get('p50_ms', 0):.2f}  "
+          f"p95 {input.get('p95_ms', 0):.2f}  max {input.get('max_ms', 0):.2f} ms  "
+          f"deferred {region.get('deferred_inputs', 0)}  "
+          f"lag@input-end {region.get('input_end_lag_px', 0):.0f} px  "
+          f"tail {region.get('settle_frames', 0)} frames / {region.get('settle_px', 0):.0f} px")
 print(f"    open           correct frame {sc['open'].get('input_to_correct_frame_ms', 0):.2f} ms "
       f"(commit {sc['open'].get('input_to_commit_ms', 0):.2f} ms, mapped {sc['open']['frame_mapped']})")
 print(f"    display        observed ~{max(observed, default=0):.1f} Hz (target {target_hz:.0f} Hz)")
@@ -125,6 +133,16 @@ if max(observed, default=0) < 90.0:
 else:
     check("scroll frames", drops == 0 and slow == 0,
           f"{drops} dropped slots, {slow} slow frames (<= {target_hz:.0f} Hz)")
+one_frame = 1000.0 / target_hz
+latencies = [r.get("input_to_frame_ms", {}).get("p95_ms", 1e9) for r in regions
+             if r.get("input_to_frame_ms", {}).get("count")]
+if latencies:
+    check("wheel input->frame", max(latencies) <= one_frame,
+          f"p95 {max(latencies):.2f} ms <= one {one_frame:.2f} ms frame")
+    deferred = sum(r.get("deferred_inputs", 0) for r in regions)
+    tails = sum(r.get("settle_frames", 0) for r in regions)
+    check("wheel settles with input", deferred == 0 and tails == 0,
+          f"{deferred} deferred events, {tails} post-input moving frames")
 print("")
 print(f"verdict: {'PASS' if ok else 'FAIL'}")
 sys.exit(0 if ok else 2)

@@ -4,6 +4,10 @@ use std::borrow::Cow;
 
 pub struct IconAssets;
 const ICONS: &[(&str, &[u8])] = &[
+    ("trace-search", include_bytes!("../assets/icons/trace-search.svg")),
+    ("trace-terminal", include_bytes!("../assets/icons/trace-terminal.svg")),
+    ("trace-book", include_bytes!("../assets/icons/trace-book.svg")),
+    ("trace-compact", include_bytes!("../assets/icons/trace-compact.svg")),
     ("check", include_bytes!("../assets/icons/check.svg")),
     ("archive", include_bytes!("../assets/icons/archive.svg")),
     ("split-editor", include_bytes!("../assets/icons/split-editor.svg")),
@@ -61,13 +65,14 @@ const ICONS: &[(&str, &[u8])] = &[
         "panel-right-dashed",
         include_bytes!("../assets/icons/panel-right-dashed.svg"),
     ),
-    (
-        "square-plus",
-        include_bytes!("../assets/icons/square-plus.svg"),
-    ),
+    ("file", include_bytes!("../assets/icons/file.svg")),
     (
         "agent-mode",
         include_bytes!("../assets/icons/agent-mode.svg"),
+    ),
+    (
+        "agent-mode-sparkle",
+        include_bytes!("../assets/icons/agent-mode-sparkle.svg"),
     ),
     ("eye", include_bytes!("../assets/icons/eye.svg")),
     (
@@ -177,4 +182,31 @@ pub fn vela_mark(diameter: f32, accent: Rgba, ink: Rgba) -> AnyElement {
     .size(px(diameter))
     .flex_shrink_0()
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The titlebar's agent-mode button must share the panel family's
+    /// geometry; it previously mixed stroke weights with its siblings.
+    #[::core::prelude::v1::test]
+    fn titlebar_agent_icons_match_the_panel_family_geometry() {
+        let name = "agent-mode-sparkle";
+        let svg = ICONS
+            .iter()
+            .find(|(candidate, _)| *candidate == name)
+            .map(|(_, bytes)| *bytes)
+            .unwrap_or_else(|| panic!("{name} is not registered"));
+        let text = std::str::from_utf8(svg).expect("svg is utf-8");
+        assert!(text.contains("viewBox=\"0 0 16 16\""), "{name} must use the 16 grid");
+        assert!(text.contains("stroke-width=\"1.2\""), "{name} must match the 1.2 stroke");
+        // Keep the shared 11x11 frame so it does not read as a smaller
+        // button in the titlebar.
+        assert!(
+            text.contains("width=\"11\" height=\"11\" rx=\"2\""),
+            "{name} must keep the shared 11x11 frame"
+        );
+        assert!(text.contains("stroke=\"currentColor\""), "{name} must tint with the theme");
+    }
 }

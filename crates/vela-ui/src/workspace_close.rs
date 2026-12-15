@@ -246,7 +246,7 @@ impl VelaApp {
                 continue;
             }
             self.editor_views
-                .retain(|key, _| key.workspace != request.snapshot.workspace);
+                .retain(|view, _| view.document.workspace != request.snapshot.workspace);
             self.close_after_save
                 .retain(|key| key.workspace != request.snapshot.workspace);
             self.change_reviews.remove(&request.snapshot.workspace);

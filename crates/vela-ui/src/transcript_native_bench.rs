@@ -85,7 +85,11 @@ pub fn run_native_transcript_bench(
     open_output: bool,
 ) {
     let visual_check = std::env::var_os("VELA_TRANSCRIPT_VISUAL_CHECK").is_some();
-    let settings = engine.settings();
+    let panel_width = std::env::var("VELA_BENCH_WIDTH").ok();
+    let mut settings = engine.settings();
+    if let Ok(appearance) = std::env::var("VELA_BENCH_APPEARANCE") {
+        settings.appearance = appearance;
+    }
     theme::set_appearance(&settings.appearance);
     gpui_platform::application().with_assets(IconAssets).run(move |cx| {
         cx.set_global(NativeBench {
@@ -99,8 +103,16 @@ pub fn run_native_transcript_bench(
         ]);
         theme::initialize_source_font(cx);
         let dimensions = size(px(1680.), px(1050.));
-        let bounds = Bounds::centered(None, dimensions, cx);
+        let secondary = std::env::var("VELA_WINDOW_SCREEN").as_deref() == Ok("non-main");
+        let display_id = secondary.then(|| {
+            let primary = cx.primary_display().map(|d| d.id());
+            cx.displays().into_iter().find(|d| Some(d.id()) != primary)
+                .expect("secondary display requested for the fixture").id()
+        });
+        let bounds = Bounds::centered(display_id, dimensions, cx);
         cx.open_window(WindowOptions {
+            display_id,
+            focus: !secondary,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(gpui::TitlebarOptions { title: Some("Vela transcript benchmark".into()), ..Default::default() }),
             ..Default::default()
@@ -112,6 +124,16 @@ pub fn run_native_transcript_bench(
                 app.loading = false;
                 app.workspace_closed = false;
                 app.agent_mode = ids.len() > 1;
+                if let Some(width) = panel_width.as_deref() {
+                    assert_eq!(ids.len(), 1);
+                    if width == "full" {
+                        app.agent_mode = true;
+                    } else {
+                        // The default shell fills an empty editor with the chat.
+                        app.changes_open = true;
+                        app.agent_width = width.parse().expect("panel width in pixels or full");
+                    }
+                }
                 for id in &ids {
                     app.panels.open(crate::panels::PanelState::new(id, id)).unwrap();
                     app.ensure_panel_input(id, cx);
@@ -142,6 +164,13 @@ pub fn run_native_transcript_bench(
                             let bounds = list.viewport_bounds();
                             bounds.size.width > px(0.) && bounds.size.height > px(0.)
                         })), "all measured sessions must have a visible transcript");
+                        if let Some(width) = panel_width {
+                            let measured = f32::from(app.transcript_list.viewport_bounds().size.width);
+                            eprintln!("requested panel {width}, measured transcript {measured}px");
+                            if width != "full" {
+                                assert!((measured - app.agent_width).abs() < 32.);
+                            }
+                        }
                         window.focus(&app.composer_focus, cx);
                     });
                     (window.scale_factor(), window.viewport_size())
@@ -163,26 +192,32 @@ pub fn run_native_transcript_bench(
                                 if visual_check && count >= 12 && !checked_scroll {
                                     if let Some(anchor) = reading_anchor {
                                         owner.update(cx, |app, cx| {
-                                            assert!(!app.stick, "scroll left tail-follow mode");
                                             let offset = app.transcript_list.logical_scroll_top();
+                                            assert!(!app.stick && !app.transcript_list.is_following_tail(),
+                                                "stream resumed follow after scrolling to {anchor:?}, now at {offset:?}");
                                             assert_eq!((offset.item_ix, offset.offset_in_item), anchor);
                                             assert!(ids[1..].iter().all(|id| app.list_for(id)
                                                 .is_some_and(|list| list.is_following_tail())));
                                             app.scroll_transcript_to_bottom(window, cx);
                                         });
                                         checked_scroll = true;
-                                        eprintln!("native reading anchor and sibling follow verified");
+                                        eprintln!("native reading anchor verified with {} sibling panels following", ids.len() - 1);
                                     } else {
                                         let list = owner.read(cx).transcript_list.clone();
+                                        let before = list.scroll_px_offset_for_scrollbar().y;
                                         window.dispatch_event(gpui::PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
                                             position: list.viewport_bounds().center(),
                                             delta: gpui::ScrollDelta::Pixels(point(px(0.), px(600.))),
                                             ..Default::default()
                                         }), cx);
+                                        let after = list.scroll_px_offset_for_scrollbar().y;
+                                        assert!(after > before && !list.is_following_tail(),
+                                            "wheel did not leave the live edge during dispatch ({before:?} to {after:?})");
                                         let offset = list.logical_scroll_top();
                                         reading_anchor = Some((offset.item_ix, offset.offset_in_item));
                                     }
                                 }
+                                if probes.lock().unwrap().is_empty() { return; }
                                 let bytes = owner.read(cx).composer.len() + 1;
                                 if samples.borrow().pending_input.is_none() {
                                     samples.borrow_mut().pending_input = Some((bytes, Instant::now()));
@@ -217,6 +252,26 @@ pub fn run_native_transcript_bench(
                         assert!(!samples.input.is_empty(), "composer input reached a native scene");
                     }
                 }).unwrap();
+                if probes.lock().unwrap().is_empty() {
+                    // Reference playback exercises the same disclosure buttons a reader uses.
+                    for prefix in ["turn-work:", "trace-line:"] {
+                        cx.update_root(|_, window, cx| {
+                            let app = owner.read(cx);
+                            let index = app.transcript_rows.iter().position(|row| row.id.starts_with(prefix))
+                                .expect("reference disclosure projected");
+                            let key = &app.transcript_rows[index].id;
+                            let focus = app.transcript_ui.disclosure_focus(&ids[0], key)
+                                .expect("reference disclosure rendered");
+                            window.focus(&focus, cx);
+                            let key = gpui::Keystroke::parse("space").unwrap();
+                            window.dispatch_keystroke(key.clone(), cx);
+                            window.dispatch_event(gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                                keystroke: key,
+                            }), cx);
+                        }).unwrap();
+                        timer.timer(Duration::from_secs(2)).await;
+                    }
+                }
                 if visual_check {
                     cx.update_root(|_, window, cx| {
                         let mut right = px(0.);
@@ -242,7 +297,7 @@ pub fn run_native_transcript_bench(
                             right = right.max(bounds.right());
                         }
                         assert!(right >= window.viewport_size().width - px(40.));
-                        eprintln!("settled tool and footer fit in all eight native tiles");
+                        eprintln!("settled tool and footer fit in {} visible panel(s)", ids.len());
                     }).unwrap();
                     eprintln!("visual fixture settled");
                     timer.timer(Duration::from_secs(8)).await;
@@ -251,6 +306,6 @@ pub fn run_native_transcript_bench(
             }).detach();
             view
         }).expect("open the native benchmark window");
-        cx.activate(true);
+        if !secondary { cx.activate(true); }
     });
 }

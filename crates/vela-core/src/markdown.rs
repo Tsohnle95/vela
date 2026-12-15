@@ -3,7 +3,7 @@
 //! Vela renders a transcript as rows. Parsing every historical message again
 //! on every streamed token would make cost grow with conversation length, so
 //! this module only finds top-level block boundaries. Completed blocks keep
-//! stable identities; a streaming block is reparsed from its start.
+//! stable identities. Each publication computes boundaries for the changed part.
 
 pub use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, LinkType, Tag, TagEnd};
 use pulldown_cmark::CowStr;
@@ -674,6 +674,7 @@ pub fn heal_streaming_markdown(text: &str) -> String {
 
     // Protect inline code runs; never heal emphasis inside them.
     let mut code_spans = Vec::new();
+    let mut display = text.to_owned();
     let bytes = text.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
@@ -702,16 +703,22 @@ pub fn heal_streaming_markdown(text: &str) -> String {
                 index = end;
             }
             None => {
-                let mut healed = text.to_owned();
-                healed.extend(std::iter::repeat_n('`', run));
-                return healed;
+                // Wait for actual content before drawing a codespan. One
+                // or two opening ticks may still become a fenced block.
+                if index + run == bytes.len() {
+                    display.truncate(index);
+                } else {
+                    display.extend(std::iter::repeat_n('`', run));
+                    code_spans.push(index..display.len());
+                }
+                break;
             }
         }
     }
-    let mut healed = text.to_owned();
-    let mut outside_code = text.as_bytes().to_vec();
+    let mut outside_code = display.as_bytes().to_vec();
     for range in code_spans {
-        outside_code[range].fill(b' ');
+        // A codespan is content for an enclosing emphasis delimiter.
+        outside_code[range].fill(b'x');
     }
     let outside_code = String::from_utf8_lossy(&outside_code);
     let outside_bytes = outside_code.as_bytes();
@@ -725,37 +732,62 @@ pub fn heal_streaming_markdown(text: &str) -> String {
         let from = if open > 0 && outside_bytes[open - 1] == b'!' { open - 1 } else { open };
         return format!("{}{}", &text[..from], &text[open + 1..destination]);
     }
-    let count = |marker: &str| {
-        let mut n = 0;
-        let mut offset = 0;
-        while let Some(found) = outside_code[offset..].find(marker) {
-            let at = offset + found;
-            if at > 0 && outside_bytes[at - 1] == b'\\' {
-                offset = at + marker.len();
-                continue;
-            }
-            // CommonMark treats word-internal underscores as literal text.
-            if marker == "_"
-                && outside_code[..at].chars().next_back().is_some_and(char::is_alphanumeric)
-                && outside_code[at + 1..].chars().next().is_some_and(char::is_alphanumeric)
-            {
-                offset = at + 1;
-                continue;
-            }
-            n += 1;
-            offset = at + marker.len();
+    heal_emphasis_tail(display, &outside_code)
+}
+
+// Repair only the unfinished line. Counting markers across the entire list
+// mistakes bullets for emphasis and briefly paints extra stars after an item.
+// The parser still owns the final interpretation when the source settles.
+fn heal_emphasis_tail(mut display: String, masked: &str) -> String {
+    let mut open = Vec::new();
+    let bytes = masked.as_bytes();
+    let mut index = masked.rfind('\n').map_or(0, |at| at + 1);
+    while index < bytes.len() {
+        let marker = bytes[index];
+        if !matches!(marker, b'*' | b'_' | b'~') {
+            index += 1;
+            continue;
         }
-        n
-    };
-    for marker in ["***", "**", "~~", "*", "_"] {
-        if count(marker) % 2 == 1 {
-            healed.push_str(marker);
+        let start = index;
+        while bytes.get(index) == Some(&marker) {
+            index += 1;
+        }
+        let count = index - start;
+        if (start > 0 && bytes[start - 1] == b'\\')
+            || count > 3
+            || (marker == b'~' && count != 2 && open.last() != Some(&marker))
+        {
+            continue;
+        }
+        let left = masked[..start].chars().next_back();
+        let right = masked[index..].chars().next();
+        if marker == b'_' && left.is_some_and(char::is_alphanumeric)
+            && right.is_some_and(char::is_alphanumeric)
+        {
+            continue;
+        }
+        if left.is_some_and(|c| !c.is_whitespace()) && open.last() == Some(&marker) {
+            for _ in 0..count {
+                if open.last() == Some(&marker) {
+                    open.pop();
+                }
+            }
+        } else if right.is_some_and(|c| !c.is_whitespace())
+            && left.is_none_or(|c| c.is_whitespace() || c.is_ascii_punctuation())
+        {
+            open.extend(std::iter::repeat_n(marker, count));
+        } else if right.is_none() && count < 3 && left.is_none_or(char::is_whitespace) {
+            // Do not flash a bare delimiter before the next word arrives.
+            display.truncate(start);
             break;
         }
     }
-    healed
+    if !open.is_empty() {
+        let closing = open.into_iter().rev().map(char::from).collect::<String>();
+        display.insert_str(display.trim_end().len(), &closing);
+    }
+    display
 }
-
 
 /// A parsed section keeps its original source and provisional formatting apart.
 /// UI keys derive from source position, never the repaired text.
@@ -1154,6 +1186,36 @@ mod tests {
         assert_eq!(heal_streaming_markdown("`[the docs](https://exam`"), "`[the docs](https://exam`");
         assert_eq!(heal_streaming_markdown("snake_case and another_value"), "snake_case and another_value");
         assert_eq!(heal_streaming_markdown("_italic words"), "_italic words_");
+    }
+
+    #[test]
+    fn streaming_list_does_not_flash_delimiters_or_restyle_earlier_items() {
+        for source in [
+            "* First\n* Second\n* Third",
+            "- First_name\n- 3 * 4 = 12",
+            "**Complete** and `literal * code`",
+            "**bold *nested***",
+            r"escaped \*word and snake_case",
+        ] {
+            assert_eq!(heal_streaming_markdown(source), source);
+        }
+        for (source, expected) in [
+            ("* First\n* **Second ", "* First\n* **Second** "),
+            ("- **Result*", "- **Result**"),
+            ("- **Result**", "- **Result**"),
+            ("- **Try `a_b", "- **Try `a_b`**"),
+            ("### **Tests", "### **Tests**"),
+            ("### **", "### "),
+            ("Read `", "Read "),
+            ("``", ""),
+            ("__Résumé_", "__Résumé__"),
+        ] {
+            let live = PreparedDocument::parse(Arc::from(source), true);
+            assert_eq!(live.source.as_ref(), source);
+            assert_eq!(live.sections[0].display.as_ref(), expected, "{source}");
+            let settled = PreparedDocument::parse(live.source, false);
+            assert_eq!(settled.sections[0].display.as_ref(), source);
+        }
     }
 
     #[test]

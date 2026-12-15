@@ -115,20 +115,28 @@ PLIST
 if [[ "$profile" == release ]]; then
   /usr/libexec/PlistBuddy -c 'Add :LSEnvironment dict' "$bundle/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Add :LSEnvironment:VELA_OPENCODE_BINARY string $opencode_bin" "$bundle/Contents/Info.plist"
+fi
+
+# Vela's own icon; the archived Electron icon is only a fallback. Every profile
+# gets it: the dev build is launched from its bundle, so an icon only in the
+# installed copy leaves the Dock showing the generic application.
+icon_source="$repo_root/apps/vela/resources/icon.png"
+if [[ ! -f "$icon_source" ]]; then
   icon_source="$repo_root/archive/vela-electron/resources/icon.png"
-  if [[ -f "$icon_source" ]]; then
-    icon_tmp="$(mktemp -d)"
-    iconset="$icon_tmp/Vela.iconset"
-    mkdir -p "$iconset"
-    for size in 16 32 128 256 512; do
-      sips -z "$size" "$size" "$icon_source" --out "$iconset/icon_${size}x${size}.png" >/dev/null
-      double=$((size * 2))
-      sips -z "$double" "$double" "$icon_source" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
-    done
-    iconutil -c icns "$iconset" -o "$bundle/Contents/Resources/icon.icns"
-    rm -rf "$icon_tmp"
-    /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string icon.icns' "$bundle/Contents/Info.plist"
-  fi
+fi
+if [[ -f "$icon_source" ]]; then
+  icon_tmp="$(mktemp -d)"
+  iconset="$icon_tmp/Vela.iconset"
+  mkdir -p "$iconset"
+  for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" "$icon_source" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+    double=$((size * 2))
+    sips -z "$double" "$double" "$icon_source" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$iconset" -o "$bundle/Contents/Resources/icon.icns"
+  rm -rf "$icon_tmp"
+  /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string icon.icns' "$bundle/Contents/Info.plist" 2>/dev/null || \
+    /usr/libexec/PlistBuddy -c 'Set :CFBundleIconFile icon.icns' "$bundle/Contents/Info.plist" >/dev/null
 fi
 codesign --force --deep --sign - "$bundle"
 printf '%s\n' "$bundle"

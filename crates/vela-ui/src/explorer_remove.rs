@@ -120,7 +120,7 @@ impl VelaApp {
                 .update(cx, |toasts, cx| toasts.push(error.to_string(), true, cx)),
             Ok(keys) => {
                 for key in keys {
-                    self.editor_views.remove(&key);
+                    self.remove_editor_views(&key);
                     self.close_after_save.remove(&key);
                 }
                 for (request, success, _) in results {

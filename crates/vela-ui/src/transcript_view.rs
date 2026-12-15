@@ -3,6 +3,7 @@
 //! process group never turns the whole conversation into one layout element.
 use super::*;
 
+use gpui::{ElementId, GlobalElementId, InspectorElementId, LayoutId};
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
@@ -13,9 +14,17 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 
 const TRANSCRIPT_BOTTOM_PADDING: Pixels = px(32.);
+// Keep the same 796px reading measure as the composer card, with room
+// for the prompt menu in the trailing gutter even in a narrow pane.
+const ROW_LEFT: f32 = 12.;
+const ROW_RIGHT: f32 = 18.;
+pub(super) const ROW_INSET: f32 = ROW_LEFT + ROW_RIGHT;
+pub(super) const ROW_MAX_WIDTH: f32 = AGENT_COMPOSER_MAX_WIDTH - 18. + ROW_INSET;
 
 #[path = "work_summary_caption.rs"]
 mod work_summary_caption;
+#[path = "turn_disclosure.rs"]
+mod turn_disclosure;
 
 type SpacingCache = HashMap<Arc<str>, SpacingEntry>;
 
@@ -389,8 +398,6 @@ pub(super) struct TranscriptUi {
     text_focus: HashMap<Arc<str>, gpui::FocusHandle>,
     pub(super) markdown: markdown_view::MarkdownUi,
     viewport: crate::scroll::ListViewportHandle,
-    wheel_input: crate::scroll::TranscriptWheelInput,
-    wheel_motion: crate::scroll::WheelMotion,
     pub(super) scroll_generation: u64,
     pub(super) scrolling_to_bottom: bool,
     /// Prompt positions and the rail view derived from them. Both are rebuilt
@@ -398,6 +405,10 @@ pub(super) struct TranscriptUi {
     prompts_rows: Option<std::sync::Weak<Vec<Row>>>,
     prompts: Arc<[usize]>,
     prompt_rail: Option<PromptRailCache>,
+    /// Test-only canvas bounds of the rail's container. Cached prepaint does
+    /// not repopulate debug selectors, so geometry assertions read this.
+    #[cfg(test)]
+    prompt_rail_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     /// Last derived scroll presentation, used to skip redundant notifications.
     scroll_view: Option<TranscriptScrollView>,
 }
@@ -491,6 +502,30 @@ impl Render for PromptRail {
     }
 }
 impl TranscriptUi {
+    /// Test-only: the prompt index currently highlighted by the rail cache.
+    #[cfg(test)]
+    pub(super) fn prompt_rail_active(&self) -> Option<usize> {
+        self.prompt_rail.as_ref().map(|cache| cache.active)
+    }
+
+    /// Test-only: identity of the cached rail view, to catch per-frame rebuilds.
+    #[cfg(test)]
+    pub(super) fn prompt_rail_entity_id(&self) -> Option<gpui::EntityId> {
+        self.prompt_rail
+            .as_ref()
+            .map(|cache| cache.entity.entity_id())
+    }
+
+    #[cfg(test)]
+    pub(super) fn prompt_rail_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.prompt_rail_bounds.get()
+    }
+
+    #[cfg(feature = "transcript-bench")]
+    pub(super) fn disclosure_focus(&self, session: &str, key: &str) -> Option<gpui::FocusHandle> {
+        self.focus.get(&SharedString::from(format!("{session}:{key}"))).cloned()
+    }
+
     /// Prompt row indices for the projected row list. Cached by list identity:
     /// every rebuild replaces the `Arc<Vec<Row>>`, so a stable pointer means
     /// the rail can also keep its built view.
@@ -513,9 +548,9 @@ impl TranscriptUi {
         self.prompts.clone()
     }
 
-    pub(super) fn cancel_wheel_scroll(&mut self) {
-        self.wheel_motion.cancel();
-    }
+    /// The transcript scrolls natively per event, so there is no queued wheel
+    /// motion to cancel. Retained for session-switch call sites.
+    pub(super) fn cancel_wheel_scroll(&mut self) {}
 
     pub(super) fn contains_focused(&self, window: &Window) -> bool {
         self.markdown.contains_focused(window)
@@ -567,6 +602,7 @@ impl TranscriptUi {
         }
     }
 
+    #[cfg(test)]
     fn hovered_answer(&self) -> Option<Arc<str>> {
         self.hovered_row.as_ref().map(|(_, answer)| answer.clone())
     }
@@ -697,6 +733,7 @@ enum RowKind {
         open: bool,
     },
     ToolGroup {
+        icon: Option<&'static str>,
         title: Arc<str>,
         count: usize,
         running: usize,
@@ -717,8 +754,6 @@ enum RowKind {
 pub(super) struct PanelTranscript {
     pub(super) ui: TranscriptUi,
     pub(super) rows: Arc<Vec<Row>>,
-    pub(super) blocks: Arc<Vec<Block>>,
-    pub(super) phase: SessionPhase,
     pub(super) viewport: crate::transcript_viewport::TranscriptViewport,
     pub(super) dirty: bool,
 }
@@ -763,6 +798,11 @@ impl Row {
 
     pub(super) fn revision(&self) -> crate::transcript_viewport::RowRevision {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
+        // Collapsed leaves are zero-height placeholders. Streaming their
+        // output cannot change layout until they become visible again.
+        if self.hidden {
+            return crate::transcript_viewport::RowRevision::new(self.id.clone(), 0);
+        }
         self.before.to_bits().hash(&mut hash);
         self.after.to_bits().hash(&mut hash);
         self.presentation.hash(&mut hash);
@@ -781,8 +821,8 @@ impl Row {
             }
             RowKind::ScrollControl => {}
             RowKind::Reasoning { running, open, .. } => (running, open).hash(&mut hash),
-            RowKind::ToolGroup { title, count, running, failed, active, open } => {
-                (title, count, running, failed, active, open).hash(&mut hash);
+            RowKind::ToolGroup { icon, title, count, running, failed, active, open } => {
+                (icon, title, count, running, failed, active, open).hash(&mut hash);
             }
             RowKind::Footer {
                 key,
@@ -879,7 +919,7 @@ fn text_rows(
             if index == 0 {
                 gap
             } else {
-                previous.bottom.max(current.top_after(previous))
+                current.gap_after(previous)
             },
             RowKind::Content {
                 block: Arc::new(block.clone()),
@@ -1027,6 +1067,28 @@ fn collapse_subagent_tools(blocks: &[Block]) -> Cow<'_, [Block]> {
 #[path = "transcript_activity_identity_tests.rs"]
 mod activity_identity_tests;
 
+/// Index of the first block after `boundary_message_id` in transcript order.
+///
+/// A tangent boundary is an assistant message id. Everything physically after
+/// its last block belongs to the side conversation: the main transcript keeps
+/// `..split` and the tangent sheet renders `split..`. A boundary that is not in
+/// the current block list (for example while a session is still loading) hides
+/// nothing rather than blanking the conversation.
+pub(super) fn tangent_split(blocks: &[Block], boundary_message_id: Option<&str>) -> usize {
+    boundary_message_id
+        .and_then(|boundary| {
+            blocks
+                .iter()
+                .rposition(|block| block.message_id.as_ref() == boundary)
+                .map(|index| index + 1)
+        })
+        .unwrap_or(blocks.len())
+}
+
+pub(super) fn tangent_row_key(row: &Row) -> &SharedString {
+    &row.id
+}
+
 pub(super) fn project(blocks: &[Block], busy: bool, session: &str, ui: &TranscriptUi) -> Vec<Row> {
     let blocks = collapse_subagent_tools(blocks);
     let conversation = vela_core::conversation::project(&blocks);
@@ -1041,7 +1103,7 @@ pub(super) fn project(blocks: &[Block], busy: bool, session: &str, ui: &Transcri
     for (index, node) in conversation.nodes.iter().enumerate() {
         let block = &node.block;
         let turn = &conversation.turns[node.turn_index];
-        let mut gap: f32 = if rows.is_empty() { 0. } else { 12. };
+        let mut gap: f32 = if rows.is_empty() { 0. } else { 16. };
         match block.kind {
             BlockKind::User => {
                 previous_text = None;
@@ -1064,7 +1126,7 @@ pub(super) fn project(blocks: &[Block], busy: bool, session: &str, ui: &Transcri
                 if let Some((message, previous)) = previous_text
                     && message == block.message_id.as_ref()
                 {
-                    gap = previous.bottom.max(current.top_after(previous));
+                    gap = current.gap_after(previous);
                 }
                 text_tail = current.bottom_at_document_end(
                     previous_text
@@ -1092,7 +1154,7 @@ pub(super) fn project(blocks: &[Block], busy: bool, session: &str, ui: &Transcri
                 push(
                     &mut rows,
                     format!("reasoning:{key}"),
-                    gap.min(8.),
+                    gap,
                     RowKind::Reasoning { key, running, open },
                 );
                 if open && !block.text.trim().is_empty() {
@@ -1115,7 +1177,7 @@ pub(super) fn project(blocks: &[Block], busy: bool, session: &str, ui: &Transcri
                 push(
                     &mut rows,
                     format!("activity:{}", block.id),
-                    gap.min(8.),
+                    gap,
                     RowKind::Content {
                         block: block.clone(),
                         answer: None,
@@ -1213,6 +1275,16 @@ fn work_row(row: &Row) -> bool {
         RowKind::Reasoning { .. } | RowKind::Content { reasoning: true, .. })
 }
 
+fn work_icon(category: vela_core::activity::Category) -> &'static str {
+    use vela_core::activity::Category;
+    match category {
+        Category::Exploring => "trace-search",
+        Category::Changes => "edit",
+        Category::Browser => "globe",
+        Category::Verifying | Category::Other => "trace-terminal",
+    }
+}
+
 fn project_activity_rows(
     rows: Vec<Row>,
     activity: &vela_core::activity::ActivityProjection,
@@ -1222,6 +1294,12 @@ fn project_activity_rows(
 ) -> Vec<Row> {
     let tools = activity.tools.iter().map(|tool| (tool.id.as_ref(), tool)).collect::<HashMap<_, _>>();
     let mut compact = Vec::with_capacity(rows.len());
+    // A live reasoning part following a finished tool is a separate line.
+    // Older reasoning still folds into the same trace when the next call arrives.
+    let live_reason = rows.iter().rev().find(|row| !matches!(row.kind,
+        RowKind::Content { reasoning: true, .. } | RowKind::Footer { interrupted: false, .. }
+    )).filter(|row| matches!(row.kind, RowKind::Reasoning { running: true, .. }))
+        .map(|row| row.id.clone());
     let mut pending = rows.into_iter().peekable();
     while let Some(first) = pending.next() {
         if !work_row(&first) { compact.push(first); continue; }
@@ -1230,14 +1308,19 @@ fn project_activity_rows(
         let group_id = SharedString::from(format!("trace-line:{}", first.id));
         let open = ui.tool_groups.get(&group_id).copied().unwrap_or(false);
         let before = first.before;
+        let mut has_tools = tool_row(&first);
         let mut members = vec![first];
         while let Some(row) = pending.next_if(|row| {
-            work_row(row) || matches!(row.kind, RowKind::Footer { interrupted: false, .. })
+            !(has_tools && live_reason.as_ref() == Some(&row.id))
+                && (work_row(row) || matches!(row.kind, RowKind::Footer { interrupted: false, .. }))
         }) {
+            has_tools |= tool_row(&row);
             members.push(row);
         }
-        let has_tools = members.iter().any(tool_row);
+        use vela_core::activity::Category;
         let mut categories = Vec::new();
+        let mut commands = 0;
+        let mut current = None;
         let mut count = 0;
         let mut running = 0;
         let mut failed = 0;
@@ -1258,40 +1341,57 @@ fn project_activity_rows(
                 RowKind::Content { block, .. } => {
                     let Some(tool) = tools.get(block.id.as_ref()) else { continue; };
                     count += 1;
+                    commands += usize::from(tool.category == Category::Other);
+                    if tool.running { current = Some(*tool); }
                     if !categories.contains(&tool.category) { categories.push(tool.category); }
                     running += usize::from(tool.running);
                     failed += usize::from(tool.failed);
                     row.hidden = !open && !tool.mandatory
                         && !ui.tool_open.contains(&format!("{session}:{}", block.id));
-                    // Commands are details, not the default conversation text.
+                    // Settled commands return to category summaries.
                     row.summary = (!open).then(|| tool.summary.clone());
                 }
                 _ => {}
             }
-            row.before = if row.hidden { 0. } else { 4. };
+            row.before = if row.hidden { 0. } else { 12. };
         }
-        let active = running > 0 || reasoning_running || (busy && pending.peek().is_none());
-        let mut labels = categories.iter().map(|category| match category {
-            vela_core::activity::Category::Exploring => if active { "Reading files" } else { "Read files" },
-            vela_core::activity::Category::Changes => if active { "Editing files" } else { "Edited files" },
-            vela_core::activity::Category::Verifying => if active { "Running checks" } else { "Ran checks" },
-            vela_core::activity::Category::Browser => "Browser activity",
-            vela_core::activity::Category::Other => if active { "Running commands" } else { "Ran commands" },
-        }.to_owned()).collect::<Vec<_>>();
-        for label in labels.iter_mut().skip(1) { label.make_ascii_lowercase(); }
-        let title = if labels.is_empty() {
-            if active { "Thinking" } else { "Thought" }.to_owned()
-        } else { labels.join(", ") };
+        let active = running > 0 || (!has_tools && (reasoning_running || (busy && pending.peek().is_none())));
+        let icon = current.map(|tool| tool.category).or_else(|| categories.first().copied())
+            .map(work_icon);
+        let title = if let Some(tool) = current {
+            match tool.category {
+                Category::Exploring => "Reading files".into(),
+                Category::Changes => "Editing files".into(),
+                Category::Browser => "Browser activity".into(),
+                Category::Verifying | Category::Other if running == 1 && tool.summary.starts_with("Running ") =>
+                    tool.summary.clone(),
+                Category::Verifying => "Running checks".into(),
+                Category::Other => "Running commands".into(),
+            }
+        } else if categories.is_empty() {
+            if active { "Thinking" } else { "Thought" }.into()
+        } else {
+            let mut labels = categories.iter().map(|category| match category {
+                Category::Exploring => "Read files",
+                Category::Changes => "Edited files",
+                Category::Verifying => "Ran checks",
+                Category::Browser => "Browser activity",
+                Category::Other if commands == 1 => "Ran a command",
+                Category::Other => "Ran commands",
+            }.to_owned()).collect::<Vec<_>>();
+            for label in labels.iter_mut().skip(1) { label.make_ascii_lowercase(); }
+            labels.join(", ").into()
+        };
         let hidden = !open && !members.iter().any(|row| row.hidden && !matches!(row.kind, RowKind::Footer { .. }));
         compact.push(Row {
             id: group_id, before: if hidden { 0. } else { before }, after: 0.,
             presentation: 0, hidden, summary: None,
-            kind: RowKind::ToolGroup { title: title.into(), count, running, failed, active, open },
+            kind: RowKind::ToolGroup { icon, title, count, running, failed, active, open },
         });
         if hidden && let Some(first) = members.iter_mut().find(|row| !row.hidden) { first.before = before; }
         compact.extend(members);
     }
-    compact
+    turn_disclosure::apply(compact, &tools, ui, busy)
 }
 
 fn retry_text(block: &Block) -> (String, String) {
@@ -1315,7 +1415,7 @@ pub(super) fn format_answer_duration(ms: i64) -> String {
     }
 }
 
-fn answer_text(message: &vela_core::transcript::Message) -> String {
+pub(super) fn answer_text(message: &vela_core::transcript::Message) -> String {
     use vela_core::transcript::PartKind;
     message
         .parts
@@ -1326,6 +1426,88 @@ fn answer_text(message: &vela_core::transcript::Message) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// Runs before its transcript list prepaints and drops cached row heights
+/// measured at a different list width.
+///
+/// The width is only known once layout assigns bounds, one step before the
+/// list's own prepaint and one frame after the app render pass, which still
+/// sees the previous `ListState::viewport_bounds()`. Comparing and
+/// invalidating here keeps the re-measure in the same frame as the width
+/// change; otherwise rows pinned to their old wrapped height paint over the
+/// next row for a frame after Agent Mode toggles the panel width.
+struct ReflowAwareList {
+    owner: gpui::WeakEntity<VelaApp>,
+    session: String,
+    list: ListState,
+    child: AnyElement,
+}
+
+impl IntoElement for ReflowAwareList {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for ReflowAwareList {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let owner = self.owner.clone();
+        let session = self.session.clone();
+        let list = self.list.clone();
+        let _ = owner.update(cx, |app, _| {
+            // Large tables choose between fixed and wrapped rows here too.
+            // The ListState still reports the previous frame's width.
+            app.transcript_ui.markdown.set_viewport_width(bounds.size.width);
+            app.row_cache
+                .invalidate_for_width(&session, bounds.size.width, &list);
+        });
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
 }
 
 impl VelaApp {
@@ -1448,8 +1630,10 @@ impl VelaApp {
             cx.notify();
             return;
         }
+        let boundary = self.active_tangent_boundary_id(session);
+        let split = tangent_split(&self.blocks, boundary.as_deref());
         self.transcript_rows = Arc::new(project(
-            &self.blocks,
+            &self.blocks[..split],
             self.phase.is_active(),
             session,
             &self.transcript_ui,
@@ -1474,11 +1658,6 @@ impl VelaApp {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn hovered_answer_for(&self, session: &str) -> Option<Arc<str>> {
-        self.ui_for(session).and_then(|ui| ui.hovered_answer())
-    }
-
     pub(super) fn text_clipboard_payload_for(
         &self,
         session: &str,
@@ -1488,13 +1667,6 @@ impl VelaApp {
         let text = selection.selected_text(&ui.selection_segments);
         let images = selection.selected_images(&ui.selection_segments, &ui.selection_images);
         (!text.is_empty() || !images.is_empty()).then_some((text, images))
-    }
-
-    #[cfg(test)]
-    pub(super) fn selection_text_for(&self, session: &str) -> String {
-        self.text_clipboard_payload_for(session)
-            .map(|(text, _)| text)
-            .unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -1527,6 +1699,37 @@ impl VelaApp {
         cx.notify();
     }
 
+    fn copy_answer(
+        &mut self,
+        session: &str,
+        key: &Arc<str>,
+        fallback: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let source = self.answer_markdown(session, key).unwrap_or_else(|| fallback.to_owned());
+        let Some(ui) = self.ui_for_mut(session) else { return };
+        ui.copied_answer = Some(key.clone());
+        ui.answer_copy_generation += 1;
+        let generation = ui.answer_copy_generation;
+        let owner = ui.answer_copy_owner.clone();
+        let session = session.to_owned();
+        let key = key.clone();
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(source));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(ui) = app.transcript_ui_mut(&session)
+                    && ui.answer_copy_is_current(&owner, generation, &key)
+                {
+                    ui.copied_answer = None;
+                    app.row_cache.invalidate_row(&session, format!("footer:{key}"));
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
     fn select_all_text_for(&mut self, session: &str, cx: &mut Context<Self>) {
         self.stop_conversation_follow(session);
         self.ensure_selection_segments(session);
@@ -1544,7 +1747,8 @@ impl VelaApp {
         cx.notify();
     }
 
-    pub(super) fn stop_conversation_follow(&mut self, session: &str) {
+    // Also safe inside GPUI's scroll handler, which holds the list borrow.
+    fn mark_conversation_reading(&mut self, session: &str) {
         self.cancel_conversation_scroll_restore(session);
         self.turn_anchors.cancel(session);
         if self.active_id.as_deref() == Some(session) {
@@ -1552,13 +1756,16 @@ impl VelaApp {
         } else {
             self.panels.update(session, |panel| panel.stick = false);
         }
+    }
+
+    pub(super) fn stop_conversation_follow(&mut self, session: &str) {
+        self.mark_conversation_reading(session);
         if let Some(list) = self.list_for(session) {
             list.set_follow_mode(gpui::FollowMode::Normal);
         }
         if let Some(ui) = self.transcript_ui_mut(session) {
             ui.scroll_generation += 1;
             ui.scrolling_to_bottom = false;
-            ui.cancel_wheel_scroll();
         }
     }
 
@@ -1571,6 +1778,9 @@ impl VelaApp {
     /// the follow state, bottom button and active prompt tick unchanged.
     pub(super) fn observe_conversation_scroll(&mut self, session: &str) -> bool {
         let Some(list) = self.list_for(session) else { return false; };
+        // Any user scroll moves the reading position away from a clicked rail
+        // tick, so the rail follows the scroll again.
+        self.prompt_nav_selected = None;
         let padding = self.conversation_scroll_padding(session);
         let at_edge = crate::scroll::list_at_live_edge(&list, padding);
         if at_edge && list.is_following_tail() {
@@ -1581,8 +1791,12 @@ impl VelaApp {
             if at_edge {
                 if self.active_id.as_deref() == Some(session) {
                     self.stick = true;
+                    self.transcript_viewport.release_turn_anchor(&list);
                 } else {
                     self.panels.update(session, |panel| panel.stick = true);
+                    if let Some(state) = self.panel_transcripts.get_mut(session) {
+                        state.viewport.release_turn_anchor(&list);
+                    }
                 }
                 list.set_follow_mode(gpui::FollowMode::Tail);
             }
@@ -1629,7 +1843,7 @@ impl VelaApp {
     }
 
     fn transcript_top_padding(&self) -> Pixels {
-        px(if self.is_default_shell() { 16. } else { 48. })
+        px(12.)
     }
 
     pub(super) fn focused_transcript_padding(&self) -> Pixels {
@@ -1644,102 +1858,29 @@ impl VelaApp {
         }
     }
 
+    /// GPUI releases tail follow during wheel dispatch. Mirror that intent
+    /// before a simultaneous stream publication can set the list back to Tail.
+    /// Geometry and the bottom button must wait until GPUI releases the list.
     pub(super) fn observe_conversation_wheel(
         &self,
         list: &ListState,
         session: String,
         cx: &mut Context<Self>,
     ) -> crate::scroll::TranscriptWheelInput {
-        let input = self.ui_for(&session).expect("transcript UI").wheel_input.clone();
-        let captured = input.clone();
         let owner = cx.weak_entity();
-        list.set_scroll_handler(move |event, window, cx| {
+        list.set_scroll_handler(move |event, _window, cx| {
+            if !event.is_following_tail {
+                let _ = owner.update(cx, |app, _| app.mark_conversation_reading(&session));
+            }
             let owner = owner.clone();
             let session = session.clone();
-            match captured.claim() {
-                crate::scroll::WheelInput::Tick(tick) => {
-                    window.defer(cx, move |window, cx| {
-                        let _ = owner.update(cx, |app, cx| {
-                            app.queue_transcript_wheel(&session, tick, window, cx);
-                        });
-                    });
-                }
-                crate::scroll::WheelInput::Native => {
-                    crate::scroll::observe_list_scroll(event, cx, move |_, cx| {
-                        let _ = owner.update(cx, |app, _| {
-                            app.observe_conversation_scroll(&session);
-                        });
-                    });
-                }
-                crate::scroll::WheelInput::Queued => {}
-            }
-        });
-        input
-    }
-
-    fn queue_transcript_wheel(
-        &mut self,
-        session: &str,
-        tick: crate::scroll::WheelTick,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.prompt_nav_selected = None;
-        let Some(list) = self.list_for(session) else { return; };
-        // Roll back only the discrete list movement before the window paints.
-        // The native wheel path also dispatches to scrollable tool/code rows.
-        list.scroll_to(tick.anchor);
-        if !self.ui_for(session).is_some_and(|ui| ui.wheel_motion.is_running()) {
-            self.stop_conversation_follow(session);
-        }
-        let now = cx.background_executor().now();
-        if let Some(token) = self
-            .transcript_ui_mut(session)
-            .and_then(|ui| ui.wheel_motion.queue(tick.distance, now))
-        {
-            Self::animate_transcript_wheel(cx.weak_entity(), session.to_owned(), token, window);
-        }
-    }
-
-    fn animate_transcript_wheel(
-        owner: gpui::WeakEntity<Self>,
-        session: String,
-        token: Rc<()>,
-        window: &Window,
-    ) {
-        window.on_next_frame(move |window, cx| {
-            let _ = owner.update(cx, |app, cx| {
-                let Some(list) = app.list_for(&session) else { return; };
-                let now = cx.background_executor().now();
-                let Some(step) = app.transcript_ui_mut(&session)
-                    .and_then(|ui| ui.wheel_motion.advance(&token, now))
-                else { return; };
-                let padding = app.conversation_scroll_padding(&session);
-                let down = crate::scroll::list_distance_from_bottom(&list, padding);
-                let up = (-list.scroll_px_offset_for_scrollbar().y).max(px(0.));
-                let moved = step.clamp(-up, down);
-                list.scroll_by(moved);
-                let mut needs_frame = moved != px(0.);
-                if step > px(0.) && step >= down {
-                    needs_frame |= app.observe_conversation_scroll(&session);
-                } else if step < px(0.) && -step >= up
-                    && let Some(ui) = app.transcript_ui_mut(&session)
-                {
-                    ui.cancel_wheel_scroll();
-                }
-                let running = app
-                    .ui_for(&session)
-                    .is_some_and(|ui| ui.wheel_motion.is_running());
-                if running {
-                    Self::animate_transcript_wheel(owner.clone(), session, token, window);
-                }
-                // Idle easing frames change nothing on screen; only keep the
-                // frame clock running when the animation still has work.
-                if needs_frame || running {
-                    cx.notify();
-                }
+            crate::scroll::observe_list_scroll(event, cx, move |_, cx| {
+                let _ = owner.update(cx, |app, _| {
+                    app.observe_conversation_scroll(&session);
+                });
             });
         });
+        crate::scroll::TranscriptWheelInput
     }
 
     pub(super) fn render_native_transcript(
@@ -1762,7 +1903,6 @@ impl VelaApp {
         let natural_tail = self.transcript_viewport.requires_natural_tail();
         let scroll_session = self.active_id.clone();
         let list_state = self.transcript_list.clone();
-        self.transcript_ui.markdown.set_viewport_width(list_state.viewport_bounds().size.width);
         let wheel_input = if let Some(session) = scroll_session.clone() {
             self.restore_measured_conversation_scroll(&session, &list_state);
             self.row_cache.capture_measurements(&session, &list_state, &self.transcript_rows, window);
@@ -1771,6 +1911,8 @@ impl VelaApp {
             Default::default()
         };
         self.transcript_viewport.set_bottom_padding(&list_state, TRANSCRIPT_BOTTOM_PADDING);
+        let reflow_owner = cx.weak_entity();
+        let reflow_session = scroll_session.clone().unwrap_or_default();
         let viewport = crate::scroll::ListViewport::new(
             self.transcript_ui.viewport.clone(),
             list_state.clone(),
@@ -1799,10 +1941,14 @@ impl VelaApp {
                 })
                 .size_full()
                 .w_full()
-                // The Default shell puts the work row in flow; only the
-                // classic shell reserves room for its absolute header.
                 .pt(top_padding)
                 .pb(TRANSCRIPT_BOTTOM_PADDING);
+                let transcript = ReflowAwareList {
+                    owner: reflow_owner,
+                    session: reflow_session,
+                    list: list_state.clone(),
+                    child: transcript.into_any_element(),
+                };
                 div()
                     .size_full()
                     // Center the transcript on the same axis as the composer.
@@ -1871,6 +2017,7 @@ impl VelaApp {
         } else {
             None
         };
+        let tangent_chip = self.render_tangent_chip(window, cx);
         div()
             .relative()
             .flex_1()
@@ -1879,6 +2026,7 @@ impl VelaApp {
             .font(crate::theme::agent_font())
             .child(viewport)
             .child(self.render_prompt_rail(cx))
+            .children(tangent_chip)
             .children(button)
             .into_any_element()
     }
@@ -1892,7 +2040,7 @@ impl VelaApp {
     fn render_prompt_rail(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let rows = self.transcript_rows.clone();
         let prompts = self.transcript_ui.prompt_positions(&rows);
-        if prompts.len() < 2 {
+        if prompts.is_empty() {
             return div().into_any_element();
         }
         let scroll = self.transcript_list.logical_scroll_top().item_ix;
@@ -1902,13 +2050,33 @@ impl VelaApp {
             .unwrap_or_else(|| active_prompt_position(&prompts, scroll));
         let theme = Theme::default();
         let colors = (theme.text, theme.faint.opacity(0.65));
+        // Reuse one entity for as long as the prompt set and theme are stable.
+        // Only the highlighted index is updated in place; rebuilding the view
+        // when `active` jitters produced a new entity per frame and made the
+        // rail's last ticks disappear/reappear.
         let cached = self
             .transcript_ui
             .prompt_rail
             .as_ref()
-            .filter(|cache| cache.active == active && cache.theme == colors)
+            .filter(|cache| cache.theme == colors)
             .map(|cache| cache.entity.clone());
-        let entity = cached.unwrap_or_else(|| {
+        let entity = if let Some(entity) = cached {
+            let changed = self
+                .transcript_ui
+                .prompt_rail
+                .as_ref()
+                .is_some_and(|cache| cache.active != active);
+            if changed {
+                if let Some(cache) = self.transcript_ui.prompt_rail.as_mut() {
+                    cache.active = active;
+                }
+                entity.update(cx, |rail, cx| {
+                    rail.active = active;
+                    cx.notify();
+                });
+            }
+            entity
+        } else {
             let owner = cx.weak_entity();
             let entity = cx.new(|_| PromptRail {
                 owner,
@@ -1921,15 +2089,39 @@ impl VelaApp {
                 entity: entity.clone(),
             });
             entity
-        });
-        let height = self.transcript_list.viewport_bounds().size.height.max(px(1.));
-        div()
+        };
+        // Size from the rail's own container rather than the transcript list's
+        // last measured viewport: the list is 0 px tall on the first frame, so
+        // the old `h(viewport_height)` collapsed the rail (and clipped its
+        // bottom ticks) for one frame whenever the transcript remounted.
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut container = div()
             .absolute()
             .right(px(6.))
             .top_0()
             .bottom_0()
-            .w(px(18.))
-            .child(entity.cached(gpui::StyleRefinement::default().w(px(18.)).h(height)))
+            .w(px(18.));
+        #[cfg(test)]
+        {
+            let recorded = self.transcript_ui.prompt_rail_bounds.clone();
+            container = container.child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .child(gpui::canvas(
+                        move |bounds, _, _| recorded.set(Some(bounds)),
+                        |_, _, _, _| {},
+                    )),
+            );
+        }
+        container
+            .child(
+                entity.cached(
+                    gpui::StyleRefinement::default()
+                        .w(px(18.))
+                        .h(gpui::relative(1.)),
+                ),
+            )
             .into_any_element()
     }
 
@@ -2182,8 +2374,25 @@ impl VelaApp {
         let session = self.active_id.clone().unwrap_or_default();
         let list = self.transcript_list.clone();
         let mut ui = std::mem::take(&mut self.transcript_ui);
-        let element = self.render_conversation_row(&session, row, list, &mut ui, window, cx);
+        let element = self.render_conversation_row(&session, row, list, &mut ui, true, window, cx);
         self.transcript_ui = ui;
+        element
+    }
+
+    /// Render one row of the tangent sheet against the sheet's own UI state.
+    /// The main transcript is still mounted underneath, so it must not be the
+    /// surface these controls read or write.
+    pub(super) fn render_tangent_row(
+        &mut self,
+        session: &str,
+        row: &Row,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let list = self.tangent_list.clone();
+        let mut ui = std::mem::take(&mut self.tangent_ui);
+        let element = self.render_conversation_row(session, row, list, &mut ui, false, window, cx);
+        self.tangent_ui = ui;
         element
     }
 
@@ -2204,19 +2413,21 @@ impl VelaApp {
             return div().into_any_element();
         };
         let mut ui = std::mem::take(&mut panel.ui);
-        let element = self.render_conversation_row(session, row, list, &mut ui, window, cx);
+        let element = self.render_conversation_row(session, row, list, &mut ui, true, window, cx);
         if let Some(panel) = self.panel_transcripts.get_mut(session) {
             panel.ui = ui;
         }
         element
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_conversation_row(
         &mut self,
         session: &str,
         row: &Row,
         list: ListState,
         ui: &mut TranscriptUi,
+        show_actions: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2299,6 +2510,10 @@ impl VelaApp {
                                     .find(|entry| entry.id == session)
                                     .map(|entry| entry.directory.as_str());
                                 let mut model = tool_view::presentation(&block, root);
+                                let workspace = root.filter(|root| {
+                                    !root.is_empty() && model.file.is_some() && row.summary.is_none()
+                                        && !self.agent_mode && self.active_id.as_deref() == Some(session)
+                                }).map(|root| (session.to_owned(), root.to_owned()));
                                 if let Some(summary) = &row.summary { model.summary = summary.to_string(); }
                                 let expandable = model.expandable();
                                 let key = format!("{}:{}", session, block.id);
@@ -2342,6 +2557,7 @@ impl VelaApp {
                                     model,
                                     button,
                                     tool_view::RenderState {
+                                        workspace,
                                         open,
                                         focused: focus
                                             .as_ref()
@@ -2352,7 +2568,15 @@ impl VelaApp {
                                 );
                                 div()
                                     .min_w_0()
-                                    .when(row.summary.is_none(), |row| row.pl(px(18.)))
+                                    .when(row.summary.is_none(), |row| {
+                                        // Bridge half the inter-row gap on each side so the
+                                        // guide stays continuous through virtualized details.
+                                        row.relative().pl(px(24.)).child(
+                                            div().absolute().left(px(8.)).w(px(1.))
+                                                .top(px(-6.)).bottom(px(-6.))
+                                                .bg(theme.text.opacity(0.10)),
+                                        )
+                                    })
                                     .child(tool)
                                     .into_any_element()
                             }
@@ -2448,8 +2672,12 @@ impl VelaApp {
                 );
                 let copy_session = session.to_owned();
                 let select_session = session.to_owned();
+                let action_row = row;
+                let actions = SharedString::from(format!("{session}:prompt:{}", block.id));
                 let row = div()
+                    .group(actions.clone())
                     .id(SharedString::from(format!("{session}:user-actions:{}", block.id)))
+                    .relative()
                     .w_full()
                     .flex()
                     .flex_col()
@@ -2462,10 +2690,56 @@ impl VelaApp {
                         app.select_all_text_for(&select_session, cx);
                         window.refresh();
                     }));
-                row.child(text_row.child(user_content)).into_any_element()
+                let menu = show_actions.then(|| {
+                    let menu_session = session.to_owned();
+                    let menu_message = block.message_id.to_string();
+                    let menu_text = block.text.to_string();
+                    let (menu, focus) = self.transcript_button(
+                        session,
+                        ui,
+                        action_row,
+                        "Message actions".into(),
+                        "actions",
+                        window,
+                        cx,
+                        move |app, window, cx| {
+                            app.open_message_menu(
+                                &menu_session,
+                                &menu_message,
+                                None,
+                                &menu_text,
+                                window,
+                                cx,
+                            );
+                        },
+                    );
+                    let selector = format!("message-actions:{session}:{}", block.message_id);
+                    menu.debug_selector(move || selector.clone())
+                        .absolute()
+                        .top(px(9.))
+                        .right(px(-ROW_RIGHT))
+                        .opacity(if focus.is_focused(window) { 1. } else { 0. })
+                        .group_hover(actions, |style| style.opacity(1.))
+                        .size(px(ROW_RIGHT))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .text_color(secondary)
+                        .cursor_pointer()
+                        .hover(|style| {
+                            style.bg(theme.text.opacity(0.06)).text_color(theme.text)
+                        })
+                        .child(glyph("more-horizontal", 14., secondary))
+                });
+                let mut container = row.child(text_row.child(user_content));
+                if let Some(menu) = menu {
+                    container = container.child(menu);
+                }
+                container.into_any_element()
             }
             RowKind::ScrollControl => div().into_any_element(),
-            RowKind::ToolGroup { title, count, running, failed, active, open } => {
+            RowKind::ToolGroup { icon, title, count, running, failed, active, open } => {
                 let status = if *running > 0 {
                     format!("{running} running")
                 } else if *failed > 0 {
@@ -2478,7 +2752,7 @@ impl VelaApp {
                 let session = session.to_owned();
                 let key = row.id.clone();
                 let expanded = *open;
-                let (button, _) = self.transcript_button(
+                let (button, focus) = self.transcript_button(
                     &session,
                     ui,
                     row,
@@ -2491,29 +2765,37 @@ impl VelaApp {
                         let row_key = key.clone();
                         move |app, _, cx| {
                             if let Some(ui) = app.transcript_ui_mut(&session) {
-                                ui.tool_groups.insert(key.clone(), !expanded);
+                                // `row_key` is this closure's copy; `key` is
+                                // still needed below for the group selector.
+                                ui.tool_groups.insert(row_key.clone(), !expanded);
                             }
                             app.row_cache.invalidate_row(&session, &row_key);
                             app.rebuild_conversation_rows(&session, cx);
                         }
                     },
                 );
+                let group = SharedString::from(format!("trace-trigger:{session}:{key}"));
+                let visible = expanded || focus.is_focused(window) || key.starts_with("turn-work:");
                 button
                     .debug_selector(|| "tool-group-trigger".into())
+                    .group(group.clone())
                     .aria_expanded(expanded)
-                    .w_full()
-                    .px(px(6.))
-                    .h(px(27.))
-                    .rounded(px(6.))
+                    .max_w_full()
+                    .min_w_0()
+                    .h(px(21.))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .text_size(px(13.))
-                    .text_color(secondary)
-                    .hover(|style| style.bg(theme.text.opacity(0.05)))
+                    .gap(px(7.))
+                    .text_size(px(14.))
+                    .line_height(px(21.))
+                    .text_color(theme.text.opacity(0.50))
+                    .hover(|style| style.text_color(theme.text))
                     .cursor_pointer()
-                    .child(glyph(if expanded { "chevron-down" } else { "chevron-right" }, 12., secondary))
+                    .when_some(*icon, |row, name| row.child(crate::icons::inherited_glyph(name, 16.)))
                     .child(work_summary_caption::render(title, *active && !cx.reduce_motion()))
+                    .child(div().flex_shrink_0().opacity(if visible { 1. } else { 0. })
+                        .group_hover(group, |style| style.opacity(1.))
+                        .child(glyph(if expanded { "chevron-down" } else { "chevron-right" }, 12., secondary)))
                     .into_any_element()
             }
             RowKind::Reasoning { key, running, open } => {
@@ -2590,76 +2872,70 @@ impl VelaApp {
                 interrupted,
             } => {
                 answer_hover = Some(key.clone());
-                let copied = ui.copied_answer.as_ref() == Some(key);
-                let label = if copied { "Copied" } else { "Copy" };
+                let copied = ui.copied_answer.as_deref() == Some(key.as_ref());
+                let copy_session = session.to_owned();
                 let copy_key = key.clone();
                 let copy_text = text.clone();
-                let copy_session = session.to_owned();
-                let copy_row = row.id.clone();
+                let (copy, copy_focus) = self.transcript_button(
+                    session, ui, row,
+                    if copied { "Copied" } else { "Copy response" }.into(),
+                    "copy", window, cx,
+                    move |app, _, cx| app.copy_answer(&copy_session, &copy_key, &copy_text, cx),
+                );
+                let menu_key = key.clone();
+                let menu_text = text.clone();
+                let menu_session = session.to_owned();
                 let (button, focus) = self.transcript_button(
                     session,
                     ui,
                     row,
-                    label.into(),
-                    "",
+                    "Message actions".into(),
+                    "actions",
                     window,
                     cx,
-                    move |app, _, cx| {
-                        let text = app
-                            .engine
-                            .view(&copy_session)
-                            .and_then(|view| {
-                                view.with_transcript(|transcript| {
-                                    transcript.message(&copy_key).map(answer_text)
-                                })
-                            })
-                            .unwrap_or_else(|| copy_text.to_string());
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                        let Some(ui) = app.transcript_ui_mut(&copy_session) else { return; };
-                        ui.copied_answer = Some(copy_key.clone());
-                        ui.answer_copy_generation = ui.answer_copy_generation.wrapping_add(1);
-                        let generation = ui.answer_copy_generation;
-                        let copy_owner = ui.answer_copy_owner.clone();
-                        let key = copy_key.clone();
-                        let timer_session = copy_session.clone();
-                        let timer_row = copy_row.clone();
-                        app.row_cache.invalidate_row(&copy_session, &copy_row);
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor().timer(Duration::from_secs(2)).await;
-                            let _ = this.update(cx, |app, cx| {
-                                let Some(ui) = app.transcript_ui_mut(&timer_session) else { return; };
-                                if ui.answer_copy_is_current(&copy_owner, generation, &key) {
-                                    ui.copied_answer = None;
-                                    app.row_cache.invalidate_row(&timer_session, &timer_row);
-                                    cx.notify();
-                                }
-                            });
-                        })
-                        .detach();
-                        cx.notify();
+                    move |app, window, cx| {
+                        app.open_message_menu(
+                            &menu_session,
+                            &menu_key,
+                            Some(&menu_key),
+                            &menu_text,
+                            window,
+                            cx,
+                        );
                     },
                 );
-                let visible = ui.answer_footer_visible(key, &focus, window);
+                let visible = ui.answer_footer_visible(key, &focus, window) || copy_focus.is_focused(window);
                 let copy_selector = format!("answer-copy:{session}:{key}");
+                let selector = format!("message-actions:{session}:{key}");
                 let controls = div()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .opacity(if visible { 1. } else { 0. })
+                    .gap(px(6.))
+                    .text_color(if visible { secondary } else { tertiary })
+                    .child(
+                        copy.debug_selector(move || copy_selector.clone())
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.text.opacity(0.06)).text_color(theme.text))
+                            .child(crate::icons::inherited_glyph(if copied { "check" } else { "copy" }, 14.)),
+                    )
                     .child(
                         button
-                            .debug_selector(move || copy_selector.clone())
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(px(6.))
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .text_color(secondary)
+                            .debug_selector(move || selector.clone())
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
                             .cursor_pointer()
                             .hover(|style| {
-                                style.bg(theme.text.opacity(0.05)).text_color(theme.text)
+                                style.bg(theme.text.opacity(0.06)).text_color(theme.text)
                             })
-                            .child(label),
+                            .child(crate::icons::inherited_glyph("more-horizontal", 14.)),
                     )
                     .when_some(elapsed.map(format_answer_duration), |footer, meta| {
                         footer.child(
@@ -2669,6 +2945,7 @@ impl VelaApp {
                                 .role(gpui::Role::Label)
                                 .text_size(px(12.))
                                 .text_color(tertiary)
+                                .opacity(if visible { 1. } else { 0. })
                                 .child(SharedString::from(meta)),
                         )
                     });
@@ -2757,10 +3034,11 @@ impl VelaApp {
                         .debug_selector(|| "compaction-notice".into())
                         .w_full()
                         .min_w_0()
-                        .py(px(2.))
-                        .text_size(px(12.))
-                        .line_height(px(18.))
-                        .text_color(if failed { theme.red } else { secondary })
+                        .flex().items_center().gap(px(7.))
+                        .text_size(px(14.))
+                        .line_height(px(21.))
+                        .text_color(if failed { theme.red } else { theme.text.opacity(0.50) })
+                        .child(crate::icons::inherited_glyph("trace-compact", 16.))
                         .role(gpui::Role::Label)
                         .aria_label(compaction_label(block.status))
                         .child(compaction_label(block.status))
@@ -2870,9 +3148,11 @@ impl VelaApp {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(768.))
+                    .max_w(px(ROW_MAX_WIDTH))
                     .min_w_0()
-                    .px(px(20.))
+                    .font(theme::agent_font())
+                    .pl(px(ROW_LEFT))
+                    .pr(px(ROW_RIGHT))
                     .pt(px(row.before))
                     .pb(px(row.after))
                     .child(content),
@@ -2959,7 +3239,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_rail_reuses_its_positions_until_the_row_projection_is_replaced() {
+    fn prompt_rail_reuses_its_positions_until_prompt_indices_change() {
         let blocks = vec![
             block("user-1", "m1", BlockKind::User, "First prompt"),
             block("assistant-1", "m1", BlockKind::Assistant, "First answer"),
@@ -2971,9 +3251,27 @@ mod tests {
         assert_eq!(first.as_ref(), prompt_row_indices(&rows).as_slice());
         let second = ui.prompt_positions(&rows);
         assert!(Arc::ptr_eq(&first, &second), "a frame without row changes must reuse the rail data");
+        // Streaming replaces the projection on every delta; identical prompt
+        // indices must not rebuild the cached rail view.
         let rebuilt = Arc::new(project(&blocks, false, "session", &TranscriptUi::default()));
-        let third = ui.prompt_positions(&rebuilt);
-        assert!(!Arc::ptr_eq(&first, &third), "a replaced projection rebuilds the rail data");
+        let same = ui.prompt_positions(&rebuilt);
+        assert!(
+            Arc::ptr_eq(&first, &same),
+            "a new row list with unchanged prompt indices keeps the rail"
+        );
+        let shifted_blocks = vec![
+            block("intro", "m0", BlockKind::Assistant, "Intro"),
+            block("user-1", "m1", BlockKind::User, "First prompt"),
+            block("assistant-1", "m1", BlockKind::Assistant, "First answer"),
+            block("user-2", "m2", BlockKind::User, "Second prompt"),
+        ];
+        let shifted = Arc::new(project(&shifted_blocks, false, "session", &TranscriptUi::default()));
+        let moved = ui.prompt_positions(&shifted);
+        assert_eq!(moved.as_ref(), prompt_row_indices(&shifted).as_slice());
+        assert!(
+            !Arc::ptr_eq(&first, &moved),
+            "rows inserted ahead of the prompts rebuild the rail data"
+        );
     }
 
     #[test]
@@ -3392,7 +3690,7 @@ mod tests {
         text_rows(&mut rows, &blocks, 0., None, false, &mut HashMap::new());
         assert_eq!(
             rows.iter().map(|row| row.before).collect::<Vec<_>>(),
-            vec![0., 7., 7., 7., 7., 14., 14., 24.5, 24.5]
+            vec![0., 7., 7., 7., 7., 14., 16., 24.5, 24.5]
         );
     }
     struct NavigationFixture {
@@ -3526,6 +3824,77 @@ mod tests {
         block.output = Arc::from("tool output");
         let output = project(&[block], false, "session", &ui).remove(0);
         assert_ne!(replaced.revision().layout, output.revision().layout);
+    }
+
+    #[test]
+    fn live_reasoning_keeps_the_completed_read_and_next_command_reuses_the_trace() {
+        let mut tool = block("call", "work", BlockKind::Tool, "{}");
+        tool.status = ToolStatus::Success;
+        tool.detail = "read".into();
+        let mut reason = block("reason", "next-step", BlockKind::Reasoning, "");
+        reason.streaming = true;
+        reason.completed_at = None;
+        let mut blocks = vec![tool, reason];
+        let ui = TranscriptUi::default();
+        let rows = project(&blocks, true, "ses", &ui);
+        let visible = rows.iter().filter(|row| !row.hidden).collect::<Vec<_>>();
+        assert_eq!(visible.len(), 2);
+        assert!(matches!(&visible[0].kind, RowKind::ToolGroup {
+            title, active: false, icon: Some("trace-search"), ..
+        } if title.as_ref() == "Read files"));
+        assert!(matches!(&visible[1].kind, RowKind::ToolGroup {
+            title, active: true, icon: None, ..
+        } if title.as_ref() == "Thinking"));
+        let trace = visible[0].id.clone();
+        blocks[1].streaming = false;
+        let mut command = block("cmd", "next-step", BlockKind::Tool, r#"{"command":"node check.js"}"#);
+        command.detail = "bash".into();
+        command.status = ToolStatus::Running;
+        blocks.push(command);
+        let running = project(&blocks, true, "ses", &ui);
+        assert_eq!(running[0].id, trace);
+        assert!(matches!(&running[0].kind, RowKind::ToolGroup {
+            title, active: true, icon: Some("trace-terminal"), ..
+        } if title.as_ref() == "Running node check.js"));
+        blocks[2].output = "More output".into();
+        let more = project(&blocks, true, "ses", &ui);
+        assert!(running.iter().map(Row::revision).eq(more.iter().map(Row::revision)));
+        blocks[2].status = ToolStatus::Success;
+        let done = project(&blocks, true, "ses", &ui);
+        assert_eq!(done[0].id, trace);
+        assert!(matches!(&done[0].kind, RowKind::ToolGroup {
+            title, active: false, icon: Some("trace-search"), ..
+        } if title.as_ref() == "Read files, ran a command"));
+    }
+
+    #[test]
+    fn turn_disclosure_preserves_final_rows_and_exposes_prior_work_on_demand() {
+        let mut tool = block("read", "work", BlockKind::Tool, "{}");
+        tool.detail = "read".into();
+        tool.status = ToolStatus::Success;
+        let mut blocks = vec![
+            block("prompt", "user", BlockKind::User, "Check garden.md"),
+            block("comment", "work", BlockKind::Assistant, "Checking the notes."),
+            tool,
+            block("heading", "result", BlockKind::Assistant, "## Garden notes"),
+            block("body", "result", BlockKind::Assistant, "Three herbs."),
+        ];
+        let mut ui = TranscriptUi::default();
+        let key = SharedString::from("turn-work:user");
+        let live = project(&blocks, true, "ses", &ui);
+        assert!(!live.iter().any(|r| r.id == key));
+        let closed = project(&blocks, false, "ses", &ui);
+        assert!(closed.iter().any(|r| r.id == key && !r.hidden));
+        assert!(closed.iter().any(|r| r.id.as_ref() == "text:comment" && r.hidden));
+        assert!(["text:heading", "text:body"].iter().all(|id|
+            closed.iter().any(|r| r.id.as_ref() == *id && !r.hidden)));
+        ui.tool_groups.insert(key.clone(), true);
+        let open = project(&blocks, false, "ses", &ui);
+        assert!(open.iter().any(|r| r.id.as_ref() == "text:comment" && !r.hidden));
+        assert!(open.iter().map(|r| &r.id).eq(closed.iter().map(|r| &r.id)));
+        blocks[2].status = ToolStatus::Failed;
+        let failed = project(&blocks, false, "ses", &ui);
+        assert!(!failed.iter().any(|r| r.id == key));
     }
 
     #[test]

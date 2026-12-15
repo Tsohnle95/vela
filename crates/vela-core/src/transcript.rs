@@ -170,6 +170,50 @@ pub struct Part {
     pub kind: PartKind,
 }
 
+/// Token/cost accounting reported by the runtime for one assistant message.
+///
+/// `input` excludes cache traffic: the provider prompt total is
+/// `input + cache_read + cache_write`. This is billing data for the usage
+/// ledger, not presentation state; it never participates in block assembly or
+/// layout.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MessageUsage {
+    /// Provider that billed this message, from `model.providerID`.
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub reasoning: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+    #[serde(default)]
+    pub cache_write: u64,
+    /// Runtime-reported cost. `None` means the runtime did not send a `cost`
+    /// field at all; `Some(0.0)` is a real reported zero (a free model). The
+    /// two are different facts, so presence is kept instead of collapsing to
+    /// `0.0`; only inference, never accounting, may treat `None` as zero.
+    #[serde(default)]
+    pub cost: Option<f64>,
+}
+
+impl MessageUsage {
+    /// Provider prompt tokens: `input` plus both cache directions.
+    pub fn prompt_tokens(&self) -> u64 {
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+    }
+
+    pub fn total_tokens(&self) -> u64 {
+        self.prompt_tokens()
+            .saturating_add(self.output)
+            .saturating_add(self.reasoning)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Message {
     pub id: String,
@@ -178,6 +222,12 @@ pub struct Message {
     pub completed_at: Option<i64>,
     pub agent: Option<String>,
     pub model: Option<String>,
+    /// Assistant usage reported with the message. `None` on user rows, on
+    /// partial rows that have not reported tokens, and on replay without
+    /// accounting fields. Boxed so billing data does not grow every transcript
+    /// row (and every cloned event) by a fixed 72 bytes.
+    #[serde(default)]
+    pub usage: Option<Box<MessageUsage>>,
     pub parts: Vec<Part>,
     pub finish: Option<String>,
     pub error: Option<String>,
@@ -217,6 +267,7 @@ impl Message {
             completed_at: None,
             agent: None,
             model: None,
+            usage: None,
             parts: Vec::new(),
             finish: None,
             error: None,
@@ -246,6 +297,18 @@ impl Message {
             },
         });
         message
+    }
+
+    fn interrupt_open_tools(&mut self, at: i64) {
+        for part in &mut self.parts {
+            if let PartKind::Tool(tool) = &mut part.kind
+                && matches!(tool.status, ToolStatus::Running | ToolStatus::Streaming)
+            {
+                tool.status = ToolStatus::Failed;
+                tool.error = Some("Interrupted".into());
+                tool.finished_at = Some(at);
+            }
+        }
     }
 
     pub fn part(&self, id: &str) -> Option<&Part> {
@@ -382,13 +445,7 @@ impl Block {
 
 #[derive(Clone, Debug, Default)]
 struct PartBlocks {
-    ranges: Vec<Range<usize>>,
     blocks: Vec<Block>,
-    source_len: usize,
-    /// Only populated for a streaming part. It lets the next delta prove the
-    /// previous text is an unchanged prefix without storing a second copy of
-    /// completed transcript text.
-    source: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -628,14 +685,25 @@ impl Transcript {
                 }
                 let message = self.ensure_message(message_id, Role::Assistant, *at);
                 message.completed_at = Some(*at);
-                message.finish = Some("error".into());
-                message.error = Some(error.clone());
-                message.retain_failure_details();
-                message.retry = None;
+                // A user stop arrives as a failed step whose reason is an
+                // interruption. That is not an error to show in red; mark the
+                // message interrupted so its footer reads "Stopped".
+                let interrupted = error.to_ascii_lowercase().contains("interrupt");
+                if interrupted {
+                    message.interrupted = true;
+                    message.retry = None;
+                } else {
+                    message.finish = Some("error".into());
+                    message.error = Some(error.clone());
+                    message.retain_failure_details();
+                    message.retry = None;
+                }
                 self.finish_message_parts(message_id);
                 self.needs_assemble = true;
-                self.phase = SessionPhase::Error;
-                self.busy = false;
+                if !interrupted {
+                    self.phase = SessionPhase::Error;
+                    self.busy = false;
+                }
             }
             AgentEvent::TextDelta {
                 message_id,
@@ -948,21 +1016,33 @@ impl Transcript {
             }
             AgentEvent::Execution {
                 outcome,
-                message,
+                message: _,
                 at,
                 ..
             } => {
                 self.phase = match outcome {
                     ExecutionOutcome::Started => SessionPhase::Busy,
-                    ExecutionOutcome::Succeeded => SessionPhase::Idle,
-                    ExecutionOutcome::Failed | ExecutionOutcome::Interrupted => SessionPhase::Error,
+                    // A stop is a normal end of the turn, not an error state.
+                    ExecutionOutcome::Succeeded | ExecutionOutcome::Interrupted => {
+                        SessionPhase::Idle
+                    }
+                    ExecutionOutcome::Failed => SessionPhase::Error,
                 };
                 self.busy = self.phase.is_active();
+                if *outcome == ExecutionOutcome::Interrupted {
+                    for item in self.messages.iter_mut().rev().take_while(|m| m.role != Role::User) {
+                        if item.role == Role::Assistant && (item.completed_at.is_none()
+                            || item.parts.iter().any(|p| matches!(&p.kind, PartKind::Tool(t)
+                                if matches!(t.status, ToolStatus::Running | ToolStatus::Streaming))))
+                        {
+                            item.interrupted = true;
+                            item.interrupt_open_tools(*at);
+                            self.dirty_parts.extend(item.parts.iter().map(|p| p.id.clone()));
+                        }
+                    }
+                }
                 if !self.busy {
                     self.complete_latest_incomplete(*at, None);
-                }
-                if *outcome == ExecutionOutcome::Interrupted {
-                    self.push_notice(message.as_deref().unwrap_or("Interrupted"), *at, false);
                 }
             }
             AgentEvent::ExecutionSucceeded { at, .. } => {
@@ -1340,25 +1420,32 @@ impl Transcript {
             merge_message_history(&mut message, previous);
         }
         let new_part_ids: Vec<String> = message.parts.iter().map(|part| part.id.clone()).collect();
+        // A canonical user message that reconciles Vela's optimistic local row
+        // inherits that row's place in the conversation. Appending it would put
+        // the prompt behind the answer it produced: the assistant can start
+        // streaming before the canonical user message replays.
+        let mut reconciled_index = None;
         if message.role == Role::User && !message.id.starts_with("local:") {
             let text = message
                 .parts
                 .first()
                 .map(|part| part.kind.text().to_string());
             if let Some(text) = text {
-                let duplicates: Vec<String> = self
+                let duplicates: Vec<(usize, String)> = self
                     .messages
                     .iter()
-                    .filter(|existing| {
+                    .enumerate()
+                    .filter(|(_, existing)| {
                         existing.id.starts_with("local:")
                             && existing
                                 .parts
                                 .first()
                                 .is_some_and(|part| part.kind.text() == text)
                     })
-                    .map(|existing| existing.id.clone())
+                    .map(|(index, existing)| (index, existing.id.clone()))
                     .collect();
-                for id in duplicates {
+                reconciled_index = duplicates.iter().map(|(index, _)| *index).min();
+                for (_, id) in duplicates {
                     self.remove_message(&id);
                 }
             }
@@ -1368,6 +1455,15 @@ impl Transcript {
             for part in old.parts {
                 self.part_blocks.remove(&part.id);
                 self.dirty_parts.remove(&part.id);
+            }
+        } else if let Some(index) = reconciled_index {
+            // Remove_message already compacted the array; the slot that held
+            // the optimistic row is where the canonical prompt belongs.
+            let index = index.min(self.messages.len());
+            self.messages.insert(index, message);
+            self.index.clear();
+            for (position, existing) in self.messages.iter().enumerate() {
+                self.index.insert(existing.id.clone(), position);
             }
         } else {
             self.index.insert(message.id.clone(), self.messages.len());
@@ -1668,10 +1764,7 @@ impl Transcript {
                         interrupted: false,
                     };
                     return PartBlocks {
-                        ranges: std::iter::once(0..text.len()).collect(),
                         blocks: vec![block],
-                        source_len: text.len(),
-                        source: String::new(),
                     };
                 }
                 if message.role == Role::Compaction {
@@ -1703,10 +1796,7 @@ impl Transcript {
                         interrupted: false,
                     };
                     return PartBlocks {
-                        ranges: std::iter::once(0..text.len()).collect(),
                         blocks: vec![block],
-                        source_len: text.len(),
-                        source: String::new(),
                     };
                 }
                 if message.role == Role::Skill {
@@ -1732,10 +1822,7 @@ impl Transcript {
                         interrupted: false,
                     };
                     return PartBlocks {
-                        ranges: std::iter::once(0..text.len()).collect(),
                         blocks: vec![block],
-                        source_len: text.len(),
-                        source: String::new(),
                     };
                 }
                 let kind = if message.role == Role::System {
@@ -1746,7 +1833,7 @@ impl Transcript {
                 build_text_blocks(message, part, text, *streaming, kind, existing)
             }
             PartKind::Reasoning { text, streaming } => {
-                let blocks = if text.trim().is_empty() {
+                let blocks = if !streaming && text.trim().is_empty() {
                     Vec::new()
                 } else {
                     vec![Block {
@@ -1771,12 +1858,7 @@ impl Transcript {
                         interrupted: false,
                     }]
                 };
-                PartBlocks {
-                    ranges: Vec::new(),
-                    blocks,
-                    source_len: text.len(),
-                    source: String::new(),
-                }
+                PartBlocks { blocks }
             }
             PartKind::Tool(tool) => {
                 let kind = match message.role {
@@ -1825,12 +1907,7 @@ impl Transcript {
                     sub_calls: tool.sub_calls.clone(),
                     attachments: Vec::new(),
                 }];
-                PartBlocks {
-                    ranges: Vec::new(),
-                    blocks,
-                    source_len: 0,
-                    source: String::new(),
-                }
+                PartBlocks { blocks }
             }
         }
     }
@@ -1844,88 +1921,26 @@ fn build_text_blocks(
     kind: BlockKind,
     existing: Option<&PartBlocks>,
 ) -> PartBlocks {
-    let mut reuse = 0usize;
-    if let Some(existing) = existing {
-        let candidates = existing.ranges.len().saturating_sub(1);
-        if existing.source_len <= text.len() {
-            for (ix, range) in existing.ranges.iter().take(candidates).enumerate() {
-                if range.end <= text.len()
-                    && existing
-                        .blocks
-                        .get(ix)
-                        .is_some_and(|block| &text[range.clone()] == block.text.as_ref())
-                {
-                    reuse += 1;
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-
-    // Streaming fast path: an append that cannot introduce a new top-level
-    // boundary extends the last block in place. This keeps per-delta cost
-    // proportional to the appended text plus one block copy, not a rescan of
-    // the whole response.
-    if streaming
-        && let Some(cache) = existing
-        && !cache.source.is_empty()
-        && text.len() >= cache.source.len()
-        && text.starts_with(cache.source.as_str())
-        && !cache.blocks.is_empty()
-    {
-        let suffix = &text[cache.source.len()..];
-        let structural = suffix.contains("\n\n")
-            || suffix.contains("```")
-            || suffix.contains("~~~")
-            || suffix.lines().any(|line| {
-                let line = line.trim_start();
-                let hashes = line.chars().take_while(|c| *c == '#').count();
-                (1..=6).contains(&hashes)
-                    && line.chars().nth(hashes).is_some_and(char::is_whitespace)
-            });
-        if !structural {
-            let mut ranges = cache.ranges.clone();
-            let mut blocks = cache.blocks.clone();
-            if let (Some(range), Some(block)) = (ranges.last_mut(), blocks.last_mut()) {
-                *range = range.start..text.len();
-                block.text = Arc::from(&text[range.clone()]);
-            }
-            return PartBlocks {
-                ranges,
-                blocks,
-                source_len: text.len(),
-                source: text.to_string(),
-            };
-        }
-    }
-
-    let parse_from = if reuse > 0 {
-        existing
-            .and_then(|cache| cache.ranges.get(reuse).map(|range| range.start))
-            .unwrap_or(0)
-    } else {
-        0
-    };
-
-    let mut ranges = if let Some(existing) = existing {
-        existing.ranges[..reuse].to_vec()
-    } else {
-        Vec::new()
-    };
-    for range in markdown::split_ranges(&text[parse_from..]) {
-        ranges.push((range.start + parse_from)..(range.end + parse_from));
-    }
-
+    // A later delimiter can reinterpret earlier lines (tables, lists and
+    // reference definitions). Derive boundaries from this part's entire
+    // current source at each publication, regardless of how it was chunked.
+    let ranges = markdown::split_ranges(text);
     let mut blocks = Vec::with_capacity(ranges.len());
-    if reuse > 0
-        && let Some(existing) = existing
-    {
-        blocks.extend(existing.blocks[..reuse].iter().cloned());
-    }
-    for (ix, range) in ranges.iter().enumerate().skip(reuse) {
-        let value = &text[range.clone()];
+    for (ix, range) in ranges.into_iter().enumerate() {
+        let value = &text[range];
         if value.trim().is_empty() {
+            continue;
+        }
+        if let Some(previous) = existing.and_then(|cache| cache.blocks.get(ix))
+            && previous.kind == kind
+            && previous.text.as_ref() == value
+        {
+            // Native layout keys include the immutable payload allocations.
+            // Preserve those allocations when only another range changed.
+            let mut block = previous.clone();
+            block.streaming = streaming;
+            block.created_at = message.created_at;
+            blocks.push(block);
             continue;
         }
         blocks.push(Block {
@@ -1951,16 +1966,7 @@ fn build_text_blocks(
         });
     }
 
-    PartBlocks {
-        ranges,
-        blocks,
-        source_len: text.len(),
-        source: if streaming {
-            text.to_string()
-        } else {
-            String::new()
-        },
-    }
+    PartBlocks { blocks }
 }
 
 /// Convert one live OpenCode part snapshot into the domain part model.
@@ -2044,6 +2050,38 @@ fn presentation_model_id(value: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Read the accounting block an assistant message carries. Returns `None` when
+/// the runtime did not report tokens (partial/streaming rows, user rows, or
+/// older payloads) so the ledger never invents a zero-cost message. Within a
+/// present block, `cost` keeps its own presence: absent is `None`, `0.0` is a
+/// reported free call.
+fn message_usage_from_json(value: &Value) -> Option<MessageUsage> {
+    fn count(value: Option<&Value>) -> Option<u64> {
+        value.and_then(Value::as_u64)
+    }
+    let tokens = value.get("tokens").filter(|tokens| tokens.is_object())?;
+    let cache = tokens.get("cache");
+    let pick = |primary: Option<&Value>, fallback_key: &str| {
+        count(primary).or_else(|| count(tokens.get(fallback_key)))
+    };
+    Some(MessageUsage {
+        provider: value
+            .pointer("/model/providerID")
+            .and_then(Value::as_str)
+            .filter(|provider| !provider.is_empty())
+            .map(str::to_string),
+        input: count(tokens.get("input")).unwrap_or(0),
+        output: count(tokens.get("output")).unwrap_or(0),
+        reasoning: count(tokens.get("reasoning")).unwrap_or(0),
+        cache_read: pick(cache.and_then(|cache| cache.get("read")), "cacheRead").unwrap_or(0),
+        cache_write: pick(cache.and_then(|cache| cache.get("write")), "cacheWrite").unwrap_or(0),
+        // Presence is the half of this field that matters: a genuinely free
+        // model reports `cost: 0.0`, while an older or partial payload omits
+        // the field. Only the former is a measurement.
+        cost: value.get("cost").and_then(Value::as_f64),
+    })
+}
+
 /// Convert a persisted OpenCode message into the domain model.
 pub fn message_from_json(raw: &Value) -> Option<Message> {
     let value = raw.get("info").unwrap_or(raw);
@@ -2116,6 +2154,7 @@ pub fn message_from_json(raw: &Value) -> Option<Message> {
                 .and_then(Value::as_str)
                 .map(str::to_string);
             message.model = presentation_model_id(value);
+            message.usage = message_usage_from_json(value).map(Box::new);
             message.completed_at = value.pointer("/time/completed").and_then(Value::as_i64);
             message.finish = value
                 .get("finish")
@@ -2235,6 +2274,9 @@ pub fn message_from_json(raw: &Value) -> Option<Message> {
                         kind: part_kind,
                     });
                 }
+            }
+            if message.interrupted {
+                message.interrupt_open_tools(message.completed_at.unwrap_or(created));
             }
             Some(message)
         }
@@ -2865,7 +2907,8 @@ mod tests {
         assert_eq!(transcript.phase, SessionPhase::Busy);
         assert!(transcript.busy);
         assert!(transcript.apply(&event("session.execution.interrupted")));
-        assert_eq!(transcript.phase, SessionPhase::Error);
+        // A stop ends the turn normally; it is not an error state.
+        assert_eq!(transcript.phase, SessionPhase::Idle);
         assert!(!transcript.busy);
         transcript.apply(&event("session.execution.started"));
         transcript.apply(&event("session.execution.succeeded"));
@@ -3333,6 +3376,29 @@ mod tests {
     }
 
     #[test]
+    fn streamed_markdown_boundaries_match_full_source_at_every_character() {
+        let mut transcript = Transcript::new();
+        let source = "Opening 🌿\n\n- [mint](https://example.test)\n- basil\n\n```rust\nlet a = 1;\n```\n\nA | B\n--|--\n1 | 2\n";
+        let mut prefix = String::new();
+        for (index, ch) in source.chars().enumerate() {
+            prefix.push(ch);
+            transcript.apply(&AgentEvent::TextDelta {
+                session_id: event_session().into(),
+                message_id: "m1".into(),
+                part_id: "p1".into(),
+                ordinal: 0,
+                delta: ch.to_string(),
+                at: index as i64,
+            });
+            let rows: Vec<_> = transcript.blocks().iter()
+                .filter(|row| row.kind == BlockKind::Assistant)
+                .map(|row| row.text.as_ref())
+                .collect();
+            assert_eq!(rows, markdown::split_blocks(&prefix), "prefix {prefix:?}");
+        }
+    }
+
+    #[test]
     fn streams_text_without_rebuilding_completed_blocks() {
         let mut transcript = Transcript::new();
         transcript.apply(&AgentEvent::StepStarted {
@@ -3435,13 +3501,13 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_execution_retains_partial_answer_and_adds_informational_notice() {
-        for (error, expected) in [
-            (Value::Null, "Interrupted"),
-            (
-                serde_json::json!({"code":"fixture.cancel", "message":"Stopped"}),
-                "[FIXTURE.CANCEL] Stopped",
-            ),
+    fn interrupted_execution_keeps_the_partial_answer_without_an_error_notice() {
+        // A user stop is a normal end of turn: the partial answer stays, the
+        // turn returns to idle, and nothing is rendered as a failure. The
+        // message's own footer is what says "Stopped".
+        for error in [
+            Value::Null,
+            serde_json::json!({"code":"fixture.cancel", "message":"Stopped"}),
         ] {
             let mut transcript = Transcript::new();
             transcript.hydrate(vec![Message::text(
@@ -3458,18 +3524,50 @@ mod tests {
                 .unwrap(),
             );
             assert!(!transcript.busy);
+            assert_eq!(transcript.phase, SessionPhase::Idle);
             assert_eq!(
                 transcript.message("a").unwrap().parts[0].kind.text(),
                 "Partial answer"
             );
-            let notice = transcript.messages().last().unwrap();
-            assert_eq!(notice.role, Role::System);
-            assert_eq!(notice.parts[0].kind.text(), expected);
             assert!(
-                notice.error.is_none(),
-                "interruption has informational tone"
+                transcript
+                    .messages()
+                    .iter()
+                    .all(|message| message.role != Role::System),
+                "an interruption must not add a system notice"
+            );
+            assert!(
+                transcript.message("a").unwrap().error.is_none(),
+                "an interruption is not an error"
             );
         }
+    }
+
+    #[test]
+    fn a_step_failure_reported_as_an_interruption_is_not_rendered_as_an_error() {
+        let mut transcript = Transcript::new();
+        transcript.apply(
+            &crate::event::parse_event(&serde_json::json!({
+                "type":"session.step.failed", "created":2,
+                "data":{
+                    "sessionID":"s",
+                    "assistantMessageID":"a",
+                    "error":{"code":"cancel", "message":"Step interrupted"}
+                }
+            }))
+            .unwrap(),
+        );
+        let message = transcript.message("a").expect("step message");
+        assert!(message.interrupted, "the stop is recorded on the message");
+        assert!(
+            message.error.is_none(),
+            "an interruption must not paint a red step-failed line"
+        );
+        assert_ne!(
+            transcript.phase,
+            SessionPhase::Error,
+            "a stop is not an error state"
+        );
     }
 
     #[test]
@@ -4132,6 +4230,54 @@ mod tests {
     }
 
     #[test]
+    fn canonical_replay_of_an_optimistic_prompt_keeps_its_turn_position() {
+        let mut transcript = Transcript::new();
+        transcript.upsert_local_user(
+            "local:1".into(),
+            "Pull all the colors".into(),
+            1,
+            Vec::new(),
+        );
+        // The answer can start streaming before the canonical user message is
+        // replayed; the prompt still belongs in front of it.
+        transcript.apply(&AgentEvent::StepStarted {
+            session_id: event_session().into(),
+            message_id: "a".into(),
+            agent: None,
+            model: None,
+            at: 2,
+        });
+        transcript.apply(&AgentEvent::TextDelta {
+            session_id: event_session().into(),
+            message_id: "a".into(),
+            part_id: "p1".into(),
+            ordinal: 0,
+            delta: "Reading the stylesheet.".into(),
+            at: 3,
+        });
+        transcript.apply(&AgentEvent::MessageUpsert {
+            session_id: event_session().into(),
+            message: Message::text("u1", Role::User, 1, "Pull all the colors"),
+        });
+        let kinds = transcript
+            .blocks()
+            .iter()
+            .map(|block| (block.kind, block.text.to_string()))
+            .collect::<Vec<_>>();
+        let user = kinds.iter().position(|(kind, _)| *kind == BlockKind::User);
+        let assistant = kinds.iter().position(|(kind, _)| *kind == BlockKind::Assistant);
+        assert!(user.is_some(), "the prompt block disappeared: {kinds:?}");
+        assert!(
+            user < assistant,
+            "the reconciled prompt must stay ahead of its answer: {kinds:?}"
+        );
+        assert!(
+            kinds.iter().filter(|(kind, _)| *kind == BlockKind::User).count() == 1,
+            "the optimistic row is reconciled, not duplicated: {kinds:?}"
+        );
+    }
+
+    #[test]
     fn local_user_prompt_attachments_survive_block_assembly() {
         let mut transcript = Transcript::new();
         let revision = transcript.revision();
@@ -4215,6 +4361,87 @@ mod tests {
             transcript.message("a1").unwrap().agent.as_deref(),
             Some("build")
         );
+    }
+
+    #[test]
+    fn assistant_json_usage_survives_parsing() {
+        let message = message_from_json(&serde_json::json!({
+            "id": "msg_1",
+            "role": "assistant",
+            "agent": "build",
+            "model": { "id": "claude", "providerID": "anthropic" },
+            "time": { "created": 10, "completed": 20 },
+            "cost": 0.0123,
+            "tokens": {
+                "input": 100,
+                "output": 20,
+                "reasoning": 10,
+                "cache": { "read": 900, "write": 50 }
+            },
+            "finish": "stop",
+            "parts": []
+        }))
+        .unwrap();
+        let usage = message.usage.expect("assistant usage");
+        assert_eq!(usage.provider.as_deref(), Some("anthropic"));
+        assert_eq!(usage.input, 100);
+        assert_eq!(usage.cache_read, 900);
+        assert_eq!(usage.cache_write, 50);
+        assert_eq!(usage.output, 20);
+        assert_eq!(usage.reasoning, 10);
+        assert_eq!(usage.cost, Some(0.0123));
+        assert_eq!(usage.prompt_tokens(), 1_050);
+        assert_eq!(usage.total_tokens(), 1_080);
+        assert_eq!(message.model.as_deref(), Some("claude"));
+    }
+
+    #[test]
+    fn assistant_usage_keeps_cost_presence_separate_from_zero() {
+        let base = serde_json::json!({
+            "id": "msg_1",
+            "role": "assistant",
+            "time": { "created": 10 },
+            "tokens": { "input": 1, "output": 1, "reasoning": 0 },
+            "parts": []
+        });
+        let absent = message_from_json(&base).unwrap();
+        assert_eq!(
+            absent.usage.expect("assistant usage").cost,
+            None,
+            "a payload without cost is unreported, not a free call"
+        );
+
+        let mut zero = base.clone();
+        zero["cost"] = serde_json::json!(0.0);
+        assert_eq!(
+            message_from_json(&zero).unwrap().usage.unwrap().cost,
+            Some(0.0),
+            "cost: 0.0 is a reported zero"
+        );
+
+        let mut null = base;
+        null["cost"] = serde_json::Value::Null;
+        assert_eq!(
+            message_from_json(&null).unwrap().usage.unwrap().cost,
+            None,
+            "an explicit null is unreported"
+        );
+    }
+
+    #[test]
+    fn messages_without_tokens_report_no_usage() {
+        let user = message_from_json(&serde_json::json!({
+            "id": "msg_u", "role": "user", "time": { "created": 1 }, "text": "hi"
+        }))
+        .unwrap();
+        assert!(user.usage.is_none());
+        // A streaming assistant row that has not reported tokens yet carries no
+        // usage, so the ledger cannot record an invented zero row.
+        let partial = message_from_json(&serde_json::json!({
+            "id": "msg_a", "role": "assistant", "time": { "created": 2 }
+        }))
+        .unwrap();
+        assert!(partial.usage.is_none());
     }
 }
 

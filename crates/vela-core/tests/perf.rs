@@ -91,6 +91,7 @@ fn summary(index: usize) -> SessionSummary {
         updated_at: index as i64,
         parent_id: None,
         agent: Some("build".into()),
+        runtime: vela_core::runtime::RuntimeId::OpenCode,
     }
 }
 

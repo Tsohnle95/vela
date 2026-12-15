@@ -4,8 +4,6 @@
 //! full-width second row, and four use a 2x2 grid. Percent cells keep the
 //! layout deterministic and testable; dividers adjust the shared X/Y weights.
 
-use vela_core::document::DocumentKey;
-
 pub(super) const MAX_EDITOR_GROUPS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,40 +90,27 @@ pub(super) fn group_cells(count: usize, split_x: f32, split_y: f32) -> Vec<Group
     }
 }
 
-/// The next open tab after the active one that no editor group displays yet.
-/// Returns `None` when every tab is already visible, so a new group starts
-/// empty rather than duplicating a document.
-pub(super) fn next_group_document(
-    active: Option<&DocumentKey>,
-    tabs: &[DocumentKey],
-    assigned: &[DocumentKey],
-) -> Option<DocumentKey> {
-    let count = tabs.len();
-    if count == 0 {
+/// How long a group's focus flash stays at full strength before fading.
+pub(super) const FOCUS_FLASH_HOLD: std::time::Duration = std::time::Duration::from_millis(1000);
+/// The fade tail after the hold. The tint is gone after this window.
+pub(super) const FOCUS_FLASH_FADE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Opacity of the transient "this group gained focus" header tint. `None` once
+/// the flash is over, so the caller can stop rendering and cancel its timer.
+pub(super) fn focus_flash_opacity(elapsed: std::time::Duration) -> Option<f32> {
+    if elapsed >= FOCUS_FLASH_HOLD + FOCUS_FLASH_FADE {
         return None;
     }
-    let active_index = active.and_then(|active| tabs.iter().position(|key| key == active));
-    for offset in 0..count {
-        let index = match active_index {
-            Some(active) => (active + 1 + offset) % count,
-            None => offset,
-        };
-        let key = &tabs[index];
-        if Some(key) == active || assigned.iter().any(|assigned| assigned == key) {
-            continue;
-        }
-        return Some(key.clone());
+    if elapsed <= FOCUS_FLASH_HOLD {
+        return Some(1.);
     }
-    None
+    let faded = (elapsed - FOCUS_FLASH_HOLD).as_secs_f32() / FOCUS_FLASH_FADE.as_secs_f32();
+    Some((1. - faded).clamp(0., 1.))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn key(name: &str) -> DocumentKey {
-        DocumentKey::new("/workspace".into(), name.into())
-    }
 
     #[test]
     fn grid_geometry_matches_the_reference_shapes() {
@@ -154,33 +139,17 @@ mod tests {
     }
 
     #[test]
-    fn next_group_targets_the_following_unassigned_tab_and_wraps() {
-        let (a, b, c) = (key("a.rs"), key("b.rs"), key("c.rs"));
-        let tabs = vec![a.clone(), b.clone(), c.clone()];
-        assert_eq!(next_group_document(Some(&a), &tabs, &[]), Some(b.clone()));
+    fn focus_flash_holds_then_fades_then_disappears() {
+        use std::time::Duration;
+        assert_eq!(focus_flash_opacity(Duration::ZERO), Some(1.));
+        assert_eq!(focus_flash_opacity(FOCUS_FLASH_HOLD), Some(1.));
+        let midpoint = FOCUS_FLASH_HOLD + FOCUS_FLASH_FADE / 2;
+        let opacity = focus_flash_opacity(midpoint).expect("still fading");
+        assert!((opacity - 0.5).abs() < 1e-3);
+        assert_eq!(focus_flash_opacity(FOCUS_FLASH_HOLD + FOCUS_FLASH_FADE), None);
         assert_eq!(
-            next_group_document(Some(&a), &tabs, std::slice::from_ref(&b)),
-            Some(c.clone())
-        );
-        assert_eq!(
-            next_group_document(Some(&a), &tabs, &[b.clone(), c.clone()]),
-            None,
-            "every tab is already visible"
-        );
-        assert_eq!(
-            next_group_document(Some(&c), &tabs, &[]),
-            Some(a),
-            "targeting wraps after the final tab"
-        );
-        assert_eq!(
-            next_group_document(None, std::slice::from_ref(&b), &[]),
-            Some(b.clone()),
-            "without an active tab the first unassigned tab wins"
-        );
-        assert_eq!(
-            next_group_document(Some(&b), std::slice::from_ref(&b), &[]),
+            focus_flash_opacity(FOCUS_FLASH_HOLD + FOCUS_FLASH_FADE * 2),
             None
         );
-        assert_eq!(next_group_document(None, &[], &[]), None);
     }
 }

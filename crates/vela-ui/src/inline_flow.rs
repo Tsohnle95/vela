@@ -53,6 +53,7 @@ pub(super) struct InlineFlow {
     code_background: Rgba,
     selection: Option<SelectionBinding>,
     stream_fade: Option<bool>,
+    previous_text: Option<SharedString>,
 }
 impl InlineFlow {
     pub fn new(
@@ -73,6 +74,7 @@ impl InlineFlow {
             code_background,
             selection,
             stream_fade: None,
+            previous_text: None,
         }
     }
 
@@ -178,6 +180,8 @@ fn paint_selection(
         ));
     }
 }
+const CODE_PAD: Pixels = px(5.);
+
 #[derive(Clone)]
 struct Piece {
     // GPUI's shaped line embeds a large decoration buffer. Layout positions
@@ -192,6 +196,14 @@ struct Piece {
 impl Piece {
     fn width(&self) -> Pixels {
         self.left + self.line.width() + self.right
+    }
+
+    fn space(&self) -> bool {
+        self.line.text.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\r'))
+    }
+
+    fn edge_pad(&self) -> Pixels {
+        if self.code.is_some() { CODE_PAD } else { px(0.) }
     }
 }
 #[derive(Clone)]
@@ -218,10 +230,13 @@ struct LinkState {
     down: Rc<Cell<Option<usize>>>,
 }
 
-const FADE_STEP: Duration = Duration::from_millis(11);
-const FADE_STEPS: usize = 9;
-const FADE_DURATION: Duration = Duration::from_millis(110);
-const FADE_INITIAL_OPACITY: f32 = 0.20;
+// In the desktop recording short spans brighten together over ~16 frames
+// at 120 Hz. Only split unusually large publications, never queue ordinary
+// token deltas behind earlier animation frames.
+const FADE_DURATION: Duration = Duration::from_millis(133);
+const BURST_STEP: Duration = Duration::from_millis(40);
+const BURST_STEPS: usize = 3;
+const SPAN_CHARS: usize = 20;
 
 #[derive(Default)]
 struct StreamFade {
@@ -237,35 +252,27 @@ impl StreamFade {
             return;
         }
         let Some(tail) = source.strip_prefix(self.source.as_ref()) else {
-            // Markdown may reinterpret a delimiter and replace this flow.
-            // Keep the replacement opaque rather than replaying old words.
+            // A corrected snapshot or Markdown reinterpretation is authoritative.
             self.starts.clear();
             self.source = source.clone();
             return;
         };
         let offset = self.source.len();
-        let latest = now + FADE_STEP * FADE_STEPS as u32;
-        let start = self.starts.last().map_or(now, |&(_, at)| {
-            (at + FADE_STEP).clamp(now, latest)
-        });
+        let start = self.starts.last().map_or(now, |&(_, at)| at.max(now));
         self.starts.push((offset, start));
-        let breaks = unicode_linebreak::linebreaks(tail)
-            .filter(|&(index, _)| index < tail.len())
-            .take(FADE_STEPS + 1)
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        let count = breaks.len().min(FADE_STEPS);
-        if count > 0 {
-            let interval = FADE_STEP.min((latest - start) / count as u32);
-            for slot in 1..=count {
-                // For a burst larger than our frame budget, spread groups
-                // across the entire suffix instead of releasing its tail together.
-                let index = if breaks.len() > FADE_STEPS {
-                    tail.floor_char_boundary(tail.len() * slot / (count + 1))
-                } else {
-                    breaks[slot - 1]
-                };
-                self.starts.push((offset + index, start + interval * slot as u32));
+        // Bound both work and latency even if a provider publishes a whole
+        // paragraph at once. Keep each grapheme cluster on one clock.
+        let steps = tail.graphemes(true).take(SPAN_CHARS * BURST_STEPS + 1)
+            .count().saturating_sub(1) / SPAN_CHARS;
+        if steps > 0 {
+            let latest = now + BURST_STEP * BURST_STEPS as u32;
+            let interval = BURST_STEP.min((latest - start) / steps as u32);
+            let mut breaks = tail.grapheme_indices(true);
+            for slot in 1..=steps {
+                let target = tail.len() * slot / (steps + 1);
+                if let Some((index, _)) = breaks.find(|&(i, _)| i >= target) {
+                    self.starts.push((offset + index, start + interval * slot as u32));
+                }
             }
         }
         self.source = source.clone();
@@ -276,31 +283,48 @@ impl StreamFade {
         let Some(&(_, start)) = index.checked_sub(1).and_then(|i| self.starts.get(i)) else {
             return 1.;
         };
-        let t = (now.saturating_duration_since(start).as_secs_f32()
-            / FADE_DURATION.as_secs_f32()).min(1.);
-        FADE_INITIAL_OPACITY + (1. - FADE_INITIAL_OPACITY) * t * (2. - t)
+        (now.saturating_duration_since(start).as_secs_f32() / FADE_DURATION.as_secs_f32()).min(1.)
+    }
+
+    fn affects(&self, piece: &Piece) -> bool {
+        self.starts.first().is_some_and(|&(start, _)| piece.range.end > start)
     }
 }
 
 #[test]
-fn streamed_words_keep_their_arrival_time_and_bursts_catch_up() {
+fn streamed_spans_fade_together_and_keep_partial_word_arrivals() {
+    let now = Instant::now();
+    let mut fade = StreamFade::default();
+    fade.update(&"The first vis".into(), now);
+    let later = now + Duration::from_millis(67);
+    fade.update(&"The first visual".into(), later);
+    assert!((fade.opacity(0, later) - 0.5).abs() < 0.01);
+    assert_eq!(fade.opacity(0, later), fade.opacity(12, later));
+    assert_eq!(fade.opacity(13, later), 0.);
+    fade.update(&"The first visual".into(), now + FADE_DURATION);
+    assert_eq!(fade.opacity(0, now + FADE_DURATION), 1.);
+    assert!(fade.opacity(13, now + FADE_DURATION) < 1.);
+    fade.update(&"Corrected".into(), now + FADE_DURATION);
+    assert!(fade.starts.is_empty());
+}
+
+#[test]
+fn large_unicode_bursts_catch_up_without_replaying_the_prefix() {
     let now = Instant::now();
     let mut fade = StreamFade::default();
     fade.update(&"Already visible ".into(), now);
     let later = now + Duration::from_secs(1);
-    let text: SharedString = format!("Already visible {}", "new word ".repeat(200)).into();
+    let text: SharedString = format!("Already visible {}", "👩🏽‍💻e\u{301} ".repeat(200)).into();
     fade.update(&text, later);
     assert_eq!(fade.opacity(0, later), 1.);
-    assert_eq!(fade.opacity(16, later), FADE_INITIAL_OPACITY);
-    let halfway = later + FADE_STEP * 2;
-    assert!(fade.opacity(16, halfway) > FADE_INITIAL_OPACITY);
-    assert_eq!(fade.opacity(text.len() - 1, halfway), FADE_INITIAL_OPACITY);
-    let approaching_end = later + FADE_STEP * 8;
-    assert!(fade.opacity(text.len() / 2, approaching_end) > FADE_INITIAL_OPACITY);
-    assert_eq!(fade.opacity(text.len() - 1, approaching_end), FADE_INITIAL_OPACITY);
-    fade.update(&text, halfway);
-    assert!(fade.opacity(16, halfway) > FADE_INITIAL_OPACITY);
-    let settled = later + FADE_STEP * FADE_STEPS as u32 + FADE_DURATION;
+    assert_eq!(fade.starts.len(), BURST_STEPS + 1);
+    for &(at, _) in &fade.starts {
+        assert!(text.grapheme_indices(true).any(|(i, _)| i == at));
+    }
+    let halfway = later + BURST_STEP * 2;
+    assert!(fade.opacity(16, halfway) > 0.);
+    assert_eq!(fade.opacity(text.len() - 1, halfway), 0.);
+    let settled = later + BURST_STEP * BURST_STEPS as u32 + FADE_DURATION;
     fade.update(&text, settled);
     assert!(fade.starts.is_empty());
     assert_eq!(fade.opacity(text.len() - 1, settled), 1.);
@@ -362,16 +386,16 @@ fn pieces(
             run: Rc::new(run),
             range: start..end,
             code,
-            left: px(if code.is_some_and(|index| codes[index].start == start) {
-                5.
+            left: if code.is_some_and(|index| codes[index].start == start) {
+                CODE_PAD
             } else {
-                0.
-            }),
-            right: px(if code.is_some_and(|index| codes[index].end == end) {
-                5.
+                px(0.)
+            },
+            right: if code.is_some_and(|index| codes[index].end == end) {
+                CODE_PAD
             } else {
-                0.
-            }),
+                px(0.)
+            },
         });
     }
     result
@@ -401,6 +425,18 @@ fn shared_style_prefix(runs: &[TextRun], previous: &[TextRun]) -> usize {
     bytes
 }
 
+/// Growing a code span can move its trailing padding. All complete atoms
+/// strictly before that edge still have identical metrics and code indices.
+fn shared_code_prefix(current: &[Range<usize>], previous: &[Range<usize>]) -> usize {
+    let common = current.iter().zip(previous).take_while(|(a, b)| a == b).count();
+    match (current.get(common), previous.get(common)) {
+        (Some(a), Some(b)) if a.start == b.start => a.end.min(b.end).saturating_sub(1),
+        (Some(a), Some(b)) => a.start.min(b.start),
+        (Some(a), None) | (None, Some(a)) => a.start,
+        (None, None) => usize::MAX,
+    }
+}
+
 fn atoms(
     text: &str,
     runs: &[TextRun],
@@ -414,9 +450,11 @@ fn atoms(
     // arrives. Reuse shapes only for identical styled bytes with the same
     // actual break range, after running the line breaker on the new source.
     let previous = previous.filter(|prior| {
-        prior.font_size == font_size && text.starts_with(prior.text.as_ref()) && prior.code == codes
+        prior.font_size == font_size && text.starts_with(prior.text.as_ref())
     });
-    let shared = previous.map_or(0, |prior| shared_style_prefix(runs, &prior.runs));
+    let shared = previous.map_or(0, |prior| {
+        shared_style_prefix(runs, &prior.runs).min(shared_code_prefix(codes, &prior.code))
+    });
     let mut start = 0;
     unicode_linebreak::linebreaks(text)
         .enumerate()
@@ -561,6 +599,122 @@ fn intrinsic_width(input: &FlowInput) -> Pixels {
     }
     maximum.max(ink_end)
 }
+// Prefer whitespace over the Unicode break opportunities within a path or
+// identifier. If the token is wider than the column, keep those opportunities.
+fn same_code_token(left: &Atom, right: &Atom) -> bool {
+    let (Some(a), Some(b)) = (left.pieces.last(), right.pieces.first()) else {
+        return false;
+    };
+    !left.newline && a.code.is_some() && a.code == b.code && !a.space()
+}
+
+// Measure to the last visible character. A code span gets padding at both
+// edges of each visual line, including lines that end midway through the span.
+fn word_width(atoms: &[Atom], at_start: bool) -> Pixels {
+    let mut advance = px(0.);
+    let mut end = px(0.);
+    for piece in atoms.iter().flat_map(|atom| atom.pieces.iter()) {
+        if at_start && advance == px(0.) {
+            advance += piece.edge_pad() - piece.left;
+        }
+        advance += piece.width();
+        if !piece.space() {
+            end = advance + piece.edge_pad() - piece.right;
+        }
+    }
+    end
+}
+
+/// A single font-size measurement would miss both the smaller code font
+/// and the padding on either side of each wrapped fragment.
+pub(super) fn code_cell_widths(
+    text: SharedString,
+    runs: &[TextRun],
+    code: &[Range<usize>],
+    font_size: Pixels,
+    window: &Window,
+) -> (f32, f32) {
+    let input = FlowInput::refresh(&text, runs, code, (font_size, px(0.), px(0.)), window, None);
+    let minimum = input.atoms.iter()
+        .map(|atom| word_width(std::slice::from_ref(atom), true))
+        .fold(px(0.), Pixels::max);
+    (minimum.into(), intrinsic_width(&input).into())
+}
+
+// Walk the existing glyph advances once. Reshape at visual line boundaries,
+// not once per character of a long path, URL or generated identifier.
+fn split_oversized(input: &FlowInput, piece: &Piece, width: Pixels, window: &Window) -> Vec<Piece> {
+    let available = (width - piece.edge_pad() * 2.).max(px(1.));
+    if piece.line.width() <= available {
+        return vec![piece.clone()];
+    }
+    let mut output = Vec::new();
+    let mut emit = |start, end| {
+        output.extend(pieces(
+            &input.text, &input.runs, &input.run_ends, &input.code,
+            piece.range.start + start..piece.range.start + end, input.font_size, window,
+        ));
+    };
+    let mut glyphs = piece.line.runs.iter().flat_map(|run| &run.glyphs).peekable();
+    let mut start = 0;
+    let mut left = px(0.);
+    let mut previous = px(0.);
+    for (index, cluster) in piece.line.text.grapheme_indices(true) {
+        let end = index + cluster.len();
+        while glyphs.peek().is_some_and(|glyph| glyph.index < end) {
+            glyphs.next();
+        }
+        let right = glyphs.peek().map_or(piece.line.width(), |glyph| glyph.position.x);
+        if index > start && right - left > available {
+            emit(start, index);
+            start = index;
+            left = previous;
+        }
+        previous = right;
+    }
+    emit(start, piece.range.len());
+    output
+}
+
+#[derive(Default)]
+struct LineCursor {
+    x: Pixels,
+    row: usize,
+    maximum: Pixels,
+}
+
+impl LineCursor {
+    fn newline(&mut self, layout: &mut FlowLayout) {
+        // Discard the soft break space before closing a code background.
+        // Keep the source ranges intact for selection and clipboard copy.
+        while layout.placed.last().is_some_and(|p| p.row == self.row && p.piece.space()) {
+            layout.placed.pop();
+        }
+        if let Some(last) = layout.placed.last_mut().filter(|p| p.row == self.row) {
+            last.piece.right = last.piece.edge_pad();
+            self.maximum = self.maximum.max(last.position.x + last.piece.width());
+        }
+        self.row += 1;
+        self.x = px(0.);
+    }
+
+    fn place(&mut self, layout: &mut FlowLayout, mut piece: Piece, width: Pixels) {
+        let overflows = self.x + piece.left + piece.line.width() + piece.edge_pad() > width;
+        if piece.space() && (self.x == px(0.) || overflows) {
+            return;
+        }
+        if self.x > px(0.) && overflows {
+            self.newline(layout);
+        }
+        if self.x == px(0.) {
+            piece.left = piece.edge_pad();
+        }
+        let position = point(self.x, layout.line_height * self.row as f32);
+        self.x += piece.width();
+        layout.placed.push(Placed { piece, position, row: self.row });
+    }
+}
+
 fn arrange(input: &FlowInput, width: Pixels, window: &Window) -> FlowLayout {
     let width = width.max(px(1.));
     let mut layout = FlowLayout {
@@ -568,76 +722,36 @@ fn arrange(input: &FlowInput, width: Pixels, window: &Window) -> FlowLayout {
         line_height: input.line_height,
         ..Default::default()
     };
-    let (mut x, mut row, mut maximum) = (px(0.), 0, px(0.));
-    for atom in &input.atoms {
-        let word_width = atom
-            .pieces
-            .iter()
-            .rev()
-            .skip_while(|piece| {
-                input.text[piece.range.clone()]
-                    .chars()
-                    .all(|ch| matches!(ch, ' ' | '\t' | '\r'))
-            })
-            .fold(px(0.), |sum, piece| sum + piece.width());
-        if x > px(0.) && x + word_width > width {
-            maximum = maximum.max(x);
-            row += 1;
-            x = px(0.);
+    let mut cursor = LineCursor::default();
+    for token in input.atoms.chunk_by(same_code_token) {
+        if token.len() > 1 && cursor.x > px(0.)
+            && cursor.x + word_width(token, false) > width
+            && word_width(token, true) <= width
+        {
+            cursor.newline(&mut layout);
         }
-        let fragmented = if word_width > width {
-            Some(atom.pieces
-                .iter()
-                .flat_map(|piece| {
-                    input.text[piece.range.clone()]
-                        .grapheme_indices(true)
-                        .flat_map(|(index, text)| {
-                            pieces(
-                                &input.text,
-                                &input.runs,
-                                &input.run_ends,
-                                &input.code,
-                                piece.range.start + index..piece.range.start + index + text.len(),
-                                input.font_size,
-                                window,
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>())
-        } else {
-            None
-        };
-        let fragments = fragmented.as_deref().unwrap_or(&atom.pieces);
-        for piece in fragments {
-            let space = input.text[piece.range.clone()]
-                .chars()
-                .all(|ch| matches!(ch, ' ' | '\t' | '\r'));
-            if space && (x == px(0.) || x + piece.width() > width) {
-                continue;
+        for atom in token {
+            let word = std::slice::from_ref(atom);
+            if cursor.x > px(0.) && cursor.x + word_width(word, false) > width {
+                cursor.newline(&mut layout);
             }
-            if x > px(0.) && x + piece.width() > width {
-                maximum = maximum.max(x);
-                row += 1;
-                x = px(0.);
+            for piece in atom.pieces.iter() {
+                if piece.line.width() + piece.edge_pad() * 2. > width && !piece.space() {
+                    for fragment in split_oversized(input, piece, width, window) {
+                        cursor.place(&mut layout, fragment, width);
+                    }
+                } else {
+                    cursor.place(&mut layout, piece.clone(), width);
+                }
             }
-            let advance = piece.width();
-            layout.placed.push(Placed {
-                piece: piece.clone(),
-                position: point(x, input.line_height * row as f32),
-                row,
-            });
-            x += advance;
-        }
-        if atom.newline {
-            maximum = maximum.max(x);
-            row += 1;
-            x = px(0.);
+            if atom.newline {
+                cursor.newline(&mut layout);
+            }
         }
     }
     layout.size = size(
-        maximum.max(x).min(width),
-        input.line_height * (row + 1) as f32,
+        cursor.maximum.max(cursor.x).min(width),
+        input.line_height * (cursor.row + 1) as f32,
     );
     layout
 }
@@ -679,6 +793,11 @@ impl Element for InlineFlow {
             *seen = clock;
             Some(entry.clone())
         });
+        if self.stream_fade == Some(true) {
+            // A virtual row can leave the window and lose its animation
+            // state. On return only its previously unseen suffix should fade.
+            self.previous_text = previous.as_ref().map(|entry| entry.input.text.clone());
+        }
         let cached = previous.as_ref()
             .filter(|entry| entry.matches(self, &base_run, font_size, line_height, scale)).cloned();
         let entry = cached.unwrap_or_else(|| {
@@ -818,26 +937,18 @@ impl Element for InlineFlow {
                 }
             }
         }
-        for (_, _, background) in backgrounds {
-            window.paint_quad(quad(
-                background,
-                px(4.),
-                self.code_background,
-                Edges::all(px(0.)),
-                transparent_black(),
-                BorderStyle::Solid,
-            ));
-        }
-        if let Some(selection) = &self.selection {
-            paint_selection(selection, &layout, bounds, window);
-        }
         let now = Instant::now();
         let fade = if let Some(streaming) = self.stream_fade
             && !cx.reduce_motion()
             && let Some(id) = global_id
         {
             window.with_element_state(id, |state: Option<Option<Rc<RefCell<StreamFade>>>>, _| {
-                let state = state.flatten().or_else(|| streaming.then(Default::default));
+                let state = state.flatten().or_else(|| streaming.then(|| {
+                    Rc::new(RefCell::new(StreamFade {
+                        source: self.previous_text.take().unwrap_or_default(),
+                        starts: Vec::new(),
+                    }))
+                }));
                 let state = state.filter(|fade| {
                     let mut fade = fade.borrow_mut();
                     fade.update(&self.text, now);
@@ -849,6 +960,23 @@ impl Element for InlineFlow {
             None
         };
         let fade = fade.as_ref().map(|state| state.borrow());
+        for (_, code, background) in backgrounds {
+            let mut fill = self.code_background;
+            if let Some(fade) = &fade {
+                fill.a *= fade.opacity(self.code[code].start, now);
+            }
+            window.paint_quad(quad(
+                background,
+                px(4.),
+                fill,
+                Edges::all(px(0.)),
+                transparent_black(),
+                BorderStyle::Solid,
+            ));
+        }
+        if let Some(selection) = &self.selection {
+            paint_selection(selection, &layout, bounds, window);
+        }
         let mut needs_frame = false;
         for placed in visible {
             let line = &placed.piece.line;
@@ -857,13 +985,33 @@ impl Element for InlineFlow {
             let origin = bounds.origin
                 + placed.position
                 + point(placed.piece.left, layout.baseline - natural_baseline);
-            // Colour does not change shaping or any measured height. The
-            // display clock redraws only while new, visible prose is fading.
-            let opacity = fade.as_ref().map_or(1., |fade| fade.opacity(placed.piece.range.start, now));
+            let piece = &placed.piece;
             let faded;
-            let line = if opacity < 1. && placed.piece.code.is_none() {
+            let line = if let Some(fade) = fade.as_ref().filter(|fade| fade.affects(piece)) {
                 needs_frame = true;
-                let mut run = (*placed.piece.run).clone();
+                // A delta can continue the last word. Use the cached glyph
+                // cluster offsets so old letters never blink or change shape.
+                if piece.run.underline.is_none() && piece.run.strikethrough.is_none() {
+                    let baseline = origin + point(px(0.), natural_baseline);
+                    window.paint_layer(Bounds::new(origin, size(line.width(), layout.line_height)), |window| {
+                        for run in &line.runs {
+                            for glyph in &run.glyphs {
+                                let at = baseline + glyph.position;
+                                if glyph.is_emoji {
+                                    let _ = window.paint_emoji(at, run.font_id, glyph.id, line.font_size);
+                                } else {
+                                    let mut color = piece.run.color;
+                                    color.a *= fade.opacity(piece.range.start + glyph.index, now);
+                                    let _ = window.paint_glyph(at, run.font_id, glyph.id, line.font_size, color);
+                                }
+                            }
+                        }
+                    });
+                    continue;
+                }
+                // GPUI owns underline and strike placement for decorated runs.
+                let opacity = fade.opacity(piece.range.start, now);
+                let mut run = (*piece.run).clone();
                 run.color.a *= opacity;
                 if let Some(underline) = &mut run.underline
                     && let Some(color) = &mut underline.color
@@ -1023,7 +1171,7 @@ mod tests {
             let runs=vec![run(7,crate::theme::agent_font()),run(text.len()-7,crate::theme::source_editor_font())];
             let ends = run_ends(&runs);
             let width_of=|range|pieces(&text,&runs,&ends,std::slice::from_ref(&code),range,px(14.),window).iter().fold(px(0.),|sum,piece|sum+piece.width());
-            let width=width_of(0..7)+width_of(7..13)+px(1.);
+            let width=width_of(0..7)+width_of(7..13)+CODE_PAD+px(1.);
             let input = FlowInput::new(&text, &runs, std::slice::from_ref(&code), px(14.), px(22.75), px(16.), window);
             let layout=arrange(&input,width,window);
             assert_eq!(layout.placed.iter().find(|piece|piece.piece.code.is_some()).unwrap().row,0,"the code word fits when its trailing break space is excluded");
@@ -1104,6 +1252,79 @@ mod tests {
                     .iter()
                     .any(|piece| piece.piece.line.text.as_ref() == "👩‍💻")
             );
+        });
+    }
+
+    #[gpui::test]
+    fn path_and_command_preserve_bytes_and_fit_each_visual_line(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            let lead = "Updated ";
+            let path = "src/lib/telemetry.test.ts";
+            let command = "npm_config_cache=/tmp/fixture-cache npx vitest run";
+            let text: SharedString = format!("{lead}{path}: {command} 👩‍💻 e\u{301}.").into();
+            let start = lead.len() + path.len() + 2;
+            let codes = [lead.len()..lead.len() + path.len(), start..start + command.len()];
+            let plain = |len| TextRun { len, font: crate::theme::agent_font(), ..Default::default() };
+            let code = |len| TextRun { len, font: crate::theme::markdown_code_font(), ..Default::default() };
+            let runs = [
+                plain(lead.len()), code(path.len()), plain(2), code(command.len()),
+                plain(text.len() - codes[1].end),
+            ];
+            let input = FlowInput::new(&text, &runs, &codes, px(14.5), px(22.75), px(16.), window);
+            let wide = arrange(&input, px(3000.), window);
+            let path_width = wide.placed.iter()
+                .filter(|p| p.piece.range.start >= lead.len() && p.piece.range.end < start)
+                .fold(px(0.), |width, p| width + p.piece.width());
+            let compact: String = text.split_whitespace().collect();
+            for width in 48..=830 {
+                let width = px(width as f32);
+                let layout = arrange(&input, width, window);
+                let mut rendered = String::new();
+                let mut path_row = None;
+                for placed in &layout.placed {
+                    let piece = &placed.piece;
+                    assert!(placed.position.x + piece.width() <= width + px(0.01), "{width:?} {:?}", piece.line.text);
+                    rendered.push_str(&text[piece.range.clone()]);
+                    if width >= path_width && piece.code == Some(0) {
+                        assert_eq!(*path_row.get_or_insert(placed.row), placed.row, "split path at {width:?}");
+                    }
+                }
+                assert_eq!(rendered.split_whitespace().collect::<String>(), compact);
+                for line in layout.placed.chunk_by(|a, b| a.row == b.row) {
+                    let first = &line.first().unwrap().piece;
+                    let last = &line.last().unwrap().piece;
+                    assert!(!last.space(), "trailing break space at {width:?}");
+                    assert_eq!(first.left, first.edge_pad());
+                    assert_eq!(last.right, last.edge_pad());
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn growing_inline_code_reuses_prefix_and_moves_padding(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            let build = |code: &str, prior: Option<&FlowInput>| {
+                let text: SharedString = format!("Run {code}").into();
+                let runs = [
+                    TextRun { len: 4, font: crate::theme::agent_font(), ..Default::default() },
+                    TextRun { len: code.len(), font: crate::theme::markdown_code_font(), ..Default::default() },
+                ];
+                FlowInput::refresh(&text, &runs, std::slice::from_ref(&(4..text.len())),
+                    (px(14.5), px(22.75), px(16.)), window, prior)
+            };
+            let prior = build("npm test", None);
+            let warm = build("npm test -- src/telemetry.test.ts", Some(&prior));
+            let cold = build("npm test -- src/telemetry.test.ts", None);
+            assert!(Rc::ptr_eq(&prior.atoms[1].pieces, &warm.atoms[1].pieces));
+            for width in [95., 155., 210., 280., 540.] {
+                let metrics = |input| arrange(input, px(width), window).placed.into_iter().map(|p| {
+                    (p.piece.range, p.position, p.piece.left, p.piece.right)
+                }).collect::<Vec<_>>();
+                assert_eq!(metrics(&warm), metrics(&cold));
+            }
         });
     }
 

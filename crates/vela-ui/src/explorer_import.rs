@@ -44,14 +44,16 @@ impl VelaApp {
                 .update(cx, |toasts, cx| toasts.push(error, true, cx));
         }
         for outcome in outcomes {
-            if outcome.imported {
-                self.toasts.update(cx, |toasts, cx| {
-                    toasts.push(format!("Imported {}", outcome.rel), false, cx)
-                });
-            } else if !matches!(
-                outcome.reason.as_deref(),
-                Some("already exists" | "already in the workspace")
-            ) {
+            // A successful drop is visible in the explorer itself. One toast per
+            // imported file turned a multi-file drop into a stack of
+            // notifications over the workspace, so successes stay silent and
+            // only failures are reported.
+            if !outcome.imported
+                && !matches!(
+                    outcome.reason.as_deref(),
+                    Some("already exists" | "already in the workspace")
+                )
+            {
                 self.toasts.update(cx, |toasts, cx| {
                     toasts.push(
                         format!(

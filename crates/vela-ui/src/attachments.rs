@@ -171,23 +171,6 @@ pub(super) fn attachment_mention_spans(
         .collect()
 }
 
-pub(super) fn attach_staged_reference(
-    files: &mut Vec<StagedAttachment>,
-    path: PathBuf,
-    rel: &str,
-    mention: vela_opencode::PromptMention,
-) {
-    if let Some(existing) = files.iter_mut().find(|file| file.path == path) {
-        existing.mention = Some(mention);
-        return;
-    }
-    files.push(StagedAttachment {
-        path,
-        name: rel.rsplit('/').next().unwrap_or(rel).to_owned(),
-        mention: Some(mention),
-    });
-}
-
 impl VelaApp {
     pub(super) fn restore_prompt_files(&mut self, files: &[vela_opencode::PromptFile]) {
         self.attachments.clear();

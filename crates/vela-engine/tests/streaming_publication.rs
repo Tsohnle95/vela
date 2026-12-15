@@ -180,3 +180,164 @@ async fn lagged_subscriber_reads_final_atomic_snapshot_and_retirement_without_an
     );
     fixture.engine.shutdown_and_wait().await;
 }
+
+#[tokio::test]
+async fn authoritative_text_replaces_markdown_boundaries_live_and_on_replay() {
+    let fixture = Fixture::start().await;
+    let session = "ses_stream";
+    let view = fixture.engine.view(session).unwrap();
+    let part = "corrected-text";
+    let draft = "a\n\ndraft";
+    let corrected = "a revised 🌍 answer";
+    let data = json!({"sessionID":session,"assistantMessageID":"correction","partID":part});
+    let mut delta = data.clone();
+    delta["delta"] = json!(draft);
+    fixture.send_identified("draft", "session.text.delta", delta);
+    wait_for(|| view.presentation().blocks.iter().filter(|b| b.part_id.as_ref() == part).count() == 2).await;
+    let snapshot = view.presentation();
+    let first_id = snapshot.blocks.iter().find(|b| b.part_id.as_ref() == part).unwrap().id.clone();
+
+    let mut end = data;
+    end["text"] = json!(corrected);
+    fixture.send_identified("corrected", "session.text.ended", end);
+    wait_for(|| view.presentation().blocks.iter().any(|b| {
+        b.part_id.as_ref() == part && !b.streaming
+    })).await;
+    let check = |blocks: &[vela_core::transcript::Block]| {
+        let mut matching = blocks.iter().filter(|b| b.part_id.as_ref() == part);
+        let first = matching.next().unwrap();
+        assert_eq!(first.text.as_ref(), corrected);
+        assert_eq!(first.id, first_id);
+        assert!(!first.streaming);
+        assert!(matching.next().is_none());
+    };
+    check(&view.presentation().blocks);
+    fixture.engine.shutdown_and_wait().await;
+    let mut replay = vela_engine::stream_journal::replay_file(&fixture.journal_path(session), session).unwrap();
+    check(replay.blocks());
+}
+
+#[tokio::test]
+async fn parallel_calls_keep_start_order_when_results_arrive_in_reverse() {
+    use vela_core::transcript::{Block, ToolStatus};
+
+    let fixture = Fixture::start().await;
+    let session = "ses_stream";
+    let view = fixture.engine.view(session).unwrap();
+    let send = |kind: &str, mut data: serde_json::Value| {
+        data["sessionID"] = json!(session);
+        data["assistantMessageID"] = json!("parallel");
+        fixture.send(kind, data);
+    };
+    send("session.text.ended", json!({"partID":"comment","text":"Checking both files."}));
+    for id in ["first", "second"] {
+        send("session.tool.input.started", json!({"id":id,"name":"read"}));
+        send("session.tool.called", json!({"id":id,"input":{"file":id}}));
+    }
+    let finish = |id: &str| {
+        send("session.tool.success", json!({"id":id,"content":[{"type":"text","text":id}]}));
+    };
+    finish("second");
+    wait_for(|| {
+        let snapshot = view.presentation();
+        let status = |id: &str| snapshot.blocks.iter()
+            .find(|b| b.part_id.as_ref() == id).map(|b| &b.status);
+        status("first") == Some(&ToolStatus::Running)
+            && status("second") == Some(&ToolStatus::Success)
+    }).await;
+    finish("first");
+    send("session.text.ended", json!({"partID":"answer","ordinal":1,"text":"Both files checked."}));
+    wait_for(|| view.presentation().blocks.iter().any(|b| b.part_id.as_ref() == "answer")).await;
+
+    let verify = |blocks: &[Block]| {
+        let rows: Vec<_> = blocks.iter().filter(|b| b.message_id.as_ref() == "parallel").collect();
+        let ids: Vec<_> = rows.iter().map(|b| b.part_id.as_ref()).collect();
+        assert_eq!(ids, ["comment", "first", "second", "answer"]);
+        for row in &rows[1..3] {
+            assert_eq!(row.status, ToolStatus::Success);
+            assert_eq!(row.output, row.part_id);
+        }
+    };
+    verify(&view.presentation().blocks);
+    fixture.engine.shutdown_and_wait().await;
+    let mut replay = vela_engine::stream_journal::replay_file(&fixture.journal_path(session), session).unwrap();
+    verify(replay.blocks());
+}
+
+#[tokio::test]
+async fn interrupt_settles_pending_call_without_losing_finished_sibling_on_replay() {
+    use vela_core::transcript::{Block, ToolStatus};
+    let fixture = Fixture::start().await;
+    let session = "ses_stream";
+    let view = fixture.engine.view(session).unwrap();
+    for id in ["completed", "pending"] {
+        fixture.send("session.tool.called", json!({"sessionID":session,
+            "assistantMessageID":"interrupted", "id":id, "input":{"filePath":"notes.md"}}));
+    }
+    fixture.send("session.tool.success", json!({"sessionID":session,
+        "assistantMessageID":"interrupted", "id":"completed", "content":[{"type":"text","text":"found"}]}));
+    wait_for(|| view.presentation().blocks.iter().any(|b|
+        b.part_id.as_ref() == "pending" && b.status == ToolStatus::Running)).await;
+    fixture.send("session.execution.interrupted", json!({"sessionID":session}));
+    // The phase is already idle while tools stream, so wait on the call
+    // actually settling; a stop must not leave it running.
+    wait_for(|| {
+        view.presentation()
+            .blocks
+            .iter()
+            .any(|b| b.part_id.as_ref() == "pending" && b.interrupted)
+    })
+    .await;
+    assert_eq!(view.presentation().phase, SessionPhase::Idle);
+    let check = |blocks: &[Block]| {
+        let completed = blocks.iter().find(|b| b.part_id.as_ref() == "completed").unwrap();
+        let pending = blocks.iter().find(|b| b.part_id.as_ref() == "pending").unwrap();
+        assert_eq!(completed.status, ToolStatus::Success);
+        assert_eq!(completed.output.as_ref(), "found");
+        assert_eq!(pending.status, ToolStatus::Failed);
+        assert!(pending.interrupted && !pending.streaming);
+    };
+    check(&view.presentation().blocks);
+    fixture.engine.shutdown_and_wait().await;
+    let mut replay = vela_engine::stream_journal::replay_file(&fixture.journal_path(session), session).unwrap();
+    check(replay.blocks());
+}
+
+#[tokio::test]
+async fn reasoning_sections_and_corrected_answer_follow_the_same_clock_on_replay() {
+    use vela_core::transcript::Block;
+
+    let fixture = Fixture::start().await;
+    let session = "ses_stream";
+    let view = fixture.engine.view(session).unwrap();
+    let epoch = 1_800_000_000_000;
+    let send = |offset, kind, mut data: serde_json::Value| {
+        data["sessionID"] = json!(session);
+        data["assistantMessageID"] = json!("garden");
+        fixture.send_at(&format!("garden-{offset}"), kind, epoch + offset, data);
+    };
+    send(0, "session.step.started", json!({}));
+    send(10, "session.reasoning.delta", json!({"ordinal":0,"delta":"Count entries."}));
+    send(20, "session.reasoning.ended", json!({"ordinal":0,"text":"Count entries."}));
+    send(30, "session.reasoning.delta", json!({"ordinal":1,"delta":"Check names."}));
+    send(40, "session.reasoning.ended", json!({"ordinal":1,"text":"Check names."}));
+    send(50, "session.text.delta", json!({"ordinal":0,"delta":"Two herbs."}));
+    wait_for(|| view.presentation().blocks.iter().any(|b| b.text.as_ref() == "Two herbs." && b.streaming)).await;
+    send(60, "session.text.ended", json!({"ordinal":0,"text":"Three herbs."}));
+    send(70, "session.step.ended", json!({"finish":"stop"}));
+    wait_for(|| view.presentation().blocks.iter().any(|b| b.message_id.as_ref() == "garden"
+        && b.completed_at == Some(epoch + 70))).await;
+    let check = |blocks: &[Block]| {
+        let rows = blocks.iter().filter(|b| b.message_id.as_ref() == "garden")
+            .map(|b| (&b.kind, b.text.as_ref(), b.streaming)).collect::<Vec<_>>();
+        assert_eq!(rows, [
+            (&BlockKind::Reasoning, "Count entries.", false),
+            (&BlockKind::Reasoning, "Check names.", false),
+            (&BlockKind::Assistant, "Three herbs.", false),
+        ]);
+    };
+    check(&view.presentation().blocks);
+    fixture.engine.shutdown_and_wait().await;
+    let mut replay = vela_engine::stream_journal::replay_file(&fixture.journal_path(session), session).unwrap();
+    check(replay.blocks());
+}

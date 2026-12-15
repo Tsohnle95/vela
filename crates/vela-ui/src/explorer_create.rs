@@ -215,74 +215,163 @@ impl VelaApp {
         cx.notify();
     }
 
+    /// Return keyboard focus to the tree after canceling the row. The tree
+    /// owns explorer navigation; the composer is only a fallback before the
+    /// workspace's focus handle exists.
+    fn focus_explorer_after_entry(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self
+            .file_trees
+            .get(&self.workspace_directory())
+            .and_then(|tree| tree.focus_handle());
+        window.focus(focus.as_ref().unwrap_or(&self.composer_focus), cx);
+    }
+
     pub(super) fn render_create_name(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let form = self.pending_create.as_ref()?;
         if form.workspace != self.workspace_directory() {
             return None;
         }
         let theme = Theme::default();
-        Some(
+        // One indent level per parent segment, exactly like the tree rows. A
+        // root create aligns with the workspace's children; a create inside
+        // `css/` aligns with `css`'s children. The parent path is conveyed by
+        // that position, so the row never restates it as text.
+        let depth = if form.parent.is_empty() {
+            0
+        } else {
+            form.parent.split('/').count()
+        };
+        let indent = px(depth as f32 * super::explorer::EXPLORER_INDENT);
+        let typed = self.entry_name.read(cx).buffer.text().to_owned();
+        let renaming = form.rename_from.is_some();
+        // Reference `TreeNameInput`: the glyph tracks the typed name for files
+        // and the row keeps the directory chevron for folders.
+        let leading: AnyElement = if form.is_dir {
             div()
-                .id("explorer-name-input")
-                .mx(px(8.))
-                .p(px(5.))
-                .border_1()
-                .border_color(theme.accent)
-                .rounded(px(4.))
-                .child(self.entry_name.clone())
-                .when(!form.parent.is_empty(), |row| {
-                    row.child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme.faint)
-                            .child(form.parent.clone()),
-                    )
-                })
-                .when(form.request.is_some(), |row| {
-                    row.child(
-                        div()
-                            .id("entry-create-progress")
-                            .role(Role::Label)
-                            .aria_label(if form.rename_from.is_some() {
-                                "Renaming entry"
-                            } else {
-                                "Creating entry"
-                            })
-                            .text_size(px(11.))
-                            .child(if form.waiting {
-                                "Waiting for file operations…"
-                            } else if form.rename_from.is_some() {
-                                "Renaming…"
-                            } else {
-                                "Creating…"
-                            }),
-                    )
-                })
-                .when_some(form.error.clone(), |row, error| {
-                    row.child(
-                        div()
-                            .id("entry-create-error")
-                            .role(Role::Label)
-                            .aria_label(error.clone())
-                            .text_size(px(11.))
-                            .text_color(theme.red)
-                            .child(error),
-                    )
-                })
-                .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
-                    match event.keystroke.key.as_str() {
-                        "enter" => app.commit_create_entry(cx),
-                        "escape" => {
-                            app.pending_create = None;
-                            window.focus(&app.composer_focus, cx);
-                            cx.notify();
-                        }
-                        _ => return,
-                    }
-                    cx.stop_propagation();
+                .size(px(16.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family("codicon")
+                .text_size(px(16.))
+                .line_height(px(16.))
+                .text_color(theme.faint)
+                .child(icon("eab6"))
+                .into_any_element()
+        } else {
+            div()
+                .size(px(super::explorer::EXPLORER_DISCLOSURE_SIZE))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(crate::tree_icons::glyph(if typed.is_empty() {
+                    "untitled.txt"
+                } else {
+                    typed.as_str()
                 }))
-                .into_any_element(),
-        )
+                .into_any_element()
+        };
+        let row = div()
+            .id("explorer-create-row")
+            .debug_selector(|| "explorer-create-row".into())
+            .role(Role::Group)
+            .aria_label(if renaming { "Rename entry" } else { "New entry" })
+            .ml(indent)
+            .h(px(super::explorer::EXPLORER_ROW_HEIGHT))
+            .pl(px(super::explorer::EXPLORER_ROW_PADDING_LEFT))
+            .pr(px(super::explorer::EXPLORER_ROW_PADDING_RIGHT))
+            .flex()
+            .items_center()
+            .gap(px(super::explorer::EXPLORER_ROW_GAP))
+            .child(leading)
+            .child(
+                // The field fills this 20px band while leaving the row's
+                // vertical breathing room intact, so the placeholder line box
+                // is never clipped. The only focus affordance is the accent
+                // underline: this row is a tree row, not a bordered dialog.
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(theme.accent)
+                    .child(self.entry_name.clone()),
+            )
+            .when(form.request.is_some(), |row| {
+                let status = if form.waiting {
+                    "Waiting for file operations…"
+                } else if renaming {
+                    "Renaming…"
+                } else {
+                    "Creating…"
+                };
+                row.child(
+                    div()
+                        .id("entry-create-progress")
+                        .debug_selector(|| "entry-create-progress".into())
+                        .role(Role::Label)
+                        .aria_label(if form.rename_from.is_some() {
+                            "Renaming entry"
+                        } else {
+                            "Creating entry"
+                        })
+                        .flex_shrink_0()
+                        .max_w(px(140.))
+                        .truncate()
+                        .text_size(px(10.5))
+                        .line_height(px(14.))
+                        .text_color(theme.faint)
+                        .child(status),
+                )
+            });
+        let mut column = div()
+            .id("explorer-create")
+            .debug_selector(|| "explorer-create".into())
+            .flex_shrink_0()
+            .w_full()
+            .px(px(6.))
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" => app.commit_create_entry(cx),
+                    "escape" => {
+                        app.pending_create = None;
+                        app.focus_explorer_after_entry(window, cx);
+                        cx.notify();
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
+            .child(row);
+        if let Some(error) = form.error.clone() {
+            // The single red line sits under the row at the input's inset and
+            // adds nothing beyond its own line height.
+            column = column.child(
+                div()
+                    .id("entry-create-error")
+                    .debug_selector(|| "entry-create-error".into())
+                    .role(Role::Label)
+                    .aria_label(error.clone())
+                    .ml(indent)
+                    .pl(px(27.))
+                    .pr(px(8.))
+                    .h(px(14.))
+                    .flex()
+                    .items_center()
+                    .truncate()
+                    .text_size(px(11.))
+                    .line_height(px(14.))
+                    .text_color(theme.red)
+                    .child(error),
+            );
+        }
+        Some(column.into_any_element())
     }
 }
 

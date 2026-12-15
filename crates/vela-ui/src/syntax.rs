@@ -26,6 +26,11 @@ pub enum SyntaxToken {
     Type,
     Tag,
     Attribute,
+    /// The `<`, `</`, `>` and `/>` brackets around a tag name. Kept separate
+    /// from generic punctuation so HTML can use VS Code's
+    /// `punctuation.definition.tag` color without moving JavaScript/CSS
+    /// punctuation.
+    TagPunctuation,
     Added,
     Removed,
     Ansi(AnsiStyle),
@@ -325,58 +330,23 @@ pub fn ansi(text: &str) -> (String, Vec<Span>) {
 }
 
 /// Token color shared by transcript code fences and the source editor.
+/// Resolved from the active appearance's syntax palette so both themes follow
+/// VS Code's Default Modern token colors.
 pub fn color(token: SyntaxToken, theme: &crate::theme::Theme) -> gpui::Rgba {
+    let syntax = theme.syntax;
     match token {
-        crate::syntax::SyntaxToken::Keyword => {
-            if theme.dark {
-                gpui::rgb(0xff7b72)
-            } else {
-                gpui::rgb(0xcf222e)
-            }
-        }
-        crate::syntax::SyntaxToken::String => {
-            if theme.dark {
-                gpui::rgb(0xa5d6ff)
-            } else {
-                gpui::rgb(0x0a3069)
-            }
-        }
-        crate::syntax::SyntaxToken::Number => {
-            if theme.dark {
-                gpui::rgb(0x79c0ff)
-            } else {
-                gpui::rgb(0x0550ae)
-            }
-        }
-        crate::syntax::SyntaxToken::Comment => theme.faint,
-        crate::syntax::SyntaxToken::Function => {
-            if theme.dark {
-                gpui::rgb(0xd2a8ff)
-            } else {
-                gpui::rgb(0x8250df)
-            }
-        }
-        crate::syntax::SyntaxToken::Property | crate::syntax::SyntaxToken::Attribute => {
-            if theme.dark {
-                gpui::rgb(0x79c0ff)
-            } else {
-                gpui::rgb(0x0550ae)
-            }
-        }
-        crate::syntax::SyntaxToken::Type => {
-            if theme.dark {
-                gpui::rgb(0xffa657)
-            } else {
-                gpui::rgb(0x953800)
-            }
-        }
-        crate::syntax::SyntaxToken::Tag => {
-            if theme.dark {
-                gpui::rgb(0x7ee787)
-            } else {
-                gpui::rgb(0x116329)
-            }
-        }
+        crate::syntax::SyntaxToken::Keyword => syntax.keyword,
+        crate::syntax::SyntaxToken::String => syntax.string,
+        crate::syntax::SyntaxToken::Number => syntax.number,
+        crate::syntax::SyntaxToken::Comment => syntax.comment,
+        crate::syntax::SyntaxToken::Function => syntax.function,
+        // VS Code scopes ordinary property/object keys as `variable` /
+        // `meta.object-literal.key`, not as a separate hue.
+        crate::syntax::SyntaxToken::Property => syntax.variable,
+        crate::syntax::SyntaxToken::Attribute => syntax.attribute,
+        crate::syntax::SyntaxToken::Type => syntax.ty,
+        crate::syntax::SyntaxToken::Tag => syntax.tag,
+        crate::syntax::SyntaxToken::TagPunctuation => syntax.tag_punctuation,
         crate::syntax::SyntaxToken::Added => theme.green,
         crate::syntax::SyntaxToken::Removed => theme.red,
         crate::syntax::SyntaxToken::Ansi(style) => style
@@ -1415,6 +1385,46 @@ fn html_declaration_end(text: &str, start: usize) -> usize {
     text.len()
 }
 
+fn html_doctype(text: &str, start: usize, end: usize, spans: &mut Vec<Span>) {
+    // VS Code's HTML grammar scopes the doctype as
+    // `meta.tag.metadata.doctype.html`: `<!` and `>` are
+    // `punctuation.definition.tag`, `DOCTYPE` is `entity.name.tag`, and the
+    // public/system identifiers are attribute names or strings. It must never
+    // read as generic punctuation, so the tag name keeps the tag hue.
+    push(spans, start, start + 2, SyntaxToken::TagPunctuation);
+    push(spans, start + 2, start + 9, SyntaxToken::Tag);
+    let close = end.saturating_sub(1);
+    let has_close = text.get(close..end) == Some(">");
+    let body_end = if has_close { close } else { end };
+    let mut cursor = start + 9;
+    while cursor < body_end {
+        let ch = text[cursor..].chars().next().unwrap_or('\0');
+        if ch.is_whitespace() {
+            cursor += ch.len_utf8();
+        } else if matches!(ch, '\'' | '"') {
+            let quoted = skip_quoted(text, cursor, ch, false).min(body_end);
+            push(spans, cursor, quoted, SyntaxToken::String);
+            cursor = quoted;
+        } else if ch == '<' || ch == '>' {
+            cursor += 1;
+        } else {
+            let mut probe = cursor;
+            while probe < body_end {
+                let value = text[probe..].chars().next().unwrap_or('\0');
+                if value.is_whitespace() || matches!(value, '"' | '\'' | '<' | '>') {
+                    break;
+                }
+                probe += value.len_utf8();
+            }
+            push(spans, cursor, probe, SyntaxToken::Attribute);
+            cursor = probe;
+        }
+    }
+    if has_close {
+        push(spans, close, end, SyntaxToken::TagPunctuation);
+    }
+}
+
 fn html(text: &str) -> Vec<Span> {
     let mut spans = Vec::new();
     let mut index = 0;
@@ -1432,7 +1442,7 @@ fn html(text: &str) -> Vec<Span> {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("<!doctype"))
         {
             let end = html_declaration_end(text, index);
-            push(&mut spans, index, end, SyntaxToken::Keyword);
+            html_doctype(text, index, end, &mut spans);
             index = end;
             continue;
         }
@@ -1453,7 +1463,10 @@ fn html(text: &str) -> Vec<Span> {
             continue;
         }
         if let Some(end) = entity_end(text, index) {
-            push(&mut spans, index, end, SyntaxToken::String);
+            // `constant.character.entity` inherits `constant.character`, which
+            // is the keyword hue (#569CD6 dark / #0000FF light) in both
+            // Default Modern themes.
+            push(&mut spans, index, end, SyntaxToken::Keyword);
             index = end;
             continue;
         }
@@ -1466,6 +1479,8 @@ fn html(text: &str) -> Vec<Span> {
         if closing || text[cursor..].starts_with('!') {
             cursor += 1;
         }
+        // `punctuation.definition.tag.begin` covers `<` and `</`.
+        push(&mut spans, index, cursor, SyntaxToken::TagPunctuation);
         let name_start = cursor;
         let name_end = identifier_end_markup(text, cursor);
         let name = text[name_start..name_end].to_ascii_lowercase();
@@ -1476,7 +1491,13 @@ fn html(text: &str) -> Vec<Span> {
         while cursor < text.len() {
             let ch = text[cursor..].chars().next().unwrap_or('\0');
             if ch == '>' {
+                push(&mut spans, cursor, cursor + 1, SyntaxToken::TagPunctuation);
                 cursor += 1;
+                break;
+            }
+            if ch == '/' && text[cursor + 1..].starts_with('>') {
+                push(&mut spans, cursor, cursor + 2, SyntaxToken::TagPunctuation);
+                cursor += 2;
                 break;
             }
             if ch.is_whitespace() || ch == '/' {
@@ -1490,7 +1511,7 @@ fn html(text: &str) -> Vec<Span> {
                 continue;
             }
             if let Some(end) = entity_end(text, cursor) {
-                push(&mut spans, cursor, end, SyntaxToken::String);
+                push(&mut spans, cursor, end, SyntaxToken::Keyword);
                 cursor = end;
                 continue;
             }
@@ -9626,17 +9647,75 @@ mod tests {
     fn html_doctype_cdata_and_processing_instructions_are_tokenized() {
         let source = "<!DOCTYPE html>\n<?xml version=\"1.0\"?>\n<root><![CDATA[if (a < b) & c]]></root>\n<!-- note --> &amp;";
         let tokens = tokens("html", source);
-        assert!(tokens.contains(&(SyntaxToken::Keyword, "<!DOCTYPE html>")));
+        // VS Code scopes the doctype as a tag declaration: brackets are
+        // punctuation, `DOCTYPE` is the tag name, `html` an attribute name.
+        assert!(tokens.contains(&(SyntaxToken::TagPunctuation, "<!")));
+        assert!(tokens.contains(&(SyntaxToken::Tag, "DOCTYPE")));
+        assert!(tokens.contains(&(SyntaxToken::Attribute, "html")));
+        assert!(tokens.contains(&(SyntaxToken::TagPunctuation, ">")));
         assert!(tokens.contains(&(SyntaxToken::Keyword, "<?xml version=\"1.0\"?>")));
         assert!(tokens.contains(&(SyntaxToken::String, "<![CDATA[if (a < b) & c]]>")));
         assert!(tokens.contains(&(SyntaxToken::Tag, "root")));
+        assert!(tokens.contains(&(SyntaxToken::TagPunctuation, "</")));
         assert!(tokens.contains(&(SyntaxToken::Comment, "<!-- note -->")));
-        assert!(tokens.contains(&(SyntaxToken::String, "&amp;")));
+        assert!(tokens.contains(&(SyntaxToken::Keyword, "&amp;")));
         assert!(
-            !tokens.iter().any(|(_, text)| *text == "html" || *text == "xml"),
-            "declaration internals are not re-tokenized as attributes"
+            !tokens
+                .iter()
+                .any(|(kind, text)| *kind == SyntaxToken::TagPunctuation
+                    && (*text == "DOCTYPE" || *text == "html")),
+            "the doctype must read as a tag, not punctuation: {tokens:?}"
         );
         assert_well_formed("html", source);
+    }
+
+    /// The task's canonical sample: tag name, attribute name, attribute value,
+    /// comment, doctype and tag brackets each land on a distinct token kind so
+    /// they can resolve to VS Code's scopes.
+    #[test]
+    fn html_sample_maps_each_part_to_its_vs_code_token_kind() {
+        let source = r#"<!DOCTYPE html><div class="flex"><!-- c --></div>"#;
+        let tokens = tokens("html", source);
+        assert!(tokens.contains(&(SyntaxToken::TagPunctuation, "<!")));
+        assert!(tokens.contains(&(SyntaxToken::Tag, "DOCTYPE")));
+        assert!(tokens.contains(&(SyntaxToken::Attribute, "html")));
+        assert!(tokens.contains(&(SyntaxToken::TagPunctuation, "<")));
+        assert!(tokens.contains(&(SyntaxToken::Tag, "div")));
+        assert!(tokens.contains(&(SyntaxToken::Attribute, "class")));
+        assert!(tokens.contains(&(SyntaxToken::String, "\"flex\"")));
+        assert!(tokens.contains(&(SyntaxToken::Comment, "<!-- c -->")));
+        assert!(tokens.contains(&(SyntaxToken::TagPunctuation, "</")));
+        assert_well_formed("html", source);
+    }
+
+    /// Resolved editor colors for both Default Modern themes. These are the
+    /// VS Code hex values from `dark_modern.json` / `light_modern.json`
+    /// (resolved through the included `*_plus.json` and `*_vs.json` layers).
+    #[test]
+    fn default_modern_themes_resolve_html_tokens_to_vs_code_hex() {
+        let dark =
+            crate::theme::Theme::from_profile(vela_core::appearance::profile("midnight"));
+        let light =
+            crate::theme::Theme::from_profile(vela_core::appearance::profile("daybreak"));
+        for (token, dark_hex, light_hex) in [
+            (SyntaxToken::Tag, 0x569cd6, 0x0550ae),
+            (SyntaxToken::Attribute, 0x9cdcfe, 0x8250df),
+            (SyntaxToken::String, 0xce9178, 0xcf222e),
+            (SyntaxToken::Comment, 0x6a9955, 0x6e7781),
+            (SyntaxToken::Keyword, 0x569cd6, 0x0550ae),
+            (SyntaxToken::TagPunctuation, 0x808080, 0x0550ae),
+        ] {
+            assert_eq!(
+                color(token, &dark),
+                gpui::rgb(dark_hex),
+                "midnight {token:?}"
+            );
+            assert_eq!(
+                color(token, &light),
+                gpui::rgb(light_hex),
+                "daybreak {token:?}"
+            );
+        }
     }
 
     #[test]
@@ -13193,7 +13272,7 @@ impl Point {
         assert_eq!(
             html_tokens
                 .iter()
-                .filter(|(kind, text)| *kind == SyntaxToken::String
+                .filter(|(kind, text)| *kind == SyntaxToken::Keyword
                     && (*text == "&amp;" || *text == "&copy;"))
                 .count(),
             2

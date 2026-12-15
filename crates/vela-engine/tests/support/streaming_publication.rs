@@ -274,7 +274,11 @@ impl Fixture {
 
     #[allow(dead_code)]
     pub fn send_identified(&self, id: &str, kind: &str, data: Value) {
-        self.events.send(json!({"id":id,"type":kind,"created":1000,"data":data})).unwrap();
+        self.send_at(id, kind, 1000, data);
+    }
+
+    pub fn send_at(&self, id: &str, kind: &str, at: i64, data: Value) {
+        self.events.send(json!({"id":id,"type":kind,"created":at,"data":data})).unwrap();
     }
 
     #[allow(dead_code)]
@@ -299,6 +303,9 @@ impl Fixture {
     /// Targeted todo notifications overflow a genuinely lagged subscriber.
     /// Transcript execution events intentionally publish only once per batch.
     /// Stay below the fixture's bounded source-event capacity.
+    // Used by vela-engine's integration target; vela-ui includes this
+    // support module without that test.
+    #[allow(dead_code)]
     pub fn overflow_notifications(&self, session: &str) {
         for index in 0..1_152 {
             self.send(
@@ -308,6 +315,9 @@ impl Fixture {
         }
     }
 
+    // Used by vela-engine's integration target; vela-ui includes this
+    // support module without that test.
+    #[allow(dead_code)]
     pub fn finish_text(&self, session: &str, text: &str) {
         self.send(
             "session.step.started",

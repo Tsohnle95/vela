@@ -143,7 +143,7 @@ fn visible(width: f32, files: usize, browsers: usize) -> (usize, usize, usize) {
 impl VelaApp {
     fn close_titlebar_tab(&mut self, target: &Target, window: &mut Window, cx: &mut Context<Self>) {
         match target {
-            Target::Document(key) => self.close_document(key.clone(), window, cx),
+            Target::Document(key) => self.close_document(key.clone(), 0, window, cx),
             Target::Diff => self.close_diff(window, cx),
             Target::Browser(index) => self.close_browser_tab(*index, window, cx),
         }
@@ -151,9 +151,16 @@ impl VelaApp {
     fn titlebar_items(&self) -> Vec<Tab> {
         let workspace = self.document_workspace();
         let documents = self.documents.borrow();
+        // This strip belongs to group 0. Documents that live only in another
+        // group are not group 0's tabs; a split copy still appears here
+        // because group 0 selects it too.
+        let primary = self.editor_group_main_document(&workspace);
+        let assigned = self.assigned_editor_group_tabs(&workspace);
+        let primary_focused = self.active_editor_group(&workspace) == 0;
         let mut items = documents
             .tabs(&workspace)
             .iter()
+            .filter(|tab| primary.as_ref() == Some(&tab.key) || !assigned.contains(&tab.key))
             .map(|tab| {
                 let dirty = documents
                     .get(&tab.key)
@@ -167,7 +174,8 @@ impl VelaApp {
                         .next()
                         .unwrap_or(&tab.key.rel)
                         .into(),
-                    active: !self.browser_open
+                    active: primary_focused
+                        && !self.browser_open
                         && !self.changes_open
                         && self.diff.is_none()
                         && self.active_document_key().as_ref() == Some(&tab.key),
@@ -219,12 +227,15 @@ impl VelaApp {
                 if let Some(browser) = &self.browser {
                     browser.set_visible(false);
                 }
-                self.documents.borrow_mut().activate(key);
+                // Switching tabs makes another document current; never leave
+                // the outgoing buffer waiting on a debounce timer.
+                self.flush_autosave(cx);
                 if pin {
                     self.documents.borrow_mut().pin(key);
                 }
-                let editor = self.editor_view(key.clone(), cx);
-                window.focus(&editor.focus_handle(cx), cx);
+                // The titlebar strip is group 0's; clicking it focuses that
+                // group and makes the tab group 0's selection.
+                self.activate_editor_group(0, Some(key.clone()), window, cx);
             }
             Target::Diff => {
                 self.browser_open = false;

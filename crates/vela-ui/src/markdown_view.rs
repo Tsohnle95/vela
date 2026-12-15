@@ -448,6 +448,8 @@ fn focused_button(
         })
         .role(gpui::Role::Button)
         .aria_label(SharedString::from(label.to_owned()))
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px(px(6.))
         .py(px(1.))
         .rounded(px(6.))
@@ -466,7 +468,15 @@ fn focused_button(
             window.focus(&click_focus, cx);
             action(window, cx);
         })
-        .child(label.to_owned())
+        .map(|button| match label {
+            "Copy" | "Copied" => button
+                .size(px(25.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(crate::icons::inherited_glyph(if label == "Copied" { "check" } else { "copy" }, 13.)),
+            _ => button.child(label.to_owned()),
+        })
         .into_any_element()
 }
 
@@ -520,23 +530,24 @@ impl Inline {
         if let Some(url) = &style.link {
             self.links.push((start..self.text.len(), url.clone()));
         }
+        let mut font = if style.code {
+            theme::markdown_code_font()
+        } else {
+            theme::agent_font()
+        };
+        if style.math {
+            font.family = crate::math::MATH_FONT.into();
+        }
         self.runs.push(TextRun {
             len: text.len(),
             font: Font {
-                family: if style.math {
-                    crate::math::MATH_FONT.into()
-                } else if style.code {
-                    theme::markdown_code_font().family
-                } else {
-                    theme::FONT_UI.into()
-                },
                 weight: style.weight,
                 style: if style.italic {
                     gpui::FontStyle::Italic
                 } else {
                     gpui::FontStyle::Normal
                 },
-                ..theme::agent_font()
+                ..font
             },
             color: ink.into(),
             background_color: style.code.then(|| theme.text.opacity(0.08).into()),
@@ -565,7 +576,7 @@ fn flatten(
             Node::Container(tag, children) => {
                 let mut style = style.clone();
                 match tag {
-                    Tag::Strong => style.weight = FontWeight::MEDIUM,
+                    Tag::Strong => style.weight = FontWeight::SEMIBOLD,
                     Tag::Emphasis => style.italic = true,
                     Tag::Strikethrough => style.strike = true,
                     Tag::Link { dest_url, .. } => style.link = Some(dest_url.to_string()),
@@ -580,7 +591,7 @@ fn flatten(
                 text,
                 &InlineStyle {
                     code: true,
-                    weight: FontWeight::MEDIUM,
+                    weight: FontWeight::NORMAL,
                     ..style.clone()
                 },
                 ink,
@@ -904,21 +915,17 @@ fn plain_inline(
         .into_any_element()
 }
 
+const ANSWER_SIZE: f32 = 14.5;
+const PROSE_LEADING: f32 = 22.75;
+
 fn heading_size(level: markdown::HeadingLevel) -> f32 {
     match level {
-        markdown::HeadingLevel::H1 => 17.,
-        markdown::HeadingLevel::H2 => 15.,
-        markdown::HeadingLevel::H3 => 13.,
+        markdown::HeadingLevel::H1 => 20.,
+        markdown::HeadingLevel::H2 => 17.5,
+        markdown::HeadingLevel::H3 => 16.,
         markdown::HeadingLevel::H4
         | markdown::HeadingLevel::H5
-        | markdown::HeadingLevel::H6 => 13.,
-    }
-}
-
-fn heading_weight(level: markdown::HeadingLevel) -> FontWeight {
-    match level {
-        markdown::HeadingLevel::H1 | markdown::HeadingLevel::H2 => FontWeight::SEMIBOLD,
-        _ => FontWeight::MEDIUM,
+        | markdown::HeadingLevel::H6 => ANSWER_SIZE,
     }
 }
 
@@ -1013,7 +1020,7 @@ fn bubble(
                 .py(px(8.))
                 .rounded(px(16.))
                 .overflow_hidden()
-                .bg(theme.text.opacity(0.05))
+                .bg(theme.accent.opacity(if theme.dark { 0.22 } else { 0.12 }))
                 .text_size(px(14.))
                 .line_height(px(22.75))
                 .text_color(theme.text)
@@ -1394,74 +1401,101 @@ fn is_task_list(items: &[Node]) -> bool {
         )
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum BlockEdge {
+    #[default]
+    Other,
+    Prose,
+    Image,
+    Heading,
+    List,
+    Quote,
+    Code,
+    Table,
+    Rule,
+}
+
+impl BlockEdge {
+    fn of(node: &Node) -> Self {
+        match node {
+            Node::Container(Tag::Paragraph, _) if image_paragraph(node) => Self::Image,
+            Node::Container(Tag::Paragraph, _) | Node::PlainText(_) => Self::Prose,
+            Node::Container(Tag::Heading { .. }, _) => Self::Heading,
+            Node::Container(Tag::List(_), _) => Self::List,
+            Node::Container(Tag::BlockQuote(_), _) => Self::Quote,
+            Node::Container(Tag::CodeBlock(_), _) => Self::Code,
+            Node::Container(Tag::Table(_), _) => Self::Table,
+            Node::Leaf(Event::Rule) => Self::Rule,
+            _ => Self::Other,
+        }
+    }
+
+    // Assistant rows are independent virtual items. Compute one gap for the
+    // actual adjoining blocks, just as when rendering them in a single stack.
+    fn gap_after(self, previous: Self) -> f32 {
+        use BlockEdge::*;
+        match (previous, self) {
+            (Rule, _) | (_, Rule) => 24.5,
+            (_, Heading) => 16.,
+            (Heading, Prose) => 3.,
+            (Heading, _) => 7.,
+            (Prose, List) => 4.,
+            (List, Quote) => 7.,
+            (Table, List) => 10.,
+            (Prose | Quote | Image, _) | (List, Prose) => 14.,
+            (_, Image) => 12.,
+            _ => 7.,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct BlockSpacing {
-    pub(super) top: f32,
-    pub(super) bottom: f32,
-    paragraph: bool,
-    image: bool,
-    heading: bool,
-    last_paragraph: bool,
+    first: BlockEdge,
+    last: BlockEdge,
     tail_margin: f32,
     single_node: bool,
 }
+
 impl BlockSpacing {
     pub(super) fn bottom_at_document_end(self, previous: Self) -> f32 {
-        if self.single_node && self.last_paragraph && previous.last_paragraph && !self.image {
+        if self.single_node && self.last == BlockEdge::Prose && previous.last == BlockEdge::Prose {
             14.
         } else {
             self.tail_margin
         }
     }
-    pub(super) fn top_after(self, previous: Self) -> f32 {
-        if self.paragraph && previous.paragraph {
-            14.
-        } else if self.paragraph && previous.heading {
-            if self.image { 12. } else { 0. }
-        } else {
-            self.top
-        }
+    pub(super) fn gap_after(self, previous: Self) -> f32 {
+        self.first.gap_after(previous.last)
     }
 }
+
 #[cfg(test)]
 pub(super) fn block_spacing(text: &str) -> BlockSpacing {
     let nodes = tree(&mut markdown::events(text).into_iter());
-    block_spacing_nodes(&nodes)
+    block_spacing_nodes(nodes.iter())
 }
 
 pub(super) fn block_spacing_cached(block: &Block, ui: &MarkdownUi) -> BlockSpacing {
     let document = ui.document_shared(&block.id, block.text.clone(), block.streaming);
-    block_spacing_nodes(document.nodes())
+    block_spacing_nodes(document.sections.iter().flat_map(|section| section.nodes.iter()))
 }
 
-fn block_spacing_nodes(nodes: &[Node]) -> BlockSpacing {
-    let Some(first) = nodes.first() else {
+fn block_spacing_nodes<'a>(mut nodes: impl DoubleEndedIterator<Item = &'a Node>) -> BlockSpacing {
+    let Some(first) = nodes.next() else {
         return BlockSpacing::default();
     };
+    let tail = nodes.next_back();
+    let last = tail.unwrap_or(first);
     BlockSpacing {
-        top: user_margins(first, None).0,
-        bottom: user_margins(nodes.last().unwrap(), None).1,
-        paragraph: matches!(first, Node::Container(Tag::Paragraph, _)),
-        image: image_paragraph(first),
-        heading: matches!(
-            nodes.last(),
-            Some(Node::Container(
-                Tag::Heading {
-                    level: markdown::HeadingLevel::H1
-                        | markdown::HeadingLevel::H2
-                        | markdown::HeadingLevel::H3,
-                    ..
-                },
-                _
-            ))
-        ),
-        last_paragraph: matches!(nodes.last(), Some(Node::Container(Tag::Paragraph, _))),
-        single_node: nodes.len() == 1,
-        tail_margin: if image_paragraph(nodes.last().unwrap()) {
+        first: BlockEdge::of(first),
+        last: BlockEdge::of(last),
+        single_node: tail.is_none(),
+        tail_margin: if image_paragraph(last) {
             12.
-        } else if nodes.len() > 1
-            && matches!(nodes.last(), Some(Node::Container(Tag::Paragraph, _)))
-            && matches!(&nodes[nodes.len() - 2], Node::Container(Tag::Paragraph, _))
+        } else if tail.is_some()
+            && matches!(last, Node::Container(Tag::Paragraph, _))
+            && matches!(nodes.next_back().unwrap_or(first), Node::Container(Tag::Paragraph, _))
         {
             14.
         } else {
@@ -1508,7 +1542,7 @@ struct PlainTableRows {
 }
 
 impl PlainTableRows {
-    const ROW: f32 = 35.75; // 22.75 line + 12 vertical padding + 1 bottom border.
+    const ROW: f32 = PROSE_LEADING + 18.;
 
     fn new(
         nodes: &[Node],
@@ -1524,12 +1558,12 @@ impl PlainTableRows {
             return None;
         }
         // The enclosing ListState is mutably borrowed during its row render.
-        // This width is sampled before GPUI starts laying out that list.
+        // Its wrapper supplies the new width just before the list prepaints.
         let viewport = context.ui.viewport_width;
         let widest = widths.iter().map(|width| width.maximum).sum::<f32>();
-        // The list's measured width already accounts for the tile padding
-        // and scrollbar. The row itself adds 20px per side.
-        if viewport.min(px(768.)) < px(widest + 42.) {
+        if viewport.min(px(super::transcript_view::ROW_MAX_WIDTH))
+            < px(widest + super::transcript_view::ROW_INSET + 1.)
+        {
             return None;
         }
         let rows = nodes.iter().map(|row| {
@@ -1544,11 +1578,11 @@ impl PlainTableRows {
                 }
             }).collect::<Option<Vec<_>>>()
         }).collect::<Option<Vec<_>>>()?;
-        Some(Self { key: key.into(), rows, widths: widths.to_vec(), ink, border: theme.border_soft })
+        Some(Self { key: key.into(), rows, widths: widths.to_vec(), ink, border: theme.text.opacity(0.15) })
     }
 
     fn top(index: usize) -> Pixels {
-        px(index as f32 * Self::ROW + if index > 0 { 1. } else { 0. })
+        px(index as f32 * Self::ROW - if index > 0 { 5. } else { 0. })
     }
 
     fn row(&self, index: usize) -> AnyElement {
@@ -1561,14 +1595,14 @@ impl PlainTableRows {
             .aria_row_index(index)
             .flex().w_full()
             .h(Self::top(index + 1) - Self::top(index))
-            .text_size(px(12.25)).line_height(px(22.75))
+            .text_size(px(TABLE_FONT_SIZE)).line_height(px(PROSE_LEADING))
             .font(theme::agent_font())
             .text_color(self.ink)
-            .when(header, |row| row.font_weight(FontWeight::BOLD))
+            .when(header, |row| row.font_weight(FontWeight::SEMIBOLD))
             .children(self.rows[index].iter().enumerate().map(|(column, text)| {
                 let id = format!("table-cell:{}:{index}:{column}", self.key);
                 let selector = id.clone();
-                table_column(self.widths[column], 0.)
+                table_column(self.widths[column].maximum, column, self.widths.len(), header, self.border)
                     .id(SharedString::from(id))
                     .debug_selector(move || selector.clone())
                     .role(table_cell_role(header))
@@ -1576,10 +1610,6 @@ impl PlainTableRows {
                     .when_some(table_cell_description(header), |cell, description| cell.aria_description(description))
                     .aria_row_index(index).aria_column_index(column)
                     .flex().flex_col().justify_center().whitespace_nowrap()
-                    .border_b_1().border_r_1()
-                    .when(header, |cell| cell.border_t_1())
-                    .border_color(self.border)
-                    .px(px(10.)).py(px(6.))
                     .child(text.clone())
             }))
             .into_any_element()
@@ -1622,26 +1652,17 @@ impl gpui::Element for PlainTableRows {
         for row in rows { row.paint(window, cx); }
     }
 }
-fn table_shrink_factors(columns: &[TableColumn]) -> Vec<f32> {
-    let factors = columns
-        .iter()
-        .map(|column| (column.maximum - column.minimum).max(0.) / column.maximum)
-        .collect::<Vec<_>>();
-    let total = factors.iter().sum::<f32>();
-    // Flexbox deliberately leaves some negative free space undistributed
-    // when the factors total less than one. Auto tables must distribute all
-    // of it, with weights proportional to each column's min/max range.
-    factors
-        .into_iter()
-        .map(|factor| factor / total.max(f32::MIN_POSITIVE))
-        .collect()
-}
-fn table_column(column: TableColumn, shrink: f32) -> gpui::Div {
+const TABLE_FONT_SIZE: f32 = 13.;
+
+// A new value in a streaming table should not move every column boundary.
+// Share the available space equally until a cell's minimum forces a wider column.
+fn table_column(minimum: f32, column: usize, count: usize, header: bool, rule: gpui::Rgba) -> gpui::Div {
     div()
-        .flex_grow(column.maximum)
-        .flex_shrink(shrink)
-        .flex_basis(px(column.maximum))
-        .min_w(px(column.minimum))
+        .flex_1()
+        .min_w(px(minimum))
+        .when(column + 1 < count, |cell| cell.pr(px(14.)))
+        .py(px(if header { 6. } else { 9. }))
+        .when(header, |cell| cell.border_b_1().border_color(rule))
 }
 fn snap_table_columns(columns: &mut [TableColumn], scale: f32) {
     for column in columns {
@@ -1907,8 +1928,8 @@ fn table_widths(
                 widths.resize(
                     column + 1,
                     TableColumn {
-                        minimum: 21.,
-                        maximum: 21.,
+                        minimum: 1.,
+                        maximum: 1.,
                     },
                 );
             }
@@ -1926,8 +1947,9 @@ fn table_widths(
                     if let Some(plain) = plain { measured_plain.insert(plain, measured); }
                     measured
                 });
-            widths[column].minimum = widths[column].minimum.max(minimum + 21.);
-            widths[column].maximum = widths[column].maximum.max(maximum + 21.);
+            let padding = if column + 1 < cells.len() { 14. } else { 0. };
+            widths[column].minimum = widths[column].minimum.max(minimum + padding);
+            widths[column].maximum = widths[column].maximum.max(maximum + padding);
         }
     }
     snap_table_columns(&mut widths, context.window.scale_factor());
@@ -1943,11 +1965,16 @@ fn measure_table_cell_text(
 ) -> (f32, f32) {
     let mut value = Inline::default();
     flatten(body, &InlineStyle {
-        weight: if header { FontWeight::BOLD } else { FontWeight::NORMAL },
+        weight: if header { FontWeight::SEMIBOLD } else { FontWeight::NORMAL },
         ..Default::default()
     }, &mut value, ink, theme);
+    if !value.code.is_empty() {
+        return inline_flow::code_cell_widths(
+            value.text.into(), &value.runs, &value.code, px(TABLE_FONT_SIZE), window,
+        );
+    }
     let line = window.text_system().shape_line(
-        SharedString::from(value.text.clone()), px(12.25), &value.runs, None,
+        SharedString::from(value.text.clone()), px(TABLE_FONT_SIZE), &value.runs, None,
     );
     // A CSS table column's minimum width is the widest unbreakable segment.
     let mut start = 0;
@@ -2113,52 +2140,57 @@ fn render(
         ),
         Tag::Heading { level, .. } => {
             let size = heading_size(*level);
-            let weight = heading_weight(*level);
-            let heading_ink = if matches!(*level, markdown::HeadingLevel::H4 | markdown::HeadingLevel::H5 | markdown::HeadingLevel::H6) {
-                ink.opacity(0.62)
-            } else {
-                ink
-            };
             let mut label = Inline::default();
-            flatten(children, &InlineStyle::default(), &mut label, heading_ink, theme);
+            flatten(children, &InlineStyle::default(), &mut label, ink, theme);
             div()
                 .id(SharedString::from(format!("heading:{key}")))
+                .min_w_0()
                 .text_size(px(size))
-                .line_height(px(size * 1.5))
+                .line_height(px((size * 1.4).max(PROSE_LEADING)))
                 .role(gpui::Role::Heading)
                 .aria_level(*level as usize)
                 .aria_label(SharedString::from(label.text))
                 .child(inline(
                     children,
                     key,
-                    heading_ink,
+                    ink,
                     theme,
-                    weight,
+                    FontWeight::SEMIBOLD,
                     context,
                 ))
                 .into_any_element()
         }
         Tag::BlockQuote(_) => div()
             .relative()
-            .mx(px(40.))
-            .pl(px(21.))
-            .text_color(ink.opacity(0.62))
+            .min_w_0()
+            .pl(px(20.))
             .child(
                 div()
                     .absolute()
                     .left_0()
-                    .top(px(7.))
-                    .bottom(px(7.))
-                    .w(px(3.5))
-                    .rounded(px(1.75))
-                    .bg(theme.border_soft),
+                    .top_0()
+                    .bottom_0()
+                    .w(px(3.))
+                    .rounded(px(1.5))
+                    .bg(ink.opacity(0.22)),
             )
-            .child(stack(children, key, ink.opacity(0.62), theme, 14., context))
+            .child(stack(children, key, ink.opacity(0.90), theme, 10., context))
             .into_any_element(),
         Tag::List(start) => {
             let depth = context.list_depth;
             context.list_depth += 1;
             let task_list = is_task_list(children);
+            // Use one hanging indent for the whole list, including 9 → 10.
+            // Reserve a real column so wide markers never overlap prose.
+            let indent = if let Some(first) = start {
+                let last = first.saturating_add(children.len().saturating_sub(1) as u64);
+                let digits = last.max(1).ilog10() + 1;
+                (digits as f32 * 10. + 14.).max(27.)
+            } else if depth == 0 {
+                27.
+            } else {
+                20.
+            };
             let list = div()
                 .id(SharedString::from(format!("list:{key}")))
                 .role(gpui::Role::List)
@@ -2166,16 +2198,7 @@ fn render(
                 .flex()
                 .flex_col()
                 .min_w_0()
-                .pl(px(21.))
-                // Browser list/body margins collapse; GPUI flex gaps do not.
-                .pt(px(if task_list {
-                    0.
-                } else if depth == 0 {
-                    1.5
-                } else {
-                    3.5
-                }))
-                .gap(px(if task_list { 3.5 } else { 13. }))
+                .gap(px(if task_list { 3.5 } else { 0. }))
                 .children(children.iter().enumerate().map(|(index, child)| {
                     let body = if let Node::Container(Tag::Item, body) = child {
                         body.as_slice()
@@ -2203,15 +2226,14 @@ fn render(
                         .role(gpui::Role::ListItem)
                         .aria_position_in_set(index + 1)
                         .aria_size_of_set(children.len())
-                        .relative()
                         .flex()
                         .items_start()
                         .min_w_0()
                         .when_some(task, |item, checked| {
-                            item.gap(px(8.)).child(
+                            item.gap(px(indent - 13.)).child(
                                 div()
                                     .size(px(13.))
-                                    .mt(px(3.))
+                                    .mt(px(5.))
                                     .flex_shrink_0()
                                     .rounded(px(2.))
                                     .border_1()
@@ -2241,10 +2263,17 @@ fn render(
                             item.child(
                                 div()
                                     .id(SharedString::from(format!("list-marker:{key}:{index}")))
+                                    .debug_selector({
+                                        let selector = format!("list-marker:{key}:{index}");
+                                        move || selector.clone()
+                                    })
                                     .role(gpui::Role::ListMarker)
                                     .aria_label(SharedString::from(marker.clone()))
-                                    .absolute()
-                                    .left(px(-16.))
+                                    .w(px(indent))
+                                    .pr(px(if start.is_some() { 8. } else { 3. }))
+                                    .when(start.is_some(), |marker| marker.text_right())
+                                    .when(start.is_none(), |marker| marker.text_center())
+                                    .whitespace_nowrap()
                                     .flex_shrink_0()
                                     .child(marker),
                             )
@@ -2253,24 +2282,12 @@ fn render(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .when(task.is_some(), |element| {
-                                    element.pt(px(14.)).pb(px(
-                                        if matches!(
-                                            body.last(),
-                                            Some(Node::Container(Tag::List(_), _))
-                                        ) {
-                                            3.5
-                                        } else {
-                                            14.
-                                        },
-                                    ))
-                                })
                                 .child(stack(
                                     &body,
                                     &format!("{key}:{index}"),
                                     ink,
                                     theme,
-                                    14.,
+                                    if body.iter().any(|n| matches!(n, Node::Container(Tag::List(_), _))) { 2. } else { 8. },
                                     context,
                                 )),
                         )
@@ -2431,32 +2448,33 @@ fn render(
             div()
                 .w_full()
                 .min_w_0()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(theme.border_soft)
-                .bg(theme.inset)
+                .rounded(px(12.))
+                .bg(theme.text.opacity(0.05))
                 .overflow_hidden()
                 .child(
                     div()
+                        .min_w_0()
                         .px(px(10.))
-                        .py(px(5.))
+                        .h(px(37.))
+                        .pt(px(4.))
                         .text_size(px(12.))
                         .line_height(px(22.75))
-                        .border_b_1()
-                        .border_color(theme.border_soft)
                         .text_color(ink.opacity(0.62))
-                        .bg(theme.inset)
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(6.))
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .font(theme::markdown_code_font())
                                 .child(SharedString::from(language)),
                         )
                         .child(
                             div()
                                 .flex()
+                                .flex_shrink_0()
                                 .items_center()
                                 .gap(px(2.))
                                 .child(toggle)
@@ -2469,10 +2487,9 @@ fn render(
         Tag::Table(_) => {
             let widths = table_widths(children, key, ink, theme, context);
             let virtual_rows = PlainTableRows::new(children, key, &widths, ink, theme, context);
-            let shrink = table_shrink_factors(&widths);
             let minimum_width = widths.iter().map(|column| {
                 if virtual_rows.is_some() { column.maximum } else { column.minimum }
-            }).sum::<f32>() + 1.;
+            }).sum::<f32>();
             let table_key = format!("table:{key}");
             let focus = control_focus(&table_key, context);
             let scroll = context
@@ -2495,10 +2512,8 @@ fn render(
                 .aria_column_count(widths.len())
                 .w_full()
                 .min_w(px(minimum_width))
-                .border_l_1()
-                .border_color(theme.border_soft)
-                .text_size(px(12.25))
-                .line_height(px(22.75))
+                .text_size(px(TABLE_FONT_SIZE))
+                .line_height(px(PROSE_LEADING))
                 .map(|table| match virtual_rows {
                     Some(rows) => table.child(rows),
                     None => table.children(children.iter().enumerate().map(|(index, row)| {
@@ -2525,7 +2540,7 @@ fn render(
                             let cell_id = format!("table-cell:{key}:{index}:{column}");
                             let cell_debug = cell_id.clone();
                             let cell_label = table_cell_label(body, header, index, column);
-                            table_column(widths[column], shrink[column])
+                            table_column(widths[column].minimum, column, widths.len(), header, theme.text.opacity(0.15))
                                 .id(SharedString::from(cell_id))
                                 .debug_selector(move || cell_debug.clone())
                                 .role(table_cell_role(header))
@@ -2538,22 +2553,13 @@ fn render(
                                 .flex()
                                 .flex_col()
                                 .justify_center()
-                                // Grow in proportion to max-content widths;
-                                // between min/max, shrink by each column's
-                                // available range rather than by text length.
-                                .border_b_1()
-                                .border_r_1()
-                                .when(index == 0, |cell| cell.border_t_1())
-                                .border_color(theme.border_soft)
-                                .px(px(10.))
-                                .py(px(6.))
                                 .child(table_cell(
                                     body,
                                     &format!("{key}:{index}:{column}"),
                                     ink,
                                     theme,
                                     if header {
-                                        FontWeight::BOLD
+                                        FontWeight::SEMIBOLD
                                     } else {
                                         FontWeight::NORMAL
                                     },
@@ -2704,39 +2710,40 @@ fn prepared_document(
     theme: &Theme,
     context: &mut RenderContext,
 ) -> AnyElement {
-    if prepared.sections.len() > 1 {
-        let streaming = context.streaming;
-        let mut body = div().flex().flex_col().min_w_0().gap(px(14.));
-        for (index, section) in prepared.sections.iter().enumerate() {
+    let assistant = !context.user && context.answer.is_some();
+    let mut body = div().min_w_0().flex().flex_col();
+    // Section boundaries are an incremental parsing detail. Give the same
+    // pair of blocks the same gap in a live section, a replay or separate rows.
+    let streaming = context.streaming;
+    let mut previous = None;
+    for (index, section) in prepared.sections.iter().enumerate() {
+        let section_key;
+        let key = if prepared.sections.len() > 1 {
             context.streaming = section.streaming;
-            body = body.child(parsed_document(
-                &section.nodes,
-                &format!("{key}:block:{index}"),
-                ink,
-                theme,
-                context,
-            ));
+            section_key = format!("{key}:block:{index}");
+            section_key.as_str()
+        } else {
+            key
+        };
+        for (i, node) in section.nodes.iter().enumerate() {
+            let edge = BlockEdge::of(node);
+            let gap = previous.map_or(0., |prev| if assistant { edge.gap_after(prev) } else { 14. });
+            // Horizontal viewports must stay direct flex children so their
+            // intrinsic width cannot expand the containing block.
+            if gap > 0. {
+                body = body.child(div().flex_shrink_0().h(px(gap)));
+            }
+            body = body.child(render(node, &format!("{key}:{i}"), ink, theme, context));
+            previous = Some(edge);
         }
-        context.streaming = streaming;
-        body.into_any_element()
-    } else {
-        parsed_document(prepared.nodes(), key, ink, theme, context)
     }
-}
-
-fn parsed_document(
-    nodes: &[Node],
-    key: &str,
-    ink: gpui::Rgba,
-    theme: &Theme,
-    context: &mut RenderContext,
-) -> AnyElement {
+    context.streaming = streaming;
     div()
         .min_w_0()
-        .text_size(px(14.))
-        .line_height(px(22.75))
+        .text_size(px(if assistant { ANSWER_SIZE } else { 14. }))
+        .line_height(px(PROSE_LEADING))
         .text_color(ink)
-        .child(stack(nodes, key, ink, theme, 14., context))
+        .child(body)
         .into_any_element()
 }
 
@@ -2797,16 +2804,18 @@ mod tests {
     }
 
     #[test]
-    fn rust_type_tokens_use_the_github_type_palette() {
+    fn rust_type_tokens_use_the_default_modern_type_palette() {
         let light = Theme::from_profile(vela_core::appearance::profile("daybreak"));
         let dark = Theme::from_profile(vela_core::appearance::profile("midnight"));
         assert_eq!(
             syntax_color(crate::syntax::SyntaxToken::Type, &light),
-            gpui::rgb(0x953800)
+            gpui::rgb(0x953800),
+            "Daybreak's vibrant light type colour"
         );
         assert_eq!(
             syntax_color(crate::syntax::SyntaxToken::Type, &dark),
-            gpui::rgb(0xffa657)
+            gpui::rgb(0x4ec9b0),
+            "Dark Modern entity.name.type"
         );
     }
 
@@ -2848,7 +2857,7 @@ mod tests {
         assert!(
             text.runs
                 .iter()
-                .any(|run| run.font.weight == FontWeight::MEDIUM)
+                .any(|run| run.font.weight == FontWeight::SEMIBOLD)
         );
     }
     struct CodeControlFixture {
@@ -3081,7 +3090,7 @@ mod tests {
                 cx,
                 owner: None,
                 user: false,
-                streaming: true,
+                streaming: self.block.streaming,
                 list_depth: 0,
                 list: None,
                 answer: Some(Arc::from("answer")),
@@ -3104,7 +3113,8 @@ mod tests {
                 on_change: std::rc::Rc::new(|_, _, _| {}),
             }));
             div()
-                .w(px(460.))
+                .debug_selector(|| "streaming-prose".into())
+                .w_full()
                 .child(document(self.source, &self.block.id, theme.text, &theme, &mut context))
         }
     }
@@ -3169,8 +3179,8 @@ mod tests {
         draw(cx);
     }
 
-    /// A streaming answer paints one document per split section. The projection
-    /// must walk those sections in the same order, including the healed tail.
+    /// The projection must walk sections in the same order as the renderer,
+    /// including the healed tail. A cold replay has no section boundaries.
     #[gpui::test]
     fn streaming_answer_prose_projection_matches_sectioned_paint_order(
         cx: &mut gpui::TestAppContext,
@@ -3181,14 +3191,22 @@ mod tests {
             source,
             block: answer_block("answer-streaming", source, true),
         });
-        cx.simulate_resize(size(px(520.), px(900.)));
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.draw(point(px(0.), px(0.)), size(px(520.), px(900.)), |_, _| {
+        let draw = |cx: &mut gpui::VisualTestContext, width: f32, live: bool| {
+            view.update(cx, |view, cx| {
+                view.ui = MarkdownUi::default();
+                view.block.streaming = live;
+                cx.notify();
+            });
+            cx.draw(point(px(0.), px(0.)), size(px(width), px(900.)), |_, _| {
                 view.clone().into_any_element()
             });
+            let body = cx.debug_bounds("streaming-prose").unwrap();
+            let last = if live { "label:answer-streaming:block:3:0" } else { "label:answer-streaming:3" };
+            cx.debug_bounds(last).unwrap().bottom() - body.top()
         };
-        draw(cx);
-        draw(cx);
+        for width in [180., 280., 450., 796.] {
+            assert_eq!(draw(cx, width, true), draw(cx, width, false), "replay at {width}px");
+        }
     }
 
     struct AnswerFocusFixture {
@@ -3412,12 +3430,12 @@ mod tests {
                 },
             ];
             snap_table_columns(&mut columns, 1.);
-            let shrink = table_shrink_factors(&columns);
+            let count = columns.len();
             div()
                 .flex()
                 .w(px(columns.iter().map(|column| column.minimum).sum()))
                 .children(columns.into_iter().enumerate().map(|(index, column)| {
-                    table_column(column, shrink[index])
+                    table_column(column.minimum, index, count, false, Theme::default().border_soft)
                         .h(px(20.))
                         .debug_selector(move || format!("recorded-table-column:{index}"))
                 }))
@@ -4483,10 +4501,10 @@ mod tests {
             result
                 .runs
                 .iter()
-                .any(|run| run.font.weight == FontWeight::MEDIUM
+                .any(|run| run.font.weight == FontWeight::SEMIBOLD
                     && run.font.style == gpui::FontStyle::Italic)
         );
-        assert_eq!(result.runs.last().unwrap().font.weight, FontWeight::MEDIUM);
+        assert_eq!(result.runs.last().unwrap().font.weight, FontWeight::NORMAL);
         for base in [FontWeight::NORMAL, FontWeight::SEMIBOLD, FontWeight::BOLD] {
             let mut styled = Inline::default();
             flatten(
@@ -4501,32 +4519,24 @@ mod tests {
             );
             assert_eq!(
                 styled.runs[0].font.weight,
-                FontWeight::MEDIUM,
-                "strong is an absolute medium weight in Source Markdown"
+                FontWeight::SEMIBOLD,
+                "strong must remain distinct from body text"
             );
             assert_eq!(
                 styled.runs.last().unwrap().font.weight,
-                FontWeight::MEDIUM,
-                "inline code is medium weight in Source Markdown"
+                FontWeight::NORMAL,
+                "inline code uses its own regular face even in a heading"
             );
         }
     }
 
     #[test]
-    fn heading_typography_matches_source_markdown() {
+    fn section_headings_are_never_smaller_than_answer_text() {
         use markdown::HeadingLevel::*;
-        let cases = [
-            (H1, 17., FontWeight::SEMIBOLD),
-            (H2, 15., FontWeight::SEMIBOLD),
-            (H3, 13., FontWeight::MEDIUM),
-            (H4, 13., FontWeight::MEDIUM),
-            (H5, 13., FontWeight::MEDIUM),
-            (H6, 13., FontWeight::MEDIUM),
-        ];
-        for (level, size, weight) in cases {
-            assert_eq!(heading_size(level), size);
-            assert_eq!(heading_weight(level), weight);
-        }
+        let sizes = [H1, H2, H3, H4, H5, H6].map(heading_size);
+        assert!(sizes.windows(2).all(|pair| pair[0] >= pair[1]));
+        assert!(heading_size(H3) > ANSWER_SIZE);
+        assert!(heading_size(H6) >= ANSWER_SIZE);
     }
 
     #[test]

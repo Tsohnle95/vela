@@ -5,8 +5,15 @@
 //! every non-whitespace token: JSON uses an order-preserving pretty printer and
 //! JavaScript/TypeScript/CSS-family files normalize indentation and trailing
 //! whitespace. Multiline strings, templates and block comments are left
-//! byte-for-byte intact. JSX and HTML are deliberately skipped because text
-//! whitespace is meaningful there.
+//! byte-for-byte intact. HTML is tokenized and reprinted so wrapped prose
+//! collapses to one logical line and structure indents; `pre`, `code`,
+//! `textarea`, `script`, `style` and comments stay verbatim. A start tag keeps
+//! its name, attributes, quoting and `/>` form, but whitespace between its
+//! attributes collapses so a hand-wrapped tag reprints on one line. A tag whose
+//! joined text exceeds the 80-column print width stays on that one line: the
+//! editor wraps it with a hanging indent, so this formatter does not implement
+//! Prettier's one-attribute-per-line mode (which would need exact hanging
+//! indentation).
 
 pub(super) struct Edit {
     pub range: std::ops::Range<usize>,
@@ -62,7 +69,7 @@ pub(super) fn selection_edit(
         }
         "html" | "htm" => {
             let depth = html_prefix_depth(&text[..range.start])?;
-            format_html_from(source, depth)
+            format_html_selection_from(source, depth)
         }
         _ => return None,
     };
@@ -259,60 +266,6 @@ fn format_json(text: &str) -> Option<String> {
     }
     out.push('\n');
     Some(out)
-}
-
-#[derive(Default)]
-struct HtmlState {
-    depth: usize,
-    raw: Option<String>,
-    comment: bool,
-}
-
-impl HtmlState {
-    fn format_line(&mut self, line: &str) -> String {
-        if let Some(tag) = self.raw.clone() {
-            let trimmed = line.trim_start();
-            let closing = format!("</{tag}");
-            if trimmed.to_ascii_lowercase().starts_with(&closing) {
-                self.depth = self.depth.saturating_sub(1);
-                self.raw = None;
-                format!("{}{}", "  ".repeat(self.depth), trimmed.trim_end())
-            } else {
-                line.to_owned()
-            }
-        } else if self.comment {
-            if line.contains("-->") {
-                self.comment = false;
-            }
-            line.to_owned()
-        } else {
-            let trimmed = line.trim_end();
-            if trimmed.trim().is_empty() {
-                String::new()
-            } else if !trimmed.trim_start().starts_with('<') {
-                // Text nodes collapse incidental leading whitespace in normal
-                // HTML flow; indent them with their containing tag so prose
-                // does not stay at column zero after Format Document.
-                format!("{}{}", "  ".repeat(self.depth), trimmed.trim())
-            } else {
-                let content = trimmed.trim_start();
-                let indent = self
-                    .depth
-                    .saturating_sub(usize::from(content.starts_with("</")));
-                let mut scan = HtmlScan::default();
-                scan_html_line(content, &mut self.depth, &mut scan);
-                if scan.comment {
-                    self.comment = true;
-                }
-                if let Some(tag) = scan.raw
-                    && !scan.raw_closed
-                {
-                    self.raw = Some(tag);
-                }
-                format!("{}{content}", "  ".repeat(indent))
-            }
-        }
-    }
 }
 
 #[derive(Default)]
@@ -1154,122 +1107,560 @@ fn format_html(text: &str) -> String {
 }
 
 fn format_html_from(text: &str, start_depth: usize) -> String {
+    format_html_with(text, start_depth, false)
+}
+
+/// Selection formatting keeps an already multi-line fragment multi-line so a
+/// reindent does not reflow the block the user selected.
+fn format_html_selection_from(text: &str, start_depth: usize) -> String {
+    format_html_with(text, start_depth, true)
+}
+
+fn format_html_with(text: &str, start_depth: usize, keep_multiline_roots: bool) -> String {
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let trailing = text.ends_with('\n');
-    let mut lines = text.split('\n').collect::<Vec<_>>();
-    if trailing {
-        lines.pop();
+    let document = html_parse(text);
+    if document.too_deep {
+        return text.to_owned();
     }
-    let mut state = HtmlState {
+    let mut printer = HtmlPrinter {
+        out: String::with_capacity(text.len() + 16),
+        eol,
         depth: start_depth,
-        ..Default::default()
     };
-    let mut out = String::with_capacity(text.len() + 16);
-    for (index, line) in lines.iter().enumerate() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let next = state.format_line(line);
-        if index > 0 {
-            out.push_str(eol);
-        }
-        out.push_str(&next);
+    printer.children(&document.nodes, keep_multiline_roots);
+    if text.ends_with('\n') && !printer.out.ends_with('\n') {
+        printer.out.push_str(eol);
     }
-    if trailing {
-        out.push_str(eol);
-    }
-    out
+    printer.out
 }
 
 fn html_prefix_depth(prefix: &str) -> Option<usize> {
-    let mut state = HtmlState::default();
-    for line in prefix.split('\n') {
-        state.format_line(line);
-    }
-    if state.raw.is_some() || state.comment {
-        None
-    } else {
-        Some(state.depth)
-    }
+    let document = html_parse(prefix);
+    (!document.incomplete).then_some(document.end_depth)
 }
 
-#[derive(Default)]
-struct HtmlScan {
+/// An element as it appears in the source. `open`/`close`/`raw` are exact
+/// slices except that `open` has the whitespace between its attributes
+/// collapsed (attribute text, quoting and `/>` are untouched), and verbatim
+/// content is never touched. Only whitespace between tokens changes when
+/// reprinting.
+struct HtmlElement {
+    open: String,
+    name: String,
+    close: Option<String>,
     raw: Option<String>,
-    raw_closed: bool,
-    comment: bool,
+    /// Byte offset just past the open tag; the source span between this and
+    /// the close tag tells selection formatting whether the element was
+    /// already spread over several lines.
+    open_end: usize,
+    /// The element spanned more than one source line.
+    multiline: bool,
+    /// A block-level element always starts its own line.
+    block: bool,
+    /// At least one child forces a break, so this element prints its open tag,
+    /// children and close tag on separate lines.
+    structural: bool,
+    children: Vec<HtmlNode>,
 }
 
-fn scan_html_line(line: &str, depth: &mut usize, scan: &mut HtmlScan) {
-    let chars = line.chars().collect::<Vec<_>>();
-    let mut index = 0usize;
-    while index < chars.len() {
-        if chars[index] != '<' {
-            index += 1;
-            continue;
-        }
-        if chars[index..].starts_with(&['<', '!', '-', '-']) {
-            if let Some(end) = line[index + 4..].find("-->") {
-                index += 4 + end + 3;
-            } else {
-                scan.comment = true;
-                return;
-            }
-            continue;
-        }
-        if chars[index..].starts_with(&['<', '!']) {
-            index = scan_tag_end(&chars, index);
-            continue;
-        }
-        let closing = chars.get(index + 1) == Some(&'/');
-        let name_start = index + if closing { 2 } else { 1 };
-        let mut name_end = name_start;
-        while name_end < chars.len()
-            && (chars[name_end].is_ascii_alphanumeric()
-                || matches!(chars[name_end], '-' | ':' | '_'))
-        {
-            name_end += 1;
-        }
-        if name_end == name_start {
-            index += 1;
-            continue;
-        }
-        let name = chars[name_start..name_end]
-            .iter()
-            .collect::<String>()
-            .to_ascii_lowercase();
-        let end = scan_tag_end(&chars, index);
-        let self_closing = end >= index + 2 && chars[end - 2] == '/';
-        if closing {
-            *depth = depth.saturating_sub(1);
-            if scan.raw.as_deref() == Some(name.as_str()) {
-                scan.raw_closed = true;
-            }
-        } else if !self_closing && !html_void(&name) {
-            *depth += 1;
-            if matches!(name.as_str(), "pre" | "script" | "style" | "textarea") {
-                scan.raw = Some(name);
-            }
-        }
-        index = end;
+impl HtmlElement {
+    fn forces_break(&self) -> bool {
+        self.block || self.structural
     }
 }
 
-fn scan_tag_end(chars: &[char], start: usize) -> usize {
-    let mut index = start + 1;
+enum HtmlNode {
+    Element(HtmlElement),
+    Text(String),
+    Comment(String),
+    /// Doctype, processing instruction, or another `<...>` declaration.
+    Declaration(String),
+    /// A closing tag with no matching opener, kept where the source had it.
+    StrayClose(String),
+}
+
+struct HtmlDocument {
+    nodes: Vec<HtmlNode>,
+    /// Elements still open at the end of the source (selection indentation).
+    end_depth: usize,
+    /// The source stopped inside a tag, comment or verbatim element.
+    incomplete: bool,
+    /// Nesting exceeded the printing bound; the document is left unchanged
+    /// rather than risking a deep recursion on the UI thread.
+    too_deep: bool,
+}
+
+/// Reprinting is recursive, so cap element nesting well below the thread's
+/// stack limit. Absurdly deep documents are returned unchanged.
+const HTML_MAX_DEPTH: usize = 512;
+
+/// Split the source into an element tree without dropping any token. HTML in
+/// the wild is not always well nested, so an unmatched close is kept as a
+/// stray node, and an element closed by an ancestor's end tag keeps its
+/// children but loses its close tag.
+fn html_parse(text: &str) -> HtmlDocument {
+    let mut nodes: Vec<HtmlNode> = Vec::new();
+    let mut stack: Vec<HtmlElement> = Vec::new();
+    let mut incomplete = false;
+    let mut too_deep = false;
+    let mut index = 0usize;
+    let mut text_start = 0usize;
+    while index < text.len() {
+        if text.as_bytes()[index] != b'<' {
+            index += 1;
+            continue;
+        }
+        let rest = &text[index..];
+        if rest.starts_with("<!--") {
+            if text_start < index {
+                html_push(
+                    &mut nodes,
+                    &mut stack,
+                    HtmlNode::Text(text[text_start..index].to_owned()),
+                );
+            }
+            if let Some(offset) = text[index + 4..].find("-->") {
+                let end = index + 4 + offset + 3;
+                html_push(
+                    &mut nodes,
+                    &mut stack,
+                    HtmlNode::Comment(text[index..end].to_owned()),
+                );
+                index = end;
+                text_start = index;
+            } else {
+                // Keep the unterminated comment byte-for-byte.
+                html_push(
+                    &mut nodes,
+                    &mut stack,
+                    HtmlNode::Comment(rest.to_owned()),
+                );
+                incomplete = true;
+                text_start = text.len();
+                break;
+            }
+        } else if rest.starts_with("<!") || rest.starts_with("<?") {
+            if text_start < index {
+                html_push(
+                    &mut nodes,
+                    &mut stack,
+                    HtmlNode::Text(text[text_start..index].to_owned()),
+                );
+            }
+            if let Some(end) = html_declaration_end(text, index) {
+                html_push(
+                    &mut nodes,
+                    &mut stack,
+                    HtmlNode::Declaration(text[index..end].to_owned()),
+                );
+                index = end;
+                text_start = index;
+            } else {
+                html_push(
+                    &mut nodes,
+                    &mut stack,
+                    HtmlNode::Declaration(rest.to_owned()),
+                );
+                incomplete = true;
+                text_start = text.len();
+                break;
+            }
+        } else if rest.starts_with("</") {
+            let name_end = html_tag_name_end(text, index + 2);
+            if name_end == index + 2 {
+                index += 1;
+                continue;
+            }
+            let Some(end) = html_tag_end(text, index) else {
+                if text_start < index {
+                    html_push(
+                        &mut nodes,
+                        &mut stack,
+                        HtmlNode::Text(text[text_start..index].to_owned()),
+                    );
+                }
+                html_push(&mut nodes, &mut stack, HtmlNode::Text(rest.to_owned()));
+                incomplete = true;
+                text_start = text.len();
+                break;
+            };
+            if text_start < index {
+                html_push(
+                    &mut nodes,
+                    &mut stack,
+                    HtmlNode::Text(text[text_start..index].to_owned()),
+                );
+            }
+            let name = text[index + 2..name_end].to_ascii_lowercase();
+            html_close(
+                text,
+                &mut nodes,
+                &mut stack,
+                &name,
+                text[index..end].to_owned(),
+                index,
+            );
+            index = end;
+            text_start = index;
+        } else if rest
+            .as_bytes()
+            .get(1)
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+        {
+            let name_end = html_tag_name_end(text, index + 1);
+            let Some(end) = html_tag_end(text, index) else {
+                if text_start < index {
+                    html_push(
+                        &mut nodes,
+                        &mut stack,
+                        HtmlNode::Text(text[text_start..index].to_owned()),
+                    );
+                }
+                html_push(&mut nodes, &mut stack, HtmlNode::Text(rest.to_owned()));
+                incomplete = true;
+                text_start = text.len();
+                break;
+            };
+            if text_start < index {
+                html_push(
+                    &mut nodes,
+                    &mut stack,
+                    HtmlNode::Text(text[text_start..index].to_owned()),
+                );
+            }
+            let name = text[index + 1..name_end].to_ascii_lowercase();
+            let open = html_reflow_start_tag(&text[index..end]);
+            let self_closing = open.trim_end().ends_with("/>");
+            index = end;
+            text_start = index;
+            if self_closing || html_void(&name) {
+                html_push(
+                    &mut nodes,
+                    &mut stack,
+                    HtmlNode::Element(HtmlElement {
+                        open,
+                        block: html_block(&name),
+                        name,
+                        open_end: end,
+                        multiline: false,
+                        close: None,
+                        raw: None,
+                        structural: false,
+                        children: Vec::new(),
+                    }),
+                );
+            } else if html_verbatim(&name) {
+                let (raw, close) = match html_raw_close(text, index, &name) {
+                    Some((close_start, close_end)) => {
+                        let content = text[index..close_start].to_owned();
+                        let close = text[close_start..close_end].to_owned();
+                        index = close_end;
+                        text_start = index;
+                        (content, Some(close))
+                    }
+                    None => {
+                        incomplete = true;
+                        text_start = text.len();
+                        (text[index..].to_owned(), None)
+                    }
+                };
+                html_push(
+                    &mut nodes,
+                    &mut stack,
+                    HtmlNode::Element(HtmlElement {
+                        open,
+                        block: html_block(&name),
+                        name,
+                        open_end: end,
+                        multiline: false,
+                        close,
+                        raw: Some(raw),
+                        structural: false,
+                        children: Vec::new(),
+                    }),
+                );
+                if incomplete {
+                    break;
+                }
+            } else {
+                stack.push(HtmlElement {
+                    open,
+                    block: html_block(&name),
+                    name,
+                    open_end: end,
+                    multiline: false,
+                    close: None,
+                    raw: None,
+                    structural: false,
+                    children: Vec::new(),
+                });
+                too_deep |= stack.len() > HTML_MAX_DEPTH;
+            }
+        } else {
+            index += 1;
+        }
+    }
+    if text_start < text.len() {
+        html_push(
+            &mut nodes,
+            &mut stack,
+            HtmlNode::Text(text[text_start..].to_owned()),
+        );
+    }
+    let end_depth = stack.len();
+    while !stack.is_empty() {
+        html_close_element(text, &mut nodes, &mut stack, text.len());
+    }
+    HtmlDocument {
+        nodes,
+        end_depth,
+        incomplete,
+        too_deep,
+    }
+}
+
+fn html_push(nodes: &mut Vec<HtmlNode>, stack: &mut [HtmlElement], node: HtmlNode) {
+    match stack.last_mut() {
+        Some(parent) => parent.children.push(node),
+        None => nodes.push(node),
+    }
+}
+
+fn html_close_element(
+    text: &str,
+    nodes: &mut Vec<HtmlNode>,
+    stack: &mut Vec<HtmlElement>,
+    end: usize,
+) {
+    let Some(mut element) = stack.pop() else {
+        return;
+    };
+    element.multiline = text[element.open_end..end.max(element.open_end)].contains('\n');
+    element.structural = element.children.iter().any(|child| {
+        matches!(child, HtmlNode::Element(nested) if nested.forces_break())
+    });
+    html_push(nodes, stack, HtmlNode::Element(element));
+}
+
+fn html_close(
+    text: &str,
+    nodes: &mut Vec<HtmlNode>,
+    stack: &mut Vec<HtmlElement>,
+    name: &str,
+    close: String,
+    close_start: usize,
+) {
+    let Some(position) = stack.iter().rposition(|element| element.name == name) else {
+        html_push(nodes, stack, HtmlNode::StrayClose(close));
+        return;
+    };
+    while stack.len() > position + 1 {
+        html_close_element(text, nodes, stack, close_start);
+    }
+    let Some(mut element) = stack.pop() else {
+        return;
+    };
+    element.close = Some(close);
+    element.multiline = text[element.open_end..close_start.max(element.open_end)].contains('\n');
+    element.structural = element.children.iter().any(|child| {
+        matches!(child, HtmlNode::Element(nested) if nested.forces_break())
+    });
+    html_push(nodes, stack, HtmlNode::Element(element));
+}
+
+fn html_tag_name_end(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut index = start;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b':' | b'_' | b'.') {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    index
+}
+
+/// Byte index just past the `>` that closes the tag starting at `start`,
+/// skipping over quoted attribute values so `>` inside a value is safe.
+fn html_tag_end(text: &str, start: usize) -> Option<usize> {
     let mut quote: Option<char> = None;
-    while index < chars.len() {
-        let ch = chars[index];
+    for (offset, ch) in text[start..].char_indices() {
+        match quote {
+            Some(end) if ch == end => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '>' => return Some(start + offset + 1),
+            None => {}
+        }
+    }
+    None
+}
+
+/// Reprint a start tag with its attributes laid out on one logical line.
+///
+/// Only whitespace *between* attributes changes: every run outside a quoted
+/// value collapses to a single space, and trailing whitespace before `>` drops
+/// so `<meta ...\n>` closes cleanly. Quoted values are copied byte-for-byte,
+/// including any newline inside them, so a value that genuinely spans lines
+/// keeps the tag multi-line. The tag name, attribute order, quote characters
+/// and the presence or absence of a space before `/>` are preserved, and the
+/// reflow is idempotent because a tag that is already single-line has no runs
+/// left to collapse.
+fn html_reflow_start_tag(tag: &str) -> String {
+    if !tag.starts_with('<') || tag.len() < 2 {
+        return tag.to_owned();
+    }
+    let name_end = html_tag_name_end(tag, 1);
+    if name_end == 1 {
+        return tag.to_owned();
+    }
+    // The final `>` is the tag terminator; everything before it is body. For a
+    // self-closing tag the `/` is an ordinary body character, so existing
+    // whitespace before it becomes one space and `/>` stays intact.
+    let body_end = tag.len() - 1;
+    let mut out = String::with_capacity(tag.len());
+    out.push_str(&tag[..name_end]);
+    let mut quote: Option<char> = None;
+    let mut pending_space = false;
+    for ch in tag[name_end..body_end].chars() {
         if let Some(end) = quote {
+            out.push(ch);
             if ch == end {
                 quote = None;
             }
-        } else if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-        } else if ch == '>' {
-            return index + 1;
+            continue;
         }
-        index += 1;
+        match ch {
+            '"' | '\'' => {
+                if pending_space {
+                    out.push(' ');
+                    pending_space = false;
+                }
+                out.push(ch);
+                quote = Some(ch);
+            }
+            ch if ch.is_whitespace() => pending_space = true,
+            ch => {
+                if pending_space {
+                    out.push(' ');
+                    pending_space = false;
+                }
+                out.push(ch);
+            }
+        }
     }
-    chars.len()
+    // A pending space here is whitespace before the final `>`; drop it so a
+    // hard-wrapped closer does not leave `<tag ... >`.
+    out.push('>');
+    out
+}
+
+fn html_declaration_end(text: &str, start: usize) -> Option<usize> {
+    if text[start..].starts_with("<?") {
+        text[start..]
+            .find("?>")
+            .map(|offset| start + offset + 2)
+            .or_else(|| html_tag_end(text, start))
+    } else {
+        html_tag_end(text, start)
+    }
+}
+
+/// Find the close tag for a verbatim element, returning its exact span.
+fn html_raw_close(text: &str, from: usize, name: &str) -> Option<(usize, usize)> {
+    let mut search = from;
+    while let Some(offset) = text[search..].find("</") {
+        let start = search + offset;
+        let after = &text[start + 2..];
+        if after.len() >= name.len()
+            && after.is_char_boundary(name.len())
+            && after[..name.len()].eq_ignore_ascii_case(name)
+            && after[name.len()..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch == '>' || ch.is_ascii_whitespace())
+            && let Some(end) = html_tag_end(text, start)
+        {
+            return Some((start, end));
+        }
+        search = start + 2;
+    }
+    None
+}
+
+fn html_verbatim(name: &str) -> bool {
+    matches!(name, "pre" | "code" | "textarea" | "script" | "style")
+}
+
+/// Block-level elements: each one starts its own line. Inline elements stay
+/// inside their parent's prose line. Prose elements such as `p`, `li` and `td`
+/// are block-level too, but when their children are all inline they print as a
+/// single line so their text can be reflowed.
+fn html_block(name: &str) -> bool {
+    matches!(
+        name,
+        "html"
+            | "head"
+            | "body"
+            | "title"
+            | "meta"
+            | "link"
+            | "base"
+            | "header"
+            | "footer"
+            | "main"
+            | "section"
+            | "article"
+            | "nav"
+            | "aside"
+            | "div"
+            | "figure"
+            | "figcaption"
+            | "picture"
+            | "ul"
+            | "ol"
+            | "li"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "table"
+            | "caption"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "td"
+            | "th"
+            | "form"
+            | "fieldset"
+            | "legend"
+            | "details"
+            | "summary"
+            | "address"
+            | "blockquote"
+            | "p"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "pre"
+            | "script"
+            | "style"
+            | "textarea"
+            | "noscript"
+            | "template"
+            | "video"
+            | "audio"
+            | "canvas"
+            | "iframe"
+            | "object"
+            | "dialog"
+            | "hr"
+    )
 }
 
 fn html_void(name: &str) -> bool {
@@ -1290,6 +1681,212 @@ fn html_void(name: &str) -> bool {
             | "track"
             | "wbr"
     )
+}
+
+fn html_children_leading(children: &[HtmlNode]) -> bool {
+    children.first().is_some_and(html_node_leading)
+}
+
+fn html_children_trailing(children: &[HtmlNode]) -> bool {
+    children.last().is_some_and(html_node_trailing)
+}
+
+fn html_node_leading(node: &HtmlNode) -> bool {
+    match node {
+        HtmlNode::Text(text) => text.chars().next().is_some_and(char::is_whitespace),
+        // Verbatim content keeps its own edge whitespace inside the atom.
+        HtmlNode::Element(element) if element.raw.is_some() => false,
+        HtmlNode::Element(element) => html_children_leading(&element.children),
+        _ => false,
+    }
+}
+
+fn html_node_trailing(node: &HtmlNode) -> bool {
+    match node {
+        HtmlNode::Text(text) => text.chars().last().is_some_and(char::is_whitespace),
+        HtmlNode::Element(element) if element.raw.is_some() => false,
+        HtmlNode::Element(element) => html_children_trailing(&element.children),
+        _ => false,
+    }
+}
+
+/// One logical line of inline content. Whitespace runs collapse to a single
+/// space, leading/trailing whitespace is dropped at the line edges, and inline
+/// atoms keep their own significant edge whitespace.
+#[derive(Default)]
+struct HtmlRun {
+    text: String,
+    pending_space: bool,
+}
+
+impl HtmlRun {
+    fn push_text(&mut self, text: &str) {
+        for ch in text.chars() {
+            if ch.is_whitespace() {
+                self.pending_space = true;
+            } else {
+                if self.pending_space && !self.text.is_empty() {
+                    self.text.push(' ');
+                }
+                self.pending_space = false;
+                self.text.push(ch);
+            }
+        }
+    }
+
+    fn push_atom(&mut self, atom: &str, leading_space: bool, trailing_space: bool) {
+        self.pending_space |= leading_space;
+        if self.pending_space && !self.text.is_empty() {
+            self.text.push(' ');
+        }
+        self.pending_space = false;
+        self.text.push_str(atom);
+        self.pending_space = trailing_space;
+    }
+
+    fn finish(self) -> String {
+        self.text
+    }
+}
+
+struct HtmlPrinter<'a> {
+    out: String,
+    eol: &'a str,
+    depth: usize,
+}
+
+impl HtmlPrinter<'_> {
+    fn start_line(&mut self, depth: usize) {
+        if !self.out.is_empty() && !self.out.ends_with('\n') {
+            self.out.push_str(self.eol);
+        }
+        for _ in 0..depth {
+            self.out.push_str("  ");
+        }
+    }
+
+    fn line(&mut self, depth: usize, body: &str) {
+        self.start_line(depth);
+        self.out.push_str(body);
+    }
+
+    fn flush(&mut self, run: &mut HtmlRun) {
+        let text = std::mem::take(run).finish();
+        if !text.is_empty() {
+            self.line(self.depth, &text);
+        }
+    }
+
+    fn children(&mut self, children: &[HtmlNode], keep_multiline_roots: bool) {
+        let mut run = HtmlRun::default();
+        for child in children {
+            match child {
+                HtmlNode::Element(element)
+                    if keep_multiline_roots && element.multiline && element.raw.is_none() =>
+                {
+                    self.flush(&mut run);
+                    self.structural(element);
+                }
+                HtmlNode::Element(element) if element.forces_break() => {
+                    self.flush(&mut run);
+                    self.element(element);
+                }
+                HtmlNode::Element(element) => self.inline_element(element, &mut run),
+                HtmlNode::Text(text) => run.push_text(text),
+                HtmlNode::Comment(text)
+                | HtmlNode::Declaration(text)
+                | HtmlNode::StrayClose(text) => {
+                    self.flush(&mut run);
+                    self.line(self.depth, text);
+                }
+            }
+        }
+        self.flush(&mut run);
+    }
+
+    fn element(&mut self, element: &HtmlElement) {
+        if let Some(raw) = &element.raw {
+            self.raw_element(element, raw);
+        } else if element.structural {
+            self.structural(element);
+        } else {
+            let mut run = HtmlRun::default();
+            for child in &element.children {
+                self.inline_node(child, &mut run);
+            }
+            let mut line = element.open.clone();
+            line.push_str(&run.finish());
+            if let Some(close) = &element.close {
+                line.push_str(close);
+            }
+            self.line(self.depth, &line);
+        }
+    }
+
+    fn structural(&mut self, element: &HtmlElement) {
+        self.line(self.depth, &element.open);
+        self.depth += 1;
+        self.children(&element.children, false);
+        self.depth -= 1;
+        if let Some(close) = &element.close {
+            self.line(self.depth, close);
+        }
+    }
+
+    fn raw_element(&mut self, element: &HtmlElement, content: &str) {
+        let mut chunk = element.open.clone();
+        chunk.push_str(content);
+        if content.ends_with('\n') {
+            self.line(self.depth, &chunk);
+            if let Some(close) = &element.close {
+                self.start_line(self.depth);
+                self.out.push_str(close);
+            }
+            return;
+        }
+        // Content that does not end on a line boundary is copied exactly, so
+        // the close tag has to stay where the source put it.
+        if let Some(close) = &element.close {
+            chunk.push_str(close);
+        }
+        self.line(self.depth, &chunk);
+    }
+
+    fn inline_node(&mut self, node: &HtmlNode, run: &mut HtmlRun) {
+        match node {
+            HtmlNode::Element(element) => self.inline_element(element, run),
+            HtmlNode::Text(text) => run.push_text(text),
+            HtmlNode::Comment(text)
+            | HtmlNode::Declaration(text)
+            | HtmlNode::StrayClose(text) => run.push_atom(text, false, false),
+        }
+    }
+
+    fn inline_element(&mut self, element: &HtmlElement, run: &mut HtmlRun) {
+        if let Some(raw) = &element.raw {
+            let mut atom = element.open.clone();
+            atom.push_str(raw);
+            if let Some(close) = &element.close {
+                atom.push_str(close);
+            }
+            run.push_atom(&atom, false, false);
+            return;
+        }
+        let mut inner = HtmlRun::default();
+        for child in &element.children {
+            self.inline_node(child, &mut inner);
+        }
+        let mut atom = element.open.clone();
+        atom.push_str(&inner.finish());
+        if let Some(close) = &element.close {
+            atom.push_str(close);
+        }
+        run.push_atom(
+            &atom,
+            html_children_leading(&element.children),
+            html_children_trailing(&element.children),
+        );
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2350,6 +2947,16 @@ fn skip_regex(chars: &[char], start: usize) -> usize {
 mod tests {
     use super::*;
 
+    fn leading_spaces(line: &str) -> usize {
+        line.len() - line.trim_start_matches(' ').len()
+    }
+
+    fn line_with<'a>(text: &'a str, expected: &str) -> &'a str {
+        text.lines()
+            .find(|line| line.trim_start() == expected)
+            .unwrap_or_else(|| panic!("missing line {expected:?} in {text:?}"))
+    }
+
     #[test]
     fn json_formatting_preserves_key_order_and_number_spelling() {
         let source = r#"{"z":1.0,"a":[true,{"nested":"value"}],"empty":{}}"#;
@@ -2644,11 +3251,372 @@ mod tests {
     }
 
     #[test]
-    fn html_formatting_indents_prose_with_its_container() {
-        let source = "<section id=\"about\">\n<h2>Background</h2>\n<div class=\"section-body\">\n<p>I graduated from the program at <a href=\"https://example.com\">Northern Alberta</a> with a 4.0 GPA.\nMy work includes web design and development.\n</p>\n</div>\n</section>\n";
-        let expected = "<section id=\"about\">\n  <h2>Background</h2>\n  <div class=\"section-body\">\n    <p>I graduated from the program at <a href=\"https://example.com\">Northern Alberta</a> with a 4.0 GPA.\n      My work includes web design and development.\n    </p>\n  </div>\n</section>\n";
+    fn html_formatting_reflows_prose_and_aligns_structure() {
+        // Shaped like the user's portfolio document: prose inside `<p>` broken
+        // across four hand-wrapped lines, a `figure` under `div.img`, and
+        // closing tags left at the wrong column by hand editing.
+        let source = r#"<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="UTF-8">
+    <link rel="stylesheet" href="css/styles.css">
+    <title>Document</title>
+  </head>
+  <body>
+    <header>
+      <div class="content">
+        <h1>Tylon Sohnle</h1>
+        <p>I'm a web developer and designer based in
+          Alberta, Canada. I design and build websites, web applications, and custom
+        software, working on everything from the interfaces people interact
+          with to the systems that power them behind the scenes.</p>
+      </div>
+      <div class="img">
+        <figure>
+          <img src="img/ty-studio-photo.png">
+          <figcaption>
+            Working through design ideas with a client - photography by Olivia Laurent
+          </figcaption>
+        </figure>
+      </div>
+      </header>
+    <!--End of header-->
+    <pre>
+  keep   this
+     exactly
+</pre>
+  </body>
+    </html>
+"#;
+        let expected = r#"<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="UTF-8">
+    <link rel="stylesheet" href="css/styles.css">
+    <title>Document</title>
+  </head>
+  <body>
+    <header>
+      <div class="content">
+        <h1>Tylon Sohnle</h1>
+        <p>I'm a web developer and designer based in Alberta, Canada. I design and build websites, web applications, and custom software, working on everything from the interfaces people interact with to the systems that power them behind the scenes.</p>
+      </div>
+      <div class="img">
+        <figure>
+          <img src="img/ty-studio-photo.png">
+          <figcaption>Working through design ideas with a client - photography by Olivia Laurent</figcaption>
+        </figure>
+      </div>
+    </header>
+    <!--End of header-->
+    <pre>
+  keep   this
+     exactly
+    </pre>
+  </body>
+</html>
+"#;
+        let formatted = document("index.html", source).expect("HTML formats");
+        assert_eq!(formatted, expected);
+
+        // Prose is one logical line: the editor soft-wraps it, the formatter
+        // never inserts hard breaks mid-sentence.
+        let paragraph = formatted
+            .split_once("<p>I'm a web developer")
+            .and_then(|(_, rest)| rest.split_once("</p>"))
+            .map(|(body, _)| body)
+            .expect("paragraph present");
+        assert!(!paragraph.contains('\n'), "paragraph is still hard-wrapped");
+
+        // Every closer aligns with its opener; only root tags sit at column 0.
+        for (open, close) in [
+            ("<html>", "</html>"),
+            ("<head>", "</head>"),
+            ("<body>", "</body>"),
+            ("<header>", "</header>"),
+            ("<figure>", "</figure>"),
+        ] {
+            assert_eq!(
+                leading_spaces(line_with(&formatted, open)),
+                leading_spaces(line_with(&formatted, close)),
+                "{open} and {close} disagree"
+            );
+        }
+        assert_eq!(leading_spaces(line_with(&formatted, "</html>")), 0);
+        for line in formatted.lines() {
+            if !line.is_empty() && leading_spaces(line) == 0 {
+                assert!(
+                    matches!(line, "<!DOCTYPE html>" | "<html>" | "</html>"),
+                    "unexpected column-zero line: {line:?}"
+                );
+            }
+        }
+
+        // Verbatim blocks and comment bodies survive exactly.
+        let pre = formatted
+            .split_once("<pre>")
+            .and_then(|(_, rest)| rest.split_once("</pre>"))
+            .map(|(content, _)| content)
+            .expect("pre present");
+        // Only the indentation that precedes the close tag is added; every
+        // content byte is unchanged.
+        assert_eq!(pre.trim_end_matches(' '), "\n  keep   this\n     exactly\n");
+        assert!(formatted.contains("<!--End of header-->"));
+
+        // Idempotent.
+        assert_eq!(document("index.html", &formatted), None);
+        assert_eq!(super::format_html(&formatted), formatted);
+    }
+
+    #[test]
+    fn html_formatting_reflows_prose_in_the_documented_text_elements() {
+        let source = r#"<section>
+<ul>
+<li>Vela (2026), an IDE
+   bringing agents together.</li>
+</ul>
+<dl>
+<dt>Term
+  one</dt>
+<dd>Definition
+  text</dd>
+</dl>
+<table>
+<tr>
+<td>Cell
+  text</td>
+<th>Head
+  text</th>
+</tr>
+</table>
+<blockquote>Quote
+  text</blockquote>
+<label>Field
+  name</label>
+</section>
+"#;
+        let expected = r#"<section>
+  <ul>
+    <li>Vela (2026), an IDE bringing agents together.</li>
+  </ul>
+  <dl>
+    <dt>Term one</dt>
+    <dd>Definition text</dd>
+  </dl>
+  <table>
+    <tr>
+      <td>Cell text</td>
+      <th>Head text</th>
+    </tr>
+  </table>
+  <blockquote>Quote text</blockquote>
+  <label>Field name</label>
+</section>
+"#;
         assert_eq!(document("index.html", source).as_deref(), Some(expected));
         assert_eq!(document("index.html", expected), None);
+    }
+
+    #[test]
+    fn html_formatting_preserves_inline_spacing_entities_and_code() {
+        let source = "<div>\n<p>Call <a href=\"#top\">Vela (2026)</a>, before <strong>midnight</strong>.</p>\n<p>Use <code>a  &lt; b</code> here, <br>   and &amp; stay.</p>\n<p>Nested <em>inline\n  markup</em> stays together.</p>\n</div>\n";
+        let expected = "<div>\n  <p>Call <a href=\"#top\">Vela (2026)</a>, before <strong>midnight</strong>.</p>\n  <p>Use <code>a  &lt; b</code> here, <br> and &amp; stay.</p>\n  <p>Nested <em>inline markup</em> stays together.</p>\n</div>\n";
+        assert_eq!(document("index.html", source).as_deref(), Some(expected));
+        assert_eq!(document("index.html", expected), None);
+    }
+
+    #[test]
+    fn html_formatting_keeps_verbatim_blocks_comments_and_attributes() {
+        let source = r#"<div>
+<script>
+const re = /<div>/;
+if (a < b) { run(); }
+</script>
+<style>
+a > b { color: red; }
+</style>
+<textarea>
+  keep  this
+</textarea>
+<!-- keep
+   this comment
+  verbatim -->
+<div data-note="line one
+line two">x</div>
+</div>
+"#;
+        let expected = r#"<div>
+  <script>
+const re = /<div>/;
+if (a < b) { run(); }
+  </script>
+  <style>
+a > b { color: red; }
+  </style>
+  <textarea>
+  keep  this
+  </textarea>
+  <!-- keep
+   this comment
+  verbatim -->
+  <div data-note="line one
+line two">x</div>
+</div>
+"#;
+        assert_eq!(document("index.html", source).as_deref(), Some(expected));
+        assert_eq!(document("index.html", expected), None);
+    }
+
+    #[test]
+    fn html_formatting_joins_hard_wrapped_start_tag_attributes() {
+        // Shaped like the captured document: a `<meta>` split after
+        // `name="viewport"`, an `<svg>` split after `width="17"`, and a
+        // `<path>` split between two attributes.
+        let source = r#"<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport"
+content="width=device-width, initial-scale=1.0">
+</head>
+<body>
+<svg class="side-menu-button" width="17"
+height="17" viewBox="0 0 24 24" fill="none"
+stroke="currentColor"
+stroke-width="1.5">
+<path d="M12 2 2 7l10 5 10-5-10-5z" fill="none"
+stroke="currentColor" stroke-width="2"/>
+<path
+d="M2 2h20v20H2z"
+/>
+</svg>
+<pre>
+  keep   this
+     exactly
+</pre>
+<script>
+const re = /<div>/;
+if (a < b) { run(); }
+</script>
+<!-- keep
+  this comment -->
+<div data-note="line one
+line two">x</div>
+</body>
+</html>
+"#;
+        let formatted = document("index.html", source).expect("HTML formats");
+
+        // Every wrapped start tag is one logical line, attributes separated by
+        // single spaces, with attribute text byte-identical to the source.
+        for (prefix, expected) in [
+            (
+                "<meta",
+                r#"<meta name="viewport" content="width=device-width, initial-scale=1.0">"#,
+            ),
+            (
+                "<svg",
+                r#"<svg class="side-menu-button" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">"#,
+            ),
+            (
+                r#"<path d="M12"#,
+                r#"<path d="M12 2 2 7l10 5 10-5-10-5z" fill="none" stroke="currentColor" stroke-width="2"/>"#,
+            ),
+            (
+                r#"<path d="M2"#,
+                r#"<path d="M2 2h20v20H2z" />"#,
+            ),
+        ] {
+            let start = formatted
+                .find(prefix)
+                .unwrap_or_else(|| panic!("missing {prefix:?} in {formatted:?}"));
+            let end = super::html_tag_end(&formatted, start).expect("tag terminates");
+            let tag = &formatted[start..end];
+            assert!(!tag.contains('\n'), "tag still hard-wrapped: {tag:?}");
+            assert_eq!(tag, expected, "attribute layout changed");
+        }
+
+        // Verbatim content, comments and a genuinely multi-line quoted value
+        // survive byte-for-byte; the quoted newline keeps its tag multi-line.
+        assert!(formatted.contains("<!-- keep\n  this comment -->"));
+        let pre = formatted
+            .split_once("<pre>")
+            .and_then(|(_, rest)| rest.split_once("</pre>"))
+            .map(|(content, _)| content)
+            .expect("pre present");
+        assert_eq!(pre.trim_end_matches(' '), "\n  keep   this\n     exactly\n");
+        assert!(formatted.contains("const re = /<div>/;"));
+        assert!(formatted.contains("if (a < b) { run(); }"));
+        assert!(formatted.contains("<div data-note=\"line one\nline two\">x</div>"));
+
+        // Formatting twice equals formatting once.
+        assert_eq!(super::format_html(&formatted), formatted);
+        assert_eq!(document("index.html", &formatted), None);
+    }
+
+    #[test]
+    fn html_formatting_does_not_add_or_drop_whitespace_inside_attributes() {
+        let source = "<div>\n<input\n  type=\"text\"\n  value=\"a  b\" />\n<img src='x'/>\n</div>\n";
+        let formatted = document("index.html", source).expect("HTML formats");
+        assert!(
+            formatted.contains("<input type=\"text\" value=\"a  b\" />"),
+            "value whitespace or self-closing form changed: {formatted:?}"
+        );
+        assert!(
+            formatted.contains("<img src='x'/>"),
+            "quote style or `/>` adjacency changed: {formatted:?}"
+        );
+        assert_eq!(super::format_html(&formatted), formatted);
+    }
+
+    #[test]
+    fn html_formatting_keeps_unmatched_closing_tags_and_never_drops_content() {
+        let source = "<html>\n<body>\n<div>\n<p>text</p>\n</span>\n</body>\n</html>\n";
+        let formatted = document("index.html", source).expect("HTML formats");
+        assert!(formatted.contains("</span>"), "stray close was dropped");
+        assert!(formatted.contains("<p>text</p>"));
+        assert_eq!(leading_spaces(line_with(&formatted, "</html>")), 0);
+        assert_eq!(document("index.html", &formatted), None);
+    }
+
+    #[test]
+    fn html_formatting_does_not_indent_void_or_self_closing_tags() {
+        let source = "<div>\n<span>a</span>\n<hr>\n<div/>\n<img src=\"x\">\n</div>\n";
+        let expected = "<div>\n  <span>a</span>\n  <hr>\n  <div/>\n  <img src=\"x\">\n</div>\n";
+        assert_eq!(document("index.html", source).as_deref(), Some(expected));
+        assert_eq!(document("index.html", expected), None);
+    }
+
+    #[test]
+    fn html_formatting_keeps_unterminated_constructs_and_refuses_to_recurse_deeply() {
+        let compact = |text: &str| {
+            text.chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>()
+        };
+        for source in [
+            "<div><!-- no close\nstill comment\n",
+            "<div>\n<span\n",
+            "<div>a < b</div>\n",
+            "<pre>no close\n  keep\n",
+            "<div>\n</span>\n</div>\n",
+        ] {
+            let formatted = super::format_html(source);
+            assert_eq!(
+                compact(&formatted),
+                compact(source),
+                "content changed: {source:?} -> {formatted:?}"
+            );
+            assert_eq!(
+                super::format_html(&formatted),
+                formatted,
+                "not idempotent: {source:?}"
+            );
+        }
+
+        // Pathological nesting is returned unchanged instead of recursing.
+        let deep = format!("{}{}\n", "<div>".repeat(600), "</div>".repeat(600));
+        assert_eq!(super::format_html(&deep), deep);
+        assert_eq!(document("index.html", &deep), None);
     }
 
     #[test]
