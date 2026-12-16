@@ -1,5 +1,4 @@
-//! Context-owned, lazy observed-change review, matching the archived Electron
-//! `ChangesView` metric-for-metric. Diff work is scheduled off the render path.
+//! Context-owned review. Inventory and visible text diffs run off the UI thread.
 use crate::{
     preformatted::PreformattedText,
     theme::{self, Theme},
@@ -7,7 +6,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap},
     ops::Range,
     rc::Rc,
@@ -16,6 +15,7 @@ use std::{
 use vela_engine::{
     changes::{LineDiff, LineKind, Review, tree_rows},
     observation::{Baseline, ObservedFile},
+    git::{ChangeKind, ReviewIndex},
 };
 
 pub(crate) enum Event {
@@ -211,6 +211,7 @@ fn number_color(kind: LineKind, theme: &Theme) -> Rgba {
 /// `--diffs-bg-separator`: the theme mixes the editor surface with the diff
 /// mixer (white) — invisible on the light surface and a raised strip in dark.
 fn band_surface(theme: &Theme) -> Rgba {
+    if theme.is_crisp() { return theme.text.opacity(0.035); }
     oklab_mix(
         theme::color("#ffffff"),
         theme.editor,
@@ -240,6 +241,8 @@ fn status_label(file: &ObservedFile) -> &'static str {
         "Deleted"
     } else if matches!(file.baseline, Baseline::Unknown) {
         "Observed"
+    } else if matches!(file.baseline, Baseline::Known { existed: false, .. }) {
+        "Added"
     } else {
         "Modified"
     }
@@ -416,12 +419,68 @@ struct LineView {
 }
 
 struct ViewDiff {
-    data: LineDiff,
-    views: Vec<LineView>,
+    data: Arc<LineDiff>,
+    language: Option<&'static str>,
+    views: RefCell<HashMap<usize, Rc<LineView>>>,
     /// Collapsed unchanged regions, in file order.
     bands: Vec<Band>,
     /// Widest shaped line at 12px mono; the horizontal extent when wrap is off.
-    width: Pixels,
+    width: Cell<Option<Pixels>>,
+}
+
+impl ViewDiff {
+    // GPUI only asks for visible rows and a small overscan. Never tokenize
+    // thousands of folded lines to show a single replacement.
+    fn line(&self, index: usize) -> Option<Rc<LineView>> {
+        let line = self.data.lines.get(index)?;
+        Some(self.views.borrow_mut().entry(index).or_insert_with(|| {
+            let display = expand_tabs(display_text(&line.text));
+            let spans = self.language
+                .map(|language| crate::syntax::highlight(language, &display))
+                .unwrap_or_default();
+            Rc::new(LineView { display: display.into(), spans })
+        }).clone())
+    }
+
+    // Only unwrapped sections need a horizontal extent. Measure once, away
+    // from paint, and publish only if this revision is still mounted.
+    fn horizontal_extent(self: &Rc<Self>, cx: &mut Context<ChangesView>) -> Pixels {
+        if let Some(width) = self.width.get() {
+            return width;
+        }
+        self.width.set(Some(px(0.)));
+        let owner = Rc::downgrade(self);
+        let data = self.data.clone();
+        let system = cx.text_system().clone();
+        let font = theme::source_editor_font();
+        let color = Theme::default().text.into();
+        let work = cx.background_executor().spawn(async move {
+            let system = WindowTextSystem::new(system);
+            let mut width = px(0.);
+            for line in &data.lines {
+                let display = expand_tabs(display_text(&line.text));
+                if display.is_empty() { continue; }
+                let run = TextRun {
+                    len: display.len(),
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                width = width.max(system.shape_line(display.into(), px(DIFF_FONT_SIZE), &[run], None).width());
+            }
+            width
+        });
+        cx.spawn(async move |view, cx| {
+            let width = work.await;
+            if let Some(diff) = owner.upgrade() {
+                diff.width.set(Some(width));
+                let _ = view.update(cx, |_, cx| cx.notify());
+            }
+        }).detach();
+        px(0.)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -550,11 +609,18 @@ impl ActionStyle {
 pub(crate) struct ChangesView {
     pub directory: String,
     review: Review,
+    git: Option<ReviewIndex>,
+    scanning: bool,
+    rescan: bool,
+    scan_failed: bool,
+    tabs: ScrollHandle,
+    show_tree: bool,
+    width: f32,
     collapsed_dirs: BTreeSet<String>,
     collapsed_sections: BTreeSet<String>,
     selected: Option<String>,
     wrap: bool,
-    diffs: HashMap<String, Arc<ViewDiff>>,
+    diffs: HashMap<String, Rc<ViewDiff>>,
     pending: HashMap<String, uuid::Uuid>,
     /// Sections whose cached diff no longer matches the observed content. The
     /// stale rows stay in the list until the replacement lands, so an edit never
@@ -568,8 +634,6 @@ pub(crate) struct ChangesView {
     unavailable: BTreeSet<String>,
     /// Per-section revealed band lines (front, back) keyed by band order.
     expanded: HashMap<String, Vec<(usize, usize)>>,
-    /// Sections the last frame asked for; drained off the render path.
-    diff_requests: Vec<String>,
     rows: Vec<Row>,
     list: ListState,
     tree_list: ListState,
@@ -595,6 +659,13 @@ impl ChangesView {
         let mut view = Self {
             directory,
             review,
+            git: None,
+            scanning: false,
+            rescan: false,
+            scan_failed: false,
+            tabs: ScrollHandle::new(),
+            show_tree: false,
+            width: 900.,
             collapsed_dirs: BTreeSet::new(),
             collapsed_sections: BTreeSet::new(),
             selected: None,
@@ -606,7 +677,6 @@ impl ChangesView {
             hovered_row: None,
             unavailable: BTreeSet::new(),
             expanded: HashMap::new(),
-            diff_requests: Vec::new(),
             rows: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(600.)),
             tree_list: ListState::new(0, ListAlignment::Top, px(120.)),
@@ -626,32 +696,140 @@ impl ChangesView {
         view
     }
 
-    /// Source unmounts the Changes view when it closes, so collapse, wrap,
-    /// selection, per-section scroll and cached diffs start fresh each open.
+    /// Reopen with fresh presentation state. The workspace owns the text
+    /// and in-flight work, which stay valid across a panel toggle.
     pub fn reset_transient(&mut self, cx: &mut Context<Self>) {
+        self.show_tree = false;
+        self.tabs = ScrollHandle::new();
         self.collapsed_dirs.clear();
         self.collapsed_sections.clear();
         self.selected = None;
         self.wrap = true;
-        self.diffs.clear();
-        self.pending.clear();
-        self.stale.clear();
         self.hovered_band = None;
         self.hovered_row = None;
         self.unavailable.clear();
         self.expanded.clear();
-        self.diff_requests.clear();
         self.section_horizontal.clear();
         self.clear_selection();
         self.line_geometry.borrow_mut().clear();
         self.rebuild();
+        self.prime(cx);
         self.list.scroll_to(ListOffset::default());
         self.tree_list.scroll_to(ListOffset::default());
         cx.notify();
     }
 
+    pub fn set_width(&mut self, width: f32) {
+        self.width = width;
+    }
+
+    /// Prime a bounded first screen even when the panel is closed. Further
+    /// sections are requested by the virtual list as they become visible.
+    fn prime(&mut self, cx: &mut Context<Self>) {
+        let paths = self.rows.iter().filter_map(|row| match row {
+            Row::Header(path) if !self.collapsed_sections.contains(path)
+                && !self.unavailable.contains(path) => Some(path.clone()),
+            _ => None,
+        }).take(4).collect::<Vec<_>>();
+        for path in paths {
+            self.compute(path, cx);
+        }
+    }
+
+    pub fn warm(&mut self, cx: &mut Context<Self>) {
+        self.prime(cx);
+        self.refresh_index(cx);
+    }
+
+    // Opening the view joins a warm-up already underway. Watcher events
+    // and explicit refreshes still request a follow-up scan.
+    pub fn ensure_index(&mut self, cx: &mut Context<Self>) {
+        if !self.scanning {
+            self.refresh_index(cx);
+        }
+    }
+
+    pub fn refresh_index(&mut self, cx: &mut Context<Self>) {
+        if self.scanning {
+            self.rescan = true;
+            return;
+        }
+        self.scanning = true;
+        let root = std::path::PathBuf::from(&self.directory);
+        let job = cx.background_executor().spawn(async move {
+            vela_engine::git::review_index(&root)
+        });
+        cx.spawn(async move |owner, cx| {
+            let result = job.await;
+            let _ = owner.update(cx, |view, cx| {
+                view.scanning = false;
+                let rescan = std::mem::take(&mut view.rescan);
+                view.scan_failed = result.is_err();
+                if let Ok(index) = result {
+                    if view.git.is_some() || index.is_some() {
+                        // Preserve mounted rows and scroll anchors until fresh text is ready.
+                        // A change of revision invalidates the baseline itself.
+                        if let (Some(old), Some(new)) = (&view.git, &index)
+                            && old.head == new.head
+                        {
+                            view.diffs.retain(|path, _| new.paths.contains_key(path)
+                                && new.paths.get(path) == old.paths.get(path));
+                        } else {
+                            view.diffs.clear();
+                        }
+                        view.git = index;
+                        view.pending.clear();
+                        view.stale = view.diffs.keys().cloned().collect();
+                        view.unavailable.clear();
+                        view.clear_selection();
+                        view.rebuild();
+                    }
+                    view.prime(cx);
+                    cx.emit(Event::Changed);
+                }
+                if rescan {
+                    view.refresh_index(cx);
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn paths(&self) -> Vec<String> {
+        match &self.git {
+            Some(index) => index.paths.keys().cloned().collect(),
+            None => self.review.files().map(|f| f.rel.clone()).collect(),
+        }
+    }
+
+    fn status(&self, path: &str) -> Option<&'static str> {
+        if let Some(index) = &self.git {
+            Some(match index.paths.get(path)? {
+                ChangeKind::Added => "Added",
+                ChangeKind::Modified => "Modified",
+                ChangeKind::Deleted => "Deleted",
+            })
+        } else {
+            self.review.get(path).map(status_label)
+        }
+    }
+
+    fn overview(&mut self, cx: &mut Context<Self>) {
+        self.selected = None;
+        self.show_tree = false;
+        self.collapsed_sections.clear();
+        self.clear_selection();
+        self.rebuild();
+        self.list.scroll_to(ListOffset::default());
+        cx.notify();
+    }
+
     pub fn receive(&mut self, changes: &[ObservedFile], cx: &mut Context<Self>) {
         self.review.receive(changes);
+        if self.git.is_some() || changes.is_empty() {
+            return;
+        }
         for change in changes {
             if self.review.get(&change.rel).is_none() {
                 // The file left the review (reverted to its baseline or was
@@ -671,11 +849,7 @@ impl ChangesView {
         }
         self.clear_selection();
         self.rebuild();
-        for change in changes {
-            if !self.collapsed_sections.contains(&change.rel) {
-                self.compute(change.rel.clone(), cx);
-            }
-        }
+        self.prime(cx);
         cx.emit(Event::Changed);
         cx.notify();
     }
@@ -690,6 +864,7 @@ impl ChangesView {
         self.section_horizontal.clear();
         self.clear_selection();
         self.rebuild();
+        self.prime(cx);
         cx.emit(Event::Changed);
         cx.notify();
     }
@@ -709,22 +884,26 @@ impl ChangesView {
     }
 
     pub fn summary(&self) -> Vec<vela_engine::GitEntry> {
-        self.review
-            .files()
-            .map(|file| vela_engine::GitEntry {
-                path: file.rel.clone(),
-                code: if file.deleted { "D" } else { "M" }.into(),
-                label: status_label(file).into(),
-                staged: false,
+        self.paths().into_iter().filter_map(|path| {
+            let label = self.status(&path)?;
+            Some(vela_engine::GitEntry {
+                code: match label { "Added" => "A", "Deleted" => "D", _ => "M" }.into(),
+                label: label.into(), staged: false, path,
             })
-            .collect()
+        }).collect()
     }
 
     pub fn reveal(&mut self, path: String, cx: &mut Context<Self>) {
+        self.show_tree = false;
+        self.clear_selection();
+        if let Some(index) = self.paths().iter().position(|p| p == &path) {
+            self.tabs.scroll_to_item(index);
+        }
         self.selected = Some(path.clone());
         self.collapsed_sections.remove(&path);
         self.rebuild();
         self.scroll_to_section(&path);
+        self.prime(cx);
         cx.notify();
     }
 
@@ -790,10 +969,12 @@ impl ChangesView {
     }
 
     fn rebuild(&mut self) {
-        let offset = self.list.logical_scroll_top();
-        let anchor = self.rows.get(offset.item_ix).cloned();
+        let paths = self.paths();
+        if self.selected.as_ref().is_some_and(|path| !paths.contains(path)) {
+            self.selected = None;
+        }
         let tree = tree_rows(
-            self.review.files().map(|f| f.rel.as_str()),
+            paths.iter().map(String::as_str),
             &self.collapsed_dirs,
         );
         let common = tree
@@ -806,23 +987,32 @@ impl ChangesView {
                 .splice(common..self.tree_rows.len(), tree.len() - common);
             self.tree_rows = tree;
         }
+        self.rebuild_rows(paths);
+    }
+
+    // Diff completion changes line rows only. Avoid rebuilding and sorting
+    // the entire file tree for every worker that completes.
+    fn rebuild_rows(&mut self, paths: Vec<String>) {
+        let offset = self.list.logical_scroll_top();
+        let anchor = self.rows.get(offset.item_ix).cloned();
         let mut rows = Vec::new();
-        for file in self.review.files() {
-            rows.push(Row::Header(file.rel.clone()));
-            if self.collapsed_sections.contains(&file.rel) {
+        for path in paths {
+            if self.selected.as_ref().is_some_and(|selected| selected != &path) { continue; }
+            rows.push(Row::Header(path.clone()));
+            if self.collapsed_sections.contains(&path) {
                 continue;
             }
-            if matches!(file.baseline, Baseline::Unknown) || self.unavailable.contains(&file.rel) {
-                rows.push(Row::Unknown(file.rel.clone()));
-            } else if let Some(diff) = self.diffs.get(&file.rel) {
+            if self.status(&path) == Some("Observed") || self.unavailable.contains(&path) {
+                rows.push(Row::Unknown(path.clone()));
+            } else if let Some(diff) = self.diffs.get(&path) {
                 Self::push_diff_rows(
                     &mut rows,
-                    &file.rel,
+                    &path,
                     diff,
-                    self.expanded.get(&file.rel).map(Vec::as_slice).unwrap_or(&[]),
+                    self.expanded.get(&path).map(Vec::as_slice).unwrap_or(&[]),
                 );
             } else {
-                rows.push(Row::Pending(file.rel.clone()));
+                rows.push(Row::Pending(path.clone()));
             }
         }
         self.list.splice(0..self.rows.len(), rows.len());
@@ -834,15 +1024,6 @@ impl ChangesView {
             });
         }
         self.rows = rows;
-        for path in &self.stale {
-            if self.collapsed_sections.contains(path)
-                || self.pending.contains_key(path)
-                || self.diff_requests.contains(path)
-            {
-                continue;
-            }
-            self.diff_requests.push(path.clone());
-        }
         self.refresh_selection();
     }
 
@@ -901,76 +1082,35 @@ impl ChangesView {
         .or(Some(fallback.min(rows.len() - 1)))
     }
 
-    /// Diff work only ever runs on the background executor. The render path
-    /// queues the request and this drains it after the frame.
+    /// Register the token synchronously. Disk access and diffing run off-thread.
     fn compute(&mut self, path: String, cx: &mut Context<Self>) {
-        if self.pending.contains_key(&path)
+        if self.status(&path).is_none() || self.pending.contains_key(&path)
             || (self.diffs.contains_key(&path) && !self.stale.contains(&path))
         {
             return;
         }
-        let Some(file) = self.review.get(&path).cloned() else {
-            self.mark_unavailable(path, cx);
-            return;
-        };
-        let Baseline::Known {
-            content: before, ..
-        } = &file.baseline
-        else {
-            self.mark_unavailable(path, cx);
-            return;
-        };
-        let before = before.clone();
-        let after = if file.deleted {
-            Arc::<str>::from("")
-        } else {
-            file.content.clone().unwrap_or_default()
-        };
+        let git = self.git.as_ref().and_then(|index| {
+            Some((self.directory.clone(), index.head.clone(), *index.paths.get(&path)?))
+        });
+        let observed = if git.is_none() { self.review.get(&path).cloned() } else { None };
+        let rel = path.clone();
         let token = uuid::Uuid::new_v4();
         self.pending.insert(path.clone(), token);
-        let text_system = cx.text_system().clone();
-        let font = theme::source_editor_font();
         let language = crate::editor::editor_language(&path);
         let work = cx.background_executor().spawn(async move {
-            let text_system = WindowTextSystem::new(text_system);
+            let (before, after): (Arc<str>, Arc<str>) = if let Some((root, head, kind)) = git {
+                let (old, new) = vela_engine::git::review_text(
+                    std::path::Path::new(&root), head.as_deref(), &rel, kind,
+                )?;
+                (old.into(), new.into())
+            } else {
+                let file = observed?;
+                let Baseline::Known { content, .. } = file.baseline else { return None; };
+                (content, if file.deleted { Arc::from("") } else { file.content? })
+            };
             let data = vela_engine::changes::line_diff(&before, &after);
-            let mut views = Vec::with_capacity(data.lines.len());
-            let mut width = px(0.);
-            for line in &data.lines {
-                let display = expand_tabs(display_text(&line.text));
-                if !display.is_empty() {
-                    let measured = text_system
-                        .shape_line(
-                            SharedString::from(display.clone()),
-                            px(DIFF_FONT_SIZE),
-                            &[TextRun {
-                                len: display.len(),
-                                font: font.clone(),
-                                color: Theme::default().text.into(),
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            }],
-                            None,
-                        )
-                        .width();
-                    width = width.max(measured);
-                }
-                let spans = language
-                    .map(|language| crate::syntax::highlight(language, &display))
-                    .unwrap_or_default();
-                views.push(LineView {
-                    display: display.into(),
-                    spans,
-                });
-            }
             let bands = diff_bands(&data);
-            ViewDiff {
-                data,
-                views,
-                bands,
-                width,
-            }
+            Some((data, bands))
         });
         cx.spawn(async move |owner, cx| {
             let diff = work.await;
@@ -980,8 +1120,18 @@ impl ChangesView {
                 }
                 view.pending.remove(&path);
                 view.stale.remove(&path);
-                view.diffs.insert(path, Arc::new(diff));
-                view.rebuild();
+                let Some((data, bands)) = diff else {
+                    view.mark_unavailable(path, cx);
+                    return;
+                };
+                view.diffs.insert(path, Rc::new(ViewDiff {
+                    data: Arc::new(data),
+                    bands,
+                    language,
+                    views: RefCell::default(),
+                    width: Cell::new(None),
+                }));
+                view.rebuild_rows(view.paths());
                 cx.notify();
             });
         })
@@ -994,7 +1144,7 @@ impl ChangesView {
         if !self.unavailable.insert(path) {
             return;
         }
-        self.rebuild();
+        self.rebuild_rows(self.paths());
         cx.notify();
     }
 
@@ -1085,6 +1235,7 @@ impl ChangesView {
     }
 
     fn dismiss(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(index) = &mut self.git { index.paths.remove(path); }
         self.review.dismiss(path);
         self.diffs.remove(path);
         self.pending.remove(path);
@@ -1098,6 +1249,7 @@ impl ChangesView {
         }
         self.clear_selection();
         self.rebuild();
+        self.prime(cx);
         cx.emit(Event::Changed);
         cx.notify();
     }
@@ -1124,6 +1276,8 @@ impl ChangesView {
             close: close_icon,
             pressed,
         } = style;
+        let refresh = id == "change-refresh";
+        let browse = id == "change-browse";
         let focus = self.focus_handle(&id, cx);
         #[cfg(test)]
         self.painted.labels.push(label.clone());
@@ -1181,7 +1335,15 @@ impl ChangesView {
                     cx.stop_propagation();
                 }
             }));
-        button = if close_icon {
+        if theme.is_crisp() {
+            button = button.h(px(27.)).text_size(px(12.5))
+                .when(active, |b| b.bg(theme.selected).text_color(theme.text));
+        }
+        button = if browse {
+            button.w(px(28.)).child(crate::icons::inherited_glyph("panel-left", 15.))
+        } else if refresh {
+            button.w(px(28.)).child(crate::icons::inherited_glyph("refresh", 15.))
+        } else if close_icon {
             button.w(px(ACTION_CLOSE_WIDTH))
         } else {
             button.px(px(ACTION_PAD_X)).child(label)
@@ -1190,6 +1352,99 @@ impl ChangesView {
             button = button.child(crate::icons::inherited_glyph("close", ACTION_ICON));
         }
         button.into_any_element()
+    }
+
+    fn crisp_toolbar(&mut self, count: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::default();
+        let source = if self.scan_failed {
+            "Refresh failed"
+        } else if self.scanning {
+            "Checking…"
+        } else if let Some(index) = &self.git {
+            if index.head.is_some() { "Since last commit" } else { "No commits yet" }
+        } else {
+            "This workspace session"
+        };
+        let mut bar = div().id("changes-toolbar").debug_selector(|| "changes-toolbar".into())
+            .role(accesskit::Role::Toolbar).aria_label("Changes")
+            .h(px(42.)).flex_shrink_0().px(px(10.)).flex().items_center().gap(px(4.))
+            .child(div().pl(px(4.)).text_size(px(14.)).font_weight(FontWeight::MEDIUM).child("Changes"))
+            .child(div().px(px(5.)).text_size(px(12.)).text_color(theme.dim).child(count.to_string()))
+            .when(self.width >= 500. || self.scan_failed, |bar| bar.child(
+                div().min_w_0().truncate().text_size(px(12.)).text_color(if self.scan_failed { theme.yellow } else { theme.faint }).child(source)
+            ))
+            .child(div().flex_1());
+        if count > 0 {
+            if count > 1 && self.width >= 590. && self.selected.is_none() {
+                let folded = self.collapsed_sections.len() >= count && self.paths().iter().all(|p| self.collapsed_sections.contains(p));
+                bar = bar.child(self.action_button("change-collapse-all".into(),
+                    if folded { "Expand all" } else { "Collapse all" }.into(), ActionStyle::plain(),
+                    move |view, _, cx| {
+                        view.collapsed_sections = if folded { BTreeSet::new() } else { view.paths().into_iter().collect() };
+                        view.rebuild();
+                        cx.notify();
+                    }, cx));
+            }
+            bar = bar.child(self.action_button("change-wrap".into(), "Wrap".into(),
+                ActionStyle::toggled(self.wrap), |view, _, cx| view.set_wrap(!view.wrap, cx), cx));
+        }
+        bar.child(self.action_button("change-refresh".into(), "Refresh changes".into(),
+                ActionStyle::plain(), |view, _, cx| view.refresh_index(cx), cx))
+            .child(self.action_button("change-close".into(), "Close changes view".into(),
+                ActionStyle::close(), |_, _, cx| cx.emit(Event::Close), cx))
+            .into_any_element()
+    }
+
+    fn crisp_tabs(&mut self, paths: &[String], cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::default();
+        let mut bar = div().id("change-tabs").role(accesskit::Role::TabList)
+            .aria_label("Changed files").h(px(38.)).w_full().min_w_0().flex_shrink_0()
+            .flex().items_center().gap(px(4.)).px(px(10.));
+        let all = self.selected.is_none() && !self.show_tree;
+        bar = bar.child(self.action_button("change-all".into(), "All files".into(),
+            ActionStyle::toggled(all), |view, _, cx| view.overview(cx), cx));
+        let mut strip = div().id("changed-file-tabs").flex_1().min_w_0().flex()
+            .items_center().gap(px(3.)).overflow_x_scroll().track_scroll(&self.tabs);
+        // Large inventories keep a virtualized tree instead of mounting thousands of tabs.
+        let tab_width = ((self.width - 121.) / paths.len().max(1) as f32).clamp(82., 190.);
+        for path in paths {
+            if paths.len() > 32 && Some(path) != self.selected.as_ref() { continue; }
+            let selected = Some(path) == self.selected.as_ref() && !self.show_tree;
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let selector = format!("change-tab-{path}");
+            let focus = self.focus_handle(&selector, cx);
+            let click = path.clone();
+            let tooltip: SharedString = path.clone().into();
+            let key = path.clone();
+            strip = strip.child(div().id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone()).role(accesskit::Role::Tab)
+                .aria_label(path.clone()).aria_selected(selected).track_focus(&focus)
+                .flex_shrink_0().h(px(28.)).max_w(px(tab_width)).px(px(if tab_width < 100. { 5. } else { 9. })).rounded(px(8.))
+                .flex().items_center().gap(px(6.)).text_size(px(13.)).cursor_pointer()
+                .text_color(if selected { theme.text } else { theme.dim })
+                .when(selected, |tab| tab.bg(theme.selected))
+                .hover(|s| s.bg(theme.selected).text_color(theme.text))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    window.focus(&focus, cx);
+                    view.reveal(click.clone(), cx);
+                }))
+                .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        view.reveal(key.clone(), cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .tooltip(move |_, cx| { let path = tooltip.clone(); cx.new(|_| PathTooltip { path }).into() })
+                .when(tab_width >= 110., |tab| tab.child(crate::tree_icons::tab_glyph(name)))
+                .child(div().min_w_0().truncate().child(name.to_owned())));
+        }
+        bar.child(strip)
+            .when(paths.len() > 1, |bar| bar.child(self.action_button("change-browse".into(),
+                "Browse changed files".into(), ActionStyle::toggled(self.show_tree), |view, _, cx| {
+                    view.show_tree = !view.show_tree;
+                    cx.notify();
+                }, cx)))
+            .into_any_element()
     }
 
     fn render_toolbar(
@@ -1238,6 +1493,10 @@ impl ChangesView {
                     .child(count.to_string()),
             )
             .child(div().flex_1());
+        if self.selected.is_some() {
+            toolbar = toolbar.child(self.action_button("change-all".into(), "All files".into(),
+                ActionStyle::plain(), |view, _, cx| view.overview(cx), cx));
+        }
         if count > 0 {
             toolbar = toolbar
                 .child(self.action_button(
@@ -1252,7 +1511,7 @@ impl ChangesView {
                         view.collapsed_sections = if all_collapsed {
                             BTreeSet::new()
                         } else {
-                            view.review.files().map(|f| f.rel.clone()).collect()
+                            view.paths().into_iter().collect()
                         };
                         view.rebuild();
                         cx.notify();
@@ -1274,6 +1533,7 @@ impl ChangesView {
                     "Clear all".into(),
                     ActionStyle::danger(),
                     move |view, _, cx| {
+                        if let Some(index) = &mut view.git { index.paths.clear(); }
                         view.review.clear();
                         view.diffs.clear();
                         view.pending.clear();
@@ -1325,7 +1585,7 @@ impl ChangesView {
             .aria_expanded(directory && open)
             .track_focus(&focus)
             .w_full()
-            .h(px(TREE_ROW_HEIGHT))
+            .h(px(if theme.is_crisp() { 30. } else { TREE_ROW_HEIGHT }))
             .pl(px(TREE_INDENT_START + row.depth as f32 * TREE_INDENT_STEP))
             .pr(px(TREE_ROW_PAD_X))
             .rounded(px(TREE_ROW_RADIUS))
@@ -1415,7 +1675,7 @@ impl ChangesView {
     ) -> AnyElement {
         let theme = Theme::default();
         let path = path.to_owned();
-        let Some(file) = self.review.get(&path).cloned() else {
+        let Some(label) = self.status(&path) else {
             return div().into_any_element();
         };
         let collapsed = self.collapsed_sections.contains(&path);
@@ -1428,7 +1688,7 @@ impl ChangesView {
             .rsplit_once('/')
             .map(|(directory, _)| directory.to_owned())
             .unwrap_or_default();
-        let status = status_label(&file).to_ascii_uppercase();
+        let status = if theme.is_crisp() { label.to_owned() } else { label.to_ascii_uppercase() };
         let section_id = if sticky {
             format!("change-sticky-{path}")
         } else {
@@ -1465,9 +1725,9 @@ impl ChangesView {
             .items_center()
             .gap(px(HEADER_GAP))
             .px(px(HEADER_PAD_X))
-            .border_b_1()
-            .border_color(theme.border)
+            .when(!theme.is_crisp(), |header| header.border_b_1().border_color(theme.border))
             .bg(theme.editor)
+            .when(theme.is_crisp(), |header| header.rounded(px(8.)).hover(|s| s.bg(theme.inset)))
             .cursor_pointer()
             .track_focus(&toggle_focus)
             .on_mouse_down(
@@ -1491,7 +1751,7 @@ impl ChangesView {
                     .gap(px(HEADER_TOGGLE_GAP))
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(HEADER_SIZE))
+                    .text_size(px(if theme.is_crisp() { 13. } else { HEADER_SIZE }))
                     .text_color(theme.text)
                     .child(crate::icons::glyph(
                         if collapsed {
@@ -1518,9 +1778,10 @@ impl ChangesView {
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .when(!directory.is_empty(), |line| {
+                            .when(!directory.is_empty() && (!theme.is_crisp() || self.width > 450.), |line| {
                                 line.child(
                                     div()
+                                        .when(theme.is_crisp(), |dir| dir.max_w(px(150.)).truncate())
                                         .flex_shrink_0()
                                         .text_color(theme.faint)
                                         .child(format!("{directory}/")),
@@ -1532,20 +1793,22 @@ impl ChangesView {
                                     .debug_selector(move || open_selector.clone())
                                     .min_w_0()
                                     .truncate()
-                                    .cursor_pointer()
                                     .text_color(theme.text)
-                                    .hover(move |style| {
-                                        style
-                                            .text_color(accent_hover(&theme))
-                                            .underline()
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |view, _, window, cx| {
-                                            window.focus(&open_focus, cx);
-                                            view.open_file(open_path.clone(), cx);
-                                            cx.stop_propagation();
-                                        }),
+                                    .when(label != "Deleted", |link| link
+                                        .cursor_pointer()
+                                        .hover(move |style| {
+                                            style
+                                                .text_color(accent_hover(&theme))
+                                                .underline()
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |view, _, window, cx| {
+                                                window.focus(&open_focus, cx);
+                                                view.open_file(open_path.clone(), cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
                                     )
                                     .child(line_name),
                             ),
@@ -1585,7 +1848,7 @@ impl ChangesView {
                             .id(SharedString::from(add_id))
                             .debug_selector(move || add_selector.clone())
                             .flex_shrink_0()
-                            .text_color(theme.text)
+                            .text_color(if theme.is_crisp() { theme.green } else { theme.text })
                             .child(format!("+{additions}")),
                     )
                     .child(
@@ -1593,7 +1856,7 @@ impl ChangesView {
                             .id(SharedString::from(delete_id))
                             .debug_selector(move || delete_selector.clone())
                             .flex_shrink_0()
-                            .text_color(theme.text)
+                            .text_color(if theme.is_crisp() { theme.red } else { theme.text })
                             .child(format!("-{deletions}")),
                     ),
             );
@@ -1603,7 +1866,9 @@ impl ChangesView {
         } else {
             format!("clear-{path}")
         };
-        header = header.child(self.clear_button(clear_id, path.clone(), cx));
+        if self.git.is_none() || !theme.is_crisp() {
+            header = header.child(self.clear_button(clear_id, path.clone(), cx));
+        }
         header.into_any_element()
     }
 
@@ -1712,7 +1977,7 @@ impl ChangesView {
     fn line_display(&self, path: &str, line: usize) -> Option<SharedString> {
         self.diffs
             .get(path)
-            .and_then(|diff| diff.views.get(line))
+            .and_then(|diff| diff.line(line))
             .map(|view| view.display.clone())
     }
 
@@ -1832,12 +2097,17 @@ impl ChangesView {
         let Some(row) = self.rows.get(index).cloned() else {
             return div().into_any_element();
         };
+        // List rows are requested during prepaint, after Render has returned.
+        // Start the worker here so an idle window needs no second input event.
+        if (matches!(row, Row::Pending(_)) || self.stale.contains(row.path()))
+            && !self.collapsed_sections.contains(row.path())
+            && !self.pending.contains_key(row.path())
+        {
+            self.compute(row.path().to_owned(), cx);
+        }
         match row {
             Row::Header(path) => self.render_section_header(&path, false, cx),
             Row::Pending(path) => {
-                if !self.diffs.contains_key(&path) && !self.pending.contains_key(&path) {
-                    self.diff_requests.push(path.clone());
-                }
                 div()
                     .id(SharedString::from(format!("change-pending-{path}")))
                     .debug_selector({
@@ -1871,7 +2141,9 @@ impl ChangesView {
                             let selector = format!("change-unavailable-{path}");
                             move || selector.clone()
                         })
-                        .child(UNAVAILABLE_TEXT),
+                        .child(if self.git.is_some() {
+                            "Preview unavailable. This file may be binary, too large, or no longer accessible."
+                        } else { UNAVAILABLE_TEXT }),
                 )
                 .into_any_element(),
             Row::Band(path, band_index) => {
@@ -1948,7 +2220,7 @@ impl ChangesView {
             .items_center()
             .cursor_pointer()
             .bg(band_surface(&theme))
-            .when(last, |row| row.border_b_1().border_color(theme.border))
+            .when(last && !theme.is_crisp(), |row| row.border_b_1().border_color(theme.border))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, _, window, cx| {
@@ -1986,8 +2258,7 @@ impl ChangesView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .border_r_2()
-                    .border_color(theme.editor)
+                    .when(!theme.is_crisp(), |band| band.border_r_2().border_color(theme.editor))
                     .child(chevron),
             )
             .child(
@@ -2019,7 +2290,7 @@ impl ChangesView {
         let Some(line) = diff.data.lines.get(line_index) else {
             return div().into_any_element();
         };
-        let Some(line_view) = diff.views.get(line_index) else {
+        let Some(line_view) = diff.line(line_index) else {
             return div().into_any_element();
         };
         let font = theme::source_editor_font();
@@ -2044,6 +2315,12 @@ impl ChangesView {
         let gutter_width = self.char_width
             * (DIFF_GUTTER_CH + DIFF_GUTTER_PAD_LEFT_CH + DIFF_GUTTER_PAD_RIGHT_CH);
         let wrap = self.wrap;
+        let emphasis = line.emphasis.as_ref().filter(|r| theme.is_crisp() && !r.is_empty()).map(|range| {
+            // The engine reports source bytes. The shaped display expands tabs.
+            let byte = |offset| expand_tabs(&line.text[..offset]).len();
+            let tint = if line.kind == LineKind::Added { theme.green } else { theme.red };
+            (byte(range.start)..byte(range.end), tint.opacity(0.22))
+        });
         let runs = if text.is_empty() {
             Vec::new()
         } else {
@@ -2051,6 +2328,7 @@ impl ChangesView {
                 &text,
                 &line_view.spans,
                 selection.clone(),
+                emphasis,
                 &theme,
                 &font,
             )
@@ -2103,7 +2381,7 @@ impl ChangesView {
         let inner_width = if wrap {
             px(0.)
         } else {
-            diff.width + gutter_width + self.content_pad * 2.
+            diff.horizontal_extent(cx) + gutter_width + self.content_pad * 2.
         };
         let content_column = div()
             .id(SharedString::from(content_selector))
@@ -2184,7 +2462,7 @@ impl ChangesView {
             .min_w_0()
             .overflow_x_scroll()
             .track_scroll(&handle)
-            .when(last, |row| {
+            .when(last && !theme.is_crisp(), |row| {
                 row.border_b_1().border_color(theme.border)
             })
             .on_mouse_down(
@@ -2291,29 +2569,30 @@ impl Render for ChangesView {
             .width()
             .max(px(1.));
         self.content_pad = self.char_width * DIFF_CONTENT_PAD_CH;
-        let count = self.review.files().count();
+        let paths = self.paths();
+        let count = paths.len();
         let all_collapsed = count > 0
-            && self
-                .review
-                .files()
-                .all(|file| self.collapsed_sections.contains(&file.rel));
-        let toolbar = self.render_toolbar(count, all_collapsed, cx);
-        let entity = cx.entity();
-        let list_entity = entity.clone();
+            && paths.iter().all(|path| self.collapsed_sections.contains(path));
+        let crisp = theme.is_crisp();
+        let toolbar = if crisp { self.crisp_toolbar(count, cx) } else { self.render_toolbar(count, all_collapsed, cx) };
+        let tabs = (crisp && count > 1).then(|| self.crisp_tabs(&paths, cx));
+        let browse = crisp && self.show_tree && count > 1;
+        let tree_only = browse && self.width < 570.;
+        let list_entity = cx.entity();
         let tree_entity = cx.entity();
         let tree = div()
             .id("changes-tree-column")
             .debug_selector(|| "changes-tree".into())
             .role(accesskit::Role::Navigation)
             .aria_label("Changed files")
-            .w(px(TREE_WIDTH))
+            .when(tree_only, |tree| tree.w_full())
+            .when(!tree_only, |tree| tree.w(px(TREE_WIDTH)))
             .flex_shrink_0()
             .min_h_0()
             .pt(px(TREE_PAD_TOP))
             .px(px(TREE_PAD_X))
             .pb(px(TREE_PAD_BOTTOM))
-            .border_r_1()
-            .border_color(theme.border)
+            .when(!crisp, |tree| tree.border_r_1().border_color(theme.border))
             .child(
                 div()
                     .id("changes-tree-rows")
@@ -2334,19 +2613,30 @@ impl Render for ChangesView {
             })
             .map(|path| self.render_section_header(&path, true, cx));
         let body = if count == 0 {
-            let copy = if self.directory.is_empty() {
+            let copy = if self.scan_failed {
+                "Could not refresh changes. Try refreshing again."
+            } else if self.scanning {
+                "Checking workspace…"
+            } else if self.git.is_some() {
+                "Your working tree is clean."
+            } else if crisp {
+                "No changes yet. Saved edits will appear here."
+            } else if self.directory.is_empty() {
                 EMPTY_NO_WORKSPACE
             } else {
                 EMPTY_NO_CHANGES
             };
             self.render_empty(copy)
+        } else if tree_only {
+            tree.flex_1().into_any_element()
         } else {
             div()
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
                 .flex()
-                .child(tree)
+                .when(!crisp || browse, |row| row.child(tree))
+                .when(crisp, |row| row.px(px(8.)))
                 .child(
                     div()
                         .id("changes-diffs")
@@ -2385,7 +2675,7 @@ impl Render for ChangesView {
                 )
                 .into_any_element()
         };
-        let root = div()
+        div()
             .id("observed-changes-view")
             .role(accesskit::Role::Region)
             .aria_label("Changes")
@@ -2400,19 +2690,8 @@ impl Render for ChangesView {
                 view.copy_selection(cx);
             }))
             .child(toolbar)
-            .child(body);
-        let requests = std::mem::take(&mut self.diff_requests);
-        if !requests.is_empty() {
-            let dispatch = entity.clone();
-            cx.defer(move |cx| {
-                dispatch.update(cx, |view, cx| {
-                    for path in requests {
-                        view.compute(path, cx);
-                    }
-                });
-            });
-        }
-        root
+            .children(tabs)
+            .child(body)
     }
 }
 
@@ -2423,6 +2702,7 @@ fn line_runs(
     display: &str,
     spans: &[crate::syntax::Span],
     selection: Option<Range<usize>>,
+    emphasis: Option<(Range<usize>, Rgba)>,
     theme: &Theme,
     font: &Font,
 ) -> Vec<TextRun> {
@@ -2437,6 +2717,9 @@ fn line_runs(
     if let Some(selection) = &selection {
         cuts.push(selection.start.min(len));
         cuts.push(selection.end.min(len));
+    }
+    if let Some((range, _)) = &emphasis {
+        cuts.extend([range.start.min(len), range.end.min(len)]);
     }
     cuts.sort_unstable();
     cuts.dedup();
@@ -2458,7 +2741,12 @@ fn line_runs(
             len: end - start,
             font: font.clone(),
             color: color.into(),
-            background_color: selected.then(|| theme.accent.opacity(0.2).into()),
+            background_color: if selected {
+                Some(theme.accent.opacity(0.2).into())
+            } else {
+                emphasis.as_ref().filter(|(range, _)| range.contains(&start))
+                    .map(|(_, color)| (*color).into())
+            },
             underline: None,
             strikethrough: None,
         });
@@ -2991,23 +3279,28 @@ mod tests {
     }
 
     #[gpui::test]
-    fn pending_state_is_a_blank_180px_body(cx: &mut TestAppContext) {
-        let files = vec![file("a.txt".into())];
-        let (view, cx) = view_of(&files, cx);
-        cx.simulate_resize(size(px(900.), px(400.)));
-        draw_at(cx, &view, size(px(900.), px(400.)));
-        view.read_with(cx, |view, _| {
-            assert!(
-                view.diffs.is_empty(),
-                "no diff work runs during layout"
-            );
+    fn pending_body_reserves_space_and_first_free_paint_dispatches_work(cx: &mut TestAppContext) {
+        let files = [file("a.txt".into())];
+        // Hold a slot so the test executor cannot complete the diff before
+        // we inspect the placeholder, even if resize triggers a draw.
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut view = ChangesView::new("/fixture".into(), &files, cx);
+            view.pending.insert("a.txt".into(), uuid::Uuid::new_v4());
+            view
         });
-        let pending = cx
-            .debug_bounds("change-pending-a.txt")
-            .expect("pending body is blank while the diff is scheduled");
+        let bounds = size(px(900.), px(400.));
+        cx.simulate_resize(bounds);
+        draw_at(cx, &view, bounds);
+        let pending = cx.debug_bounds("change-pending-a.txt").unwrap();
         assert_close(f32::from(pending.size.height), 180., 0.5, "pending height");
-        settle(cx, &view, size(px(900.), px(400.)));
+        view.update(cx, |view, cx| {
+            view.pending.remove("a.txt");
+            cx.notify();
+        });
+        draw_at(cx, &view, bounds);
+        cx.run_until_parked();
         assert!(view.read_with(cx, |view, _| view.diffs.contains_key("a.txt")));
+        draw_at(cx, &view, bounds);
         assert!(cx.debug_bounds("change-pending-a.txt").is_none());
     }
 
@@ -3123,6 +3416,108 @@ mod tests {
     }
 
     #[gpui::test]
+    fn large_folded_file_open_and_reopen(cx: &mut TestAppContext) {
+        let before = (0..12000).map(|n| format!("<div class=\"row\">Row {n}</div>\n")).collect::<String>();
+        let after = before.replace("Row 6000", "Edited");
+        let (view, cx) = view_of(&[changed("page.html", &before, &after)], cx);
+        let bounds = size(px(900.), px(500.));
+        for phase in ["initial", "reopen"] {
+            let start = std::time::Instant::now();
+            view.update(cx, |view, cx| view.reset_transient(cx));
+            for frame in 1..=5 {
+                draw_at(cx, &view, bounds);
+                if cx.debug_bounds("change-line-page.html-6000").is_some() {
+                    eprintln!("{phase} frame {frame}, {:?}", start.elapsed());
+                    assert!(frame <= if phase == "initial" { 2 } else { 1 });
+                    view.read_with(cx, |view, _| {
+                        let diff = &view.diffs["page.html"];
+                        assert!(diff.views.borrow().len() < 100);
+                        assert!(diff.width.get().is_none());
+                    });
+                    break;
+                }
+                assert!(frame < 5);
+                cx.run_until_parked();
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn git_refresh_discovers_existing_edits_and_drops_a_committed_selection(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git").current_dir(root.path())
+                .args(["-c", "user.name=Fixture", "-c", "user.email=test@example.com",
+                    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+                .args(args).status().unwrap().success());
+        };
+        git(&["init", "-q"]);
+        let file = root.path().join("page.html");
+        std::fs::write(&file, "first\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "initial"]);
+        std::fs::write(&file, "second\n").unwrap();
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            ChangesView::new(root.path().to_string_lossy().into_owned(), &[], cx)
+        });
+        let bounds = size(px(900.), px(500.));
+        cx.simulate_resize(bounds);
+        view.update(cx, |view, cx| view.warm(cx));
+        cx.run_until_parked();
+        let start = std::time::Instant::now();
+        view.update(cx, |view, cx| {
+            view.ensure_index(cx);
+            view.reset_transient(cx);
+        });
+        draw_at(cx, &view, bounds);
+        assert!(cx.debug_bounds("change-line-page.html-0").is_some());
+        eprintln!("Git warm open frame 1, {:?}", start.elapsed());
+        settle(cx, &view, bounds);
+        view.update(cx, |view, cx| {
+            assert_eq!(view.paths(), ["page.html"]);
+            assert_eq!(view.diffs["page.html"].data.additions, 1);
+            assert_eq!(view.diffs["page.html"].data.deletions, 1);
+            view.reveal("page.html".into(), cx);
+        });
+        git(&["commit", "-qam", "saved"]);
+        view.update(cx, |view, cx| view.refresh_index(cx));
+        settle(cx, &view, bounds);
+        view.read_with(cx, |view, _| {
+            assert!(view.selected.is_none());
+            assert!(view.rows.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn crisp_tab_isolates_short_diffs_and_all_restores_the_overview(cx: &mut TestAppContext) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { theme::set_shell(vela_core::appearance::Shell::Codex); }
+        }
+        let _reset = Reset;
+        theme::set_shell(vela_core::appearance::Shell::Crisp);
+        let files = [changed("a.txt", "first", "one"), changed("b.txt", "second", "two")];
+        let (view, cx) = view_of(&files, cx);
+        let viewport = size(px(360.), px(650.));
+        cx.simulate_resize(viewport);
+        view.update(cx, |view, _| view.set_width(360.));
+        settle(cx, &view, viewport);
+        let b = cx.debug_bounds("change-tab-b.txt").unwrap();
+        cx.simulate_click(b.center(), Modifiers::default());
+        settle(cx, &view, viewport);
+        assert!(cx.debug_bounds("change-section-a.txt").is_none());
+        assert!(cx.debug_bounds("change-section-b.txt").is_some());
+        view.update(cx, |view, cx| view.receive(&[changed("a.txt", "first", "another")], cx));
+        settle(cx, &view, viewport);
+        assert!(cx.debug_bounds("change-section-a.txt").is_none());
+        let all = cx.debug_bounds("change-all").unwrap();
+        cx.simulate_click(all.center(), Modifiers::default());
+        settle(cx, &view, viewport);
+        assert!(cx.debug_bounds("change-section-a.txt").is_some());
+        assert!(cx.debug_bounds("change-section-b.txt").is_some());
+    }
+
+    #[gpui::test]
     fn wrap_toggles_every_section(cx: &mut TestAppContext) {
         let long = format!("{}\n", "long source ".repeat(80));
         let files = vec![
@@ -3191,8 +3586,7 @@ mod tests {
             assert!(view.collapsed_sections.is_empty());
             assert!(view.selected.is_none());
             assert!(view.wrap, "Source remounts with line wrap enabled");
-            assert!(view.diffs.is_empty());
-            assert!(view.pending.is_empty());
+            assert_eq!(view.pending.len() + view.diffs.len(), files.len());
             assert!(view.unavailable.is_empty());
             assert!(view.ordered_selection.is_none());
             assert_eq!(view.list.logical_scroll_top().item_ix, 0);

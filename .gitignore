@@ -1,4 +1,5 @@
 /target
+/build-junk
 /.tools
 /tools/preview/node_modules
 __pycache__/
@@ -10,3 +11,5 @@ __pycache__/
 .env.*
 /vela-data
 .vela-live-build-failed
+/trailer
+/trailer-revamp

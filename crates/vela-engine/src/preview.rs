@@ -105,6 +105,12 @@ impl PreviewProgram {
         for (node, vite) in candidates {
             let node = node_override.as_ref().map(PathBuf::from).unwrap_or(node);
             let vite = vite_override.as_ref().map(PathBuf::from).unwrap_or(vite);
+            // The child runs in the preview target (`current_dir`), not in
+            // this process's current directory. Resolve possible relative tool
+            // paths here so the is_file checks and the spawn name the same file
+            // instead of failing at spawn with "No such file or directory".
+            let node = std::path::absolute(&node).unwrap_or(node);
+            let vite = std::path::absolute(&vite).unwrap_or(vite);
             if node.is_file() && vite.is_file() {
                 return Ok(Self {
                     executable: node,
@@ -1830,5 +1836,80 @@ http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler).serve_forever()
             libc::kill(reused_pid, libc::SIGKILL);
         }
         let _ = reused.wait();
+    }
+
+    /// Discovery runs against the app process current directory, but the Vite
+    /// child gets `current_dir(target.directory)`. A relative tool root (or
+    /// override) therefore passed the is_file checks and then turned into the
+    /// raw spawn error "Could not start Vite: No such file or directory".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relative_preview_tool_paths_resolve_before_the_child_changes_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Restore(&'static str, Option<OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(value) => unsafe { std::env::set_var(self.0, value) },
+                    None => unsafe { std::env::remove_var(self.0) },
+                }
+            }
+        }
+        static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let cwd = std::env::current_dir().unwrap();
+        let temp = tempfile::tempdir_in(&cwd).unwrap();
+        let root = temp.path();
+        let workspace = root.join("site");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("index.html"), "relative preview").unwrap();
+        let node = root.join("preview/toolchain/node/bin/node");
+        fs::create_dir_all(node.parent().unwrap()).unwrap();
+        let vite = root.join("preview/deps/node_modules/vite/bin/vite.js");
+        fs::create_dir_all(vite.parent().unwrap()).unwrap();
+        fs::write(&vite, "placeholder vite entry").unwrap();
+        let server = root.join("fake-vite.py");
+        fs::write(
+            &server,
+            "import http.server, sys\nport = int(sys.argv[sys.argv.index('--port') + 1])\nclass Handler(http.server.SimpleHTTPRequestHandler):\n    def log_message(self, *args): pass\nhttp.server.ThreadingHTTPServer(('127.0.0.1', port), Handler).serve_forever()\n",
+        )
+        .unwrap();
+        fs::write(
+            &node,
+            format!("#!/bin/sh\nexec /usr/bin/python3 '{}' \"$@\"\n", server.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+        let relative = root.strip_prefix(&cwd).unwrap().join("preview");
+        let program = {
+            let _env = ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _node_restore = Restore("VELA_PREVIEW_NODE", std::env::var_os("VELA_PREVIEW_NODE"));
+            let _vite_restore = Restore("VELA_PREVIEW_VITE", std::env::var_os("VELA_PREVIEW_VITE"));
+            let _root_restore = Restore("VELA_PREVIEW_ROOT", std::env::var_os("VELA_PREVIEW_ROOT"));
+            unsafe {
+                std::env::remove_var("VELA_PREVIEW_NODE");
+                std::env::remove_var("VELA_PREVIEW_VITE");
+                std::env::set_var("VELA_PREVIEW_ROOT", &relative);
+            }
+            let program = PreviewProgram::discover().expect("relative preview toolchain root");
+            assert!(
+                program.executable.is_absolute(),
+                "discovery must resolve the node path before Vela runs the child in its target: {:?}",
+                program.executable
+            );
+            assert!(Path::new(&program.arguments[0]).is_absolute());
+            program
+        };
+        let mut manager = PreviewManager::new(Ok(program), CancellationToken::new(), |_| {});
+        Arc::get_mut(&mut manager.0).unwrap().first_port = next_port();
+        let started = manager
+            .toggle("ws".into(), workspace.clone(), None)
+            .await
+            .expect("relative preview tool paths must spawn");
+        let started = started.unwrap();
+        assert_eq!(
+            reqwest::get(&started.url).await.unwrap().text().await.unwrap(),
+            "relative preview"
+        );
+        manager.stop_all().await;
     }
 }

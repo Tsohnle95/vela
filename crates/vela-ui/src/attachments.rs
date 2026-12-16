@@ -137,24 +137,8 @@ pub(super) fn stage(
     }
 }
 pub(super) fn image_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|extension| {
-            matches!(
-                extension.to_ascii_lowercase().as_str(),
-                "png"
-                    | "jpg"
-                    | "jpeg"
-                    | "gif"
-                    | "webp"
-                    | "bmp"
-                    | "svg"
-                    | "avif"
-                    | "ico"
-                    | "tiff"
-                    | "tif"
-            )
-        })
+    path.to_str()
+        .is_some_and(super::image_view::is_image_path)
 }
 
 pub(super) fn attachment_mention_spans(

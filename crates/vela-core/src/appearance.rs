@@ -9,6 +9,7 @@ pub enum Shell {
     #[default]
     Codex,
     Aurora,
+    Crisp,
 }
 
 #[derive(Clone, Debug, Deserialize)]

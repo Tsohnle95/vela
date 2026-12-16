@@ -338,14 +338,6 @@ pub enum EngineUpdate {
         request_id: u64,
         status: crate::app_update::AppUpdateStatus,
     },
-    MobileStatus {
-        request_id: u64,
-        status: crate::mobile::MobileStatus,
-    },
-    MobilePairing {
-        request_id: u64,
-        result: Result<crate::mobile::MobilePairing, String>,
-    },
     Error(String),
 }
 
@@ -380,12 +372,15 @@ impl Default for EngineConfig {
 struct SessionLoad {
     generation: uuid::Uuid,
     events: Option<Vec<AgentEvent>>,
+    // Local sends bypass the runtime event stream. Remember their position
+    // in that stream while the older history request is in flight.
+    submissions: Vec<(usize, String)>,
     event_bytes: usize,
 }
 
 impl SessionLoad {
     fn new(generation: uuid::Uuid) -> Self {
-        Self { generation, events: Some(Vec::new()), event_bytes: 0 }
+        Self { generation, events: Some(Vec::new()), submissions: Vec::new(), event_bytes: 0 }
     }
 
     fn record(&mut self, event: &AgentEvent, wire: &Value) {
@@ -405,6 +400,50 @@ impl SessionLoad {
             events.push(event.clone());
         }
     }
+}
+
+fn pending_submissions(
+    live: &Transcript,
+    history: &Transcript,
+    submissions: Vec<(usize, String)>,
+) -> Vec<(usize, vela_core::transcript::Message)> {
+    use vela_core::transcript::Role;
+    let mut canonical = history.messages().iter()
+        .filter(|m| m.role == Role::User && live.message(&m.id).is_none())
+        .collect::<Vec<_>>();
+    submissions.into_iter().filter_map(|(offset, id)| {
+        // A canonical live event may already have replaced this local ID.
+        let local = live.message(&id)?;
+        let text = local.parts.first()?.kind.text();
+        if let Some(index) = canonical.iter().position(|m| {
+            m.created_at >= local.created_at && m.parts.first().is_some_and(|p| p.kind.text() == text)
+        }) {
+            canonical.remove(index);
+            return None;
+        }
+        Some((offset, local.clone()))
+    }).collect()
+}
+
+fn restore_submission(transcript: &mut Transcript, message: vela_core::transcript::Message) {
+    let text = message.parts[0].kind.text().to_owned();
+    transcript.upsert_local_user(message.id, text, message.created_at, message.attachments);
+}
+
+#[test]
+fn late_history_keeps_the_first_prompt_and_attachments_once() {
+    use vela_core::transcript::{Message, Role};
+    let mut live = Transcript::new();
+    live.upsert_local_user("local:new".into(), "repeat".into(), 10, vec!["note.txt".into()]);
+    let mut snapshot = Transcript::new();
+    snapshot.hydrate(vec![Message::text("older", Role::User, 1, "repeat")]);
+    let sent = vec![(0, "local:new".to_owned())];
+    let pending = pending_submissions(&live, &snapshot, sent.clone());
+    assert_eq!(pending.len(), 1);
+    restore_submission(&mut snapshot, pending[0].1.clone());
+    assert_eq!(snapshot.messages()[1].attachments, ["note.txt"]);
+    snapshot.hydrate(vec![Message::text("server", Role::User, 11, "repeat")]);
+    assert!(pending_submissions(&live, &snapshot, sent).is_empty());
 }
 
 fn history_already_settled(
@@ -504,7 +543,6 @@ struct Inner {
     session_loads: std::sync::Mutex<HashMap<String, SessionLoad>>,
     forms: std::sync::Mutex<HashMap<String, Vec<FormRequest>>>,
     validation_cancels: std::sync::Mutex<HashMap<u64, CancellationToken>>,
-    mobile: crate::mobile::MobileServer,
     /// Vela-scoped usage: rows, cumulative snapshots, and open drive windows.
     usage_ledger: std::sync::Mutex<crate::usage_ledger::UsageLedger>,
 }
@@ -597,6 +635,7 @@ enum Command {
         result: Result<(SessionSummary, Value), String>,
     },
     Prompt {
+        tangent: bool,
         session_id: String,
         text: String,
         files: Vec<PromptFile>,
@@ -641,7 +680,6 @@ enum Command {
     EndTangent {
         request_id: u64,
         session_id: String,
-        files: bool,
     },
     /// Async result of an `EndTangent` revert, folded back into the command
     /// loop so the persisted boundary and the request completion are ordered
@@ -679,12 +717,6 @@ enum Command {
         content: String,
     },
     CheckAppUpdate {
-        request_id: u64,
-    },
-    CheckMobile {
-        request_id: u64,
-    },
-    RequestMobilePairing {
         request_id: u64,
     },
     ValidateScss {
@@ -897,7 +929,6 @@ impl Engine {
             session_loads: std::sync::Mutex::new(HashMap::new()),
             forms: std::sync::Mutex::new(HashMap::new()),
             validation_cancels: std::sync::Mutex::new(HashMap::new()),
-            mobile: crate::mobile::MobileServer::new(crate::mobile::MobileConfig::detect()),
             usage_ledger: std::sync::Mutex::new(usage_ledger),
         });
         let engine = Self {
@@ -1230,6 +1261,7 @@ impl Engine {
 
     pub fn prompt(&self, session_id: impl Into<String>, text: impl Into<String>) {
         self.send(Command::Prompt {
+            tangent: false,
             session_id: session_id.into(),
             text: text.into(),
             files: Vec::new(),
@@ -1241,6 +1273,7 @@ impl Engine {
     /// Queue a follow-up while the current run is still active.
     pub fn queue_prompt(&self, session_id: impl Into<String>, text: impl Into<String>) {
         self.send(Command::Prompt {
+            tangent: false,
             session_id: session_id.into(),
             text: text.into(),
             files: Vec::new(),
@@ -1273,6 +1306,7 @@ impl Engine {
         delivery: Option<crate::message_queue::FollowUpBehavior>,
     ) {
         self.send(Command::Prompt {
+            tangent: false,
             session_id: session_id.into(),
             text: text.into(),
             files,
@@ -1364,13 +1398,18 @@ impl Engine {
         });
     }
 
-    /// End the tangent on `session_id`, reverting to its boundary. `files:
-    /// false` leaves the tangent's file edits in the working tree.
-    pub fn end_tangent(&self, request_id: u64, session_id: impl Into<String>, files: bool) {
+    /// Only explicitly submitted side prompts can authorize tangent cleanup.
+    pub fn prompt_tangent(&self, session_id: String, text: String) {
+        self.send(Command::Prompt {
+            tangent: true, session_id, text, files: Vec::new(), delivery: None, retry: None,
+        });
+    }
+
+    /// Remove only verified tangent messages. Always preserve working tree edits.
+    pub fn end_tangent(&self, request_id: u64, session_id: impl Into<String>, _files: bool) {
         self.send(Command::EndTangent {
             request_id,
             session_id: session_id.into(),
-            files,
         });
     }
 
@@ -1432,29 +1471,6 @@ impl Engine {
     /// Check the latest published GitHub release without leaving the UI thread.
     pub fn check_app_update(&self, request_id: u64) {
         self.send(Command::CheckAppUpdate { request_id });
-    }
-
-    /// Detect the mobile companion server and probe its health endpoint.
-    pub fn check_mobile(&self, request_id: u64) {
-        self.send(Command::CheckMobile { request_id });
-    }
-
-    /// Ask the running mobile server for a one-time pairing URI.
-    pub fn request_mobile_pairing(&self, request_id: u64) {
-        self.send(Command::RequestMobilePairing { request_id });
-    }
-
-    fn mobile_backend(&self) -> Option<crate::mobile::MobileBackend> {
-        let (endpoint, auth) =
-            self.read(|store| (store.endpoint.clone(), store.opencode_auth.clone()));
-        endpoint.map(|url| crate::mobile::MobileBackend {
-            url,
-            username: auth
-                .as_ref()
-                .map(|(user, _)| user.clone())
-                .unwrap_or_else(|| "opencode".into()),
-            password: auth.map(|(_, password)| password).unwrap_or_default(),
-        })
     }
 
     pub fn validate_scss(
@@ -1867,7 +1883,6 @@ impl Engine {
     pub fn shutdown(&self) {
         self.inner.cancel.cancel();
         self.inner.observations.close();
-        self.inner.mobile.stop();
         kill_all_terminals(&self.inner);
         #[cfg(unix)]
         self.inner.preview_processes.close();
@@ -2263,7 +2278,6 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                         {
                             let mut store = inner.store.write().expect("store lock");
                             store.endpoint = None;
-                            store.opencode_auth = None;
                             store.last_error = (!supported)
                                 .then(|| RuntimeRegistry::unavailable_message(selected));
                             store.connection = if supported {
@@ -2330,7 +2344,6 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                         {
                             let mut store = inner.store.write().expect("store lock");
                             store.endpoint = None;
-                            store.opencode_auth = None;
                             store.last_error = (!supported)
                                 .then(|| RuntimeRegistry::unavailable_message(selected));
                             store.connection = if supported {
@@ -2479,28 +2492,6 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                             let status =
                                 crate::app_update::check_release(env!("CARGO_PKG_VERSION")).await;
                             inner.emit(EngineUpdate::AppUpdate { request_id, status });
-                        });
-                    }
-                    Command::CheckMobile { request_id } => {
-                        let backend = Engine { inner: inner.clone() }.mobile_backend();
-                        if !inner.mobile.is_running() {
-                            inner.mobile.start(backend);
-                        }
-                        let inner = inner.clone();
-                        tokio::spawn(async move {
-                            let status = inner.mobile.status().await;
-                            inner.emit(EngineUpdate::MobileStatus { request_id, status });
-                        });
-                    }
-                    Command::RequestMobilePairing { request_id } => {
-                        let backend = Engine { inner: inner.clone() }.mobile_backend();
-                        if !inner.mobile.is_running() {
-                            inner.mobile.start(backend);
-                        }
-                        let inner = inner.clone();
-                        tokio::spawn(async move {
-                            let result = inner.mobile.create_pairing().await;
-                            inner.emit(EngineUpdate::MobilePairing { request_id, result });
                         });
                     }
                     Command::ValidateScss { request_id, session_id, path, content } => {
@@ -2889,7 +2880,7 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                         }
                         let job_request = request.clone();
                         let result = inner.observations.submit(&request.session, &request.workspace, move |workspace| {
-                            let result = crate::files::create_entry(workspace.root(), &job_request.parent, &job_request.name, job_request.is_dir);
+                            let result = workspace.create_entry(&job_request.parent, &job_request.name, job_request.is_dir);
                             EngineUpdate::EntryCreated { request: job_request, rel: result.as_ref().ok().cloned(), error: result.err().map(|error| error.to_string()) }
                         });
                         if let Err(error) = result { inner.emit(EngineUpdate::EntryCreated { request, rel: None, error: Some(error) }); }
@@ -3049,7 +3040,7 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                             let mut loads = inner.session_loads.lock().expect("session loads lock");
                             match loads.get(&session_id) {
                                 Some(load) if load.generation == generation => {
-                                    loads.remove(&session_id).and_then(|load| load.events)
+                                    loads.remove(&session_id).and_then(|load| load.events.map(|events| (events, load.submissions)))
                                 }
                                 _ => continue,
                             }
@@ -3061,7 +3052,7 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                                     store.last_error = None;
                                 }
                                 let view = ensure_view(&inner, summary);
-                                let Some(pending_events) = pending_events else {
+                                let Some((pending_events, submissions)) = pending_events else {
                                     tracing::warn!(session = %session_id, "skipping history replacement after live replay limit");
                                     inner.emit(EngineUpdate::Session(session_id));
                                     continue;
@@ -3077,11 +3068,16 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                                 {
                                     let transcript = &mut reconciled;
                                     let mut overlap = history_delta_overlap(&pending_events, transcript, &hydrated);
+                                    let replay = pending_submissions(transcript, &hydrated, submissions);
+                                    let mut replay = replay.into_iter().peekable();
                                     transcript.hydrate(hydrated.messages().to_vec());
                                     // Apply live events captured while this
                                     // snapshot was in flight, preserving their
                                     // order against the older replay.
-                                    for mut event in pending_events {
+                                    for (offset, mut event) in pending_events.into_iter().enumerate() {
+                                        while let Some((_, message)) = replay.next_if(|(at, _)| *at <= offset) {
+                                            restore_submission(transcript, message);
+                                        }
                                         if history_already_settled(&event, &completed) {
                                             continue;
                                         }
@@ -3097,6 +3093,9 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                                             delta.drain(..covered);
                                         }
                                         transcript.apply(&event);
+                                    }
+                                    for (_, message) in replay {
+                                        restore_submission(transcript, message);
                                     }
                                 }
                                 stream_log.record_snapshot(&session_id, reconciled.messages().to_vec(), reconciled.phase());
@@ -3140,18 +3139,32 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                     }
                     Command::RetryQueued { directory, session_id, id } => {
                         if inner.read(|store| store.retired_sessions.contains(&session_id)) { continue; }
+                        if inner.tangent(&session_id).is_some() { continue; }
                         let item = inner.message_queues.lock().expect("message queue lock")
                             .claim(&directory, &session_id, &id);
                         if let Some(item) = item {
                             let _ = inner.commands.send(Command::Prompt {
+                                tangent: false,
                                 session_id: session_id.clone(), text: item.text, files: item.files,
                                 delivery: None, retry: Some((directory, id)),
                             });
                             inner.emit(EngineUpdate::LocalQueue(session_id));
                         }
                     }
-                    Command::Prompt { session_id, text, files, delivery, retry } => {
+                    Command::Prompt { tangent, session_id, text, files, delivery, retry } => {
                         if inner.read(|store| store.retired_sessions.contains(&session_id)) { continue; }
+                        if tangent {
+                            let Some(mut boundary) = inner.tangent(&session_id) else { continue; };
+                            if tangent_reverts.contains_key(&session_id) || tangent_recoveries.contains(&session_id) {
+                                set_error(&inner, "Wait for tangent cleanup to finish.");
+                                continue;
+                            }
+                            boundary.prompt_hashes.push(tangent_hash(&text));
+                            store_tangent(&inner, &session_id, Some(boundary));
+                        } else if inner.tangent(&session_id).is_some() {
+                            set_error(&inner, "End the tangent before sending a main conversation prompt.");
+                            continue;
+                        }
                         let directory = retry.as_ref().map(|(directory, _)| directory.clone())
                             .or_else(|| inner.read_view(&session_id).map(|view| view.summary().directory));
                         // The drive window opens here: Vela is the client that
@@ -3230,6 +3243,11 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                                     })
                                 })
                                 .collect::<Vec<_>>();
+                            if let Some(load) = inner.session_loads.lock().expect("session loads lock").get_mut(&session_id)
+                                && let Some(events) = &load.events
+                            {
+                                load.submissions.push((events.len(), local_id.clone()));
+                            }
                             let record = stream_log.record_local_user(&session_id, local_id, text.clone(), now(), attachments);
                             if !persist_stream_log(&inner, &mut stream_log, &mut stream_journal).await { continue; }
                             view.update_transcript(|transcript| record.apply_to(transcript));
@@ -3352,6 +3370,15 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                     }
                     Command::BeginTangent { request_id, session_id, boundary_message_id } => {
                         if inner.read(|store| store.retired_sessions.contains(&session_id)) { continue; }
+                        if inner.active_runtime() != RuntimeId::OpenCode {
+                            inner.emit(EngineUpdate::TangentStarted {
+                                request_id,
+                                session_id,
+                                boundary: None,
+                                error: Some("This runtime cannot remove tangent messages from history.".into()),
+                            });
+                            continue;
+                        }
                         if tangent_recoveries.contains(&session_id) {
                             inner.emit(EngineUpdate::TangentStarted {
                                 request_id,
@@ -3373,16 +3400,20 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                             });
                             continue;
                         }
-                        if boundary_message_id.trim().is_empty() {
+                        if boundary_message_id.trim().is_empty() || !inner.read_view(&session_id).is_some_and(|view| {
+                            !view.phase().is_active() && view.with_transcript(|t| t.messages().last()
+                                .is_some_and(|m| m.id == boundary_message_id && !m.id.starts_with("local:")))
+                        }) {
                             inner.emit(EngineUpdate::TangentStarted {
                                 request_id,
                                 session_id,
                                 boundary: None,
-                                error: Some("A tangent needs the message it branches from.".into()),
+                                error: Some("The conversation changed. Wait for the latest response and retry.".into()),
                             });
                             continue;
                         }
                         let boundary = TangentBoundary {
+                            prompt_hashes: Vec::new(),
                             session_id: session_id.clone(),
                             boundary_message_id,
                             started_at: now(),
@@ -3397,7 +3428,7 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                             error: None,
                         });
                     }
-                    Command::EndTangent { request_id, session_id, files } => {
+                    Command::EndTangent { request_id, session_id } => {
                         if tangent_recoveries.contains(&session_id) {
                             inner.emit(EngineUpdate::TangentFinished {
                                 request_id,
@@ -3441,16 +3472,16 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                             });
                             continue;
                         };
+                        if boundary.prompt_hashes.is_empty() {
+                            clear_tangent(&inner, &session_id, &boundary.boundary_message_id);
+                            inner.emit(EngineUpdate::TangentFinished { request_id, session_id, error: None });
+                            continue;
+                        }
                         tangent_reverts.insert(session_id.clone(), request_id);
-                        let boundary_message_id = boundary.boundary_message_id;
                         let inner = inner.clone();
                         tokio::spawn(async move {
-                            let error = async {
-                                active.stage_revert(&session_id, &boundary_message_id, files).await
-                                    .map_err(|error| error.to_string())?;
-                                active.commit_revert(&session_id).await
-                                    .map_err(|error| error.to_string())
-                            }.await.err();
+                            let error = revert_tangent(&active, &boundary, false).await.err();
+                            let boundary_message_id = boundary.boundary_message_id;
                             let _ = inner.commands.send(Command::TangentRevertFinished {
                                 request_id,
                                 session_id,
@@ -3602,7 +3633,6 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                                 store.connection = ConnectionState::Disconnected;
                                 store.last_error = Some(error);
                                 store.endpoint = None;
-                                store.opencode_auth = None;
                                 drop(store);
                                 inner.emit(EngineUpdate::Connection);
                             }
@@ -3704,7 +3734,6 @@ fn publish_unavailable(inner: &Arc<Inner>, registry: &RuntimeRegistry, runtime: 
         store.connection = ConnectionState::Disconnected;
         store.last_error = Some(RuntimeRegistry::unavailable_message(runtime));
         store.endpoint = None;
-        store.opencode_auth = None;
     }
     inner.emit(EngineUpdate::Connection);
     inner.emit(EngineUpdate::RuntimeCapabilities {
@@ -3723,7 +3752,6 @@ fn connected_to(
         store.connection = ConnectionState::Ready;
         store.last_error = None;
         store.endpoint = endpoint.map(|endpoint| endpoint.url.clone());
-        store.opencode_auth = endpoint.and_then(|endpoint| endpoint.auth.clone());
     }
     inner.emit(EngineUpdate::Connection);
     // Follow the connected adapter's manifest immediately instead of waiting
@@ -3732,6 +3760,9 @@ fn connected_to(
     spawn_refresh_sessions(inner, client.clone());
     spawn_refresh_permissions(inner, client.clone());
     for id in inner.read(|store| store.views.keys().cloned().collect::<Vec<_>>()) {
+        if is_draft_session(&id) {
+            continue;
+        }
         spawn_open(inner, client.clone(), id);
     }
 }
@@ -4001,6 +4032,9 @@ async fn flush_pending(
         }
         let ids = inner.read(|store| store.views.keys().cloned().collect::<Vec<_>>());
         for id in ids {
+            if is_draft_session(&id) {
+                continue;
+            }
             spawn_open(inner, client.clone(), id);
         }
     }
@@ -4706,9 +4740,67 @@ fn clear_tangent(inner: &Arc<Inner>, session_id: &str, boundary_message_id: &str
     });
 }
 
-/// Revert an interrupted tangent before its session is read. Like `EndTangent`,
-/// this is stage + commit at the boundary with the boundary's file policy
-/// (`files: false` for tangents).
+fn tangent_hash(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+// Revert is inclusive. Validate the entire suffix against explicit sends before
+// touching the runtime. A cached projection can be stale or contain local IDs.
+async fn revert_tangent(
+    client: &ActiveRuntime,
+    boundary: &TangentBoundary,
+    recovering: bool,
+) -> Result<(), String> {
+    use vela_core::transcript::{Role, message_from_json};
+    let session = &boundary.session_id;
+    let history = client.load_messages(session).await.map_err(|e| e.to_string())?;
+    let unsafe_history = "Could not verify the tangent messages. Conversation history was left intact.";
+    let items = history.get("data").or_else(|| history.get("messages")).unwrap_or(&history)
+        .as_array().ok_or(unsafe_history)?;
+    fn id(item: &Value) -> Option<&str> {
+        item.get("info").unwrap_or(item).get("id")?.as_str()
+    }
+    let index = items.iter().rposition(|item| id(item) == Some(&boundary.boundary_message_id))
+        .ok_or(unsafe_history)?;
+    let tail = &items[index + 1..];
+    // The app may have quit after commit but before saving the cleared
+    // marker. During live use a send could still be in flight.
+    if recovering && tail.is_empty() {
+        return Ok(());
+    }
+    let first = tail.first().and_then(message_from_json).ok_or(unsafe_history)?;
+    if first.role != Role::User || first.id.is_empty() || first.id.starts_with("local:")
+        || items[..=index].iter().any(|m| id(m) == Some(&first.id))
+    {
+        return Err(unsafe_history.into());
+    }
+    let mut expected = boundary.prompt_hashes.iter();
+    for item in tail {
+        let info = item.get("info").unwrap_or(item);
+        match info.get("type").or_else(|| info.get("role")).and_then(Value::as_str) {
+            Some("user") => {
+                let message = message_from_json(item).ok_or(unsafe_history)?;
+                let text = message.parts.iter().map(|part| part.kind.text()).collect::<String>();
+                if !message.attachments.is_empty() || expected.next() != Some(&tangent_hash(&text)) {
+                    return Err(unsafe_history.into());
+                }
+            }
+            Some("assistant" | "agent-switched" | "model-switched") => {}
+            _ => return Err(unsafe_history.into()),
+        }
+    }
+    if expected.next().is_some() { return Err(unsafe_history.into()); }
+    let staged = client.stage_revert(session, &first.id, false).await.map_err(|e| e.to_string())?;
+    if staged.get("data").unwrap_or(&staged).get("messageID").and_then(Value::as_str)
+        .is_some_and(|target| target != first.id)
+    {
+        let _ = client.clear_revert(session).await;
+        return Err(unsafe_history.into());
+    }
+    client.commit_revert(session).await.map_err(|e| e.to_string())
+}
+
 fn spawn_tangent_recovery(inner: Arc<Inner>, client: ActiveRuntime, session_id: String) {
     tokio::spawn(async move {
         let Some(boundary) = inner.tangent(&session_id) else {
@@ -4719,18 +4811,7 @@ fn spawn_tangent_recovery(inner: Arc<Inner>, client: ActiveRuntime, session_id: 
             });
             return;
         };
-        let error = async {
-            client
-                .stage_revert(&session_id, &boundary.boundary_message_id, boundary.files)
-                .await
-                .map_err(|error| error.to_string())?;
-            client
-                .commit_revert(&session_id)
-                .await
-                .map_err(|error| error.to_string())
-        }
-        .await
-        .err();
+        let error = revert_tangent(&client, &boundary, true).await.err();
         let _ = inner.commands.send(Command::TangentRecoveryFinished {
             session_id,
             boundary_message_id: Some(boundary.boundary_message_id),
@@ -4740,6 +4821,9 @@ fn spawn_tangent_recovery(inner: Arc<Inner>, client: ActiveRuntime, session_id: 
 }
 
 fn spawn_open(inner: &Arc<Inner>, client: ActiveRuntime, session_id: String) {
+    if is_draft_session(&session_id) {
+        return;
+    }
     let generation = uuid::Uuid::new_v4();
     inner
         .session_loads
@@ -4850,6 +4934,10 @@ fn tool_input_file_paths(input: &Value) -> Vec<String> {
     let mut paths = Vec::new();
     walk(input, &mut paths, &mut HashSet::new());
     paths
+}
+
+fn is_draft_session(session_id: &str) -> bool {
+    session_id.starts_with("draft_")
 }
 
 fn session_directory(inner: &Arc<Inner>, session_id: &str) -> Option<PathBuf> {
@@ -5077,6 +5165,9 @@ fn spawn_connect(
 }
 
 fn spawn_inbox_refresh(inner: &Arc<Inner>, client: ActiveRuntime, session_id: String) {
+    if is_draft_session(&session_id) {
+        return;
+    }
     let inner = inner.clone();
     tokio::spawn(async move {
         match client.list_inbox(&session_id).await {
@@ -5096,9 +5187,14 @@ fn spawn_inbox_refresh(inner: &Arc<Inner>, client: ActiveRuntime, session_id: St
 
 fn spawn_forms_refresh(inner: &Arc<Inner>, client: ActiveRuntime, session_id: String) {
     let directory = session_directory(inner, &session_id).and_then(|path| path.to_str().map(str::to_owned));
+    let draft = is_draft_session(&session_id);
     let inner = inner.clone();
     tokio::spawn(async move {
-        let session_forms = client.list_forms(&session_id).await;
+        let session_forms = if draft {
+            Ok(Vec::new())
+        } else {
+            client.list_forms(&session_id).await
+        };
         let location_forms = match directory.as_deref() {
             Some(directory) => client.list_location_forms(directory).await,
             None => Ok(Vec::new()),
@@ -5434,7 +5530,7 @@ fn spawn_catalog(inner: &Arc<Inner>, client: ActiveRuntime, session_id: String) 
         else {
             return;
         };
-        let draft = session_id.starts_with("draft_");
+        let draft = is_draft_session(&session_id);
         let selected_client = client.clone();
         let selected_session = session_id.clone();
         let selected = async move {

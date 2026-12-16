@@ -213,6 +213,9 @@ pub(super) struct MarkdownUi {
     row_key: Option<SharedString>,
     viewport_width: Pixels,
     session: String,
+    /// Filesystem root for the active transcript's session; relative local
+    /// image URLs resolve against this, never the process cwd.
+    workspace_root: Option<PathBuf>,
     wrap: HashMap<String, bool>,
     copied: Option<String>,
     copy_generation: u64,
@@ -247,6 +250,10 @@ impl MarkdownUi {
 
     pub(super) fn attach_session(&mut self, session: &str) {
         self.session = session.to_owned();
+    }
+
+    pub(super) fn attach_workspace(&mut self, workspace_root: Option<PathBuf>) {
+        self.workspace_root = workspace_root;
     }
 
     pub(super) fn attach_row(&mut self, key: SharedString) {
@@ -454,7 +461,7 @@ fn focused_button(
         .py(px(1.))
         .rounded(px(6.))
         .text_size(px(12.))
-        .line_height(px(22.75))
+        .line_height(px(PROSE_LEADING))
         .cursor_pointer()
         .bg(theme.text.opacity(0.))
         .hover(|button| button.bg(theme.text.opacity(0.05)).text_color(theme.text))
@@ -739,7 +746,8 @@ fn render_image(
     use gpui::StyledImage;
     let label = SharedString::from(alt.to_owned());
     let fallback = alt.to_owned();
-    let resolved = markdown_images::source(uri)
+    let workspace_root = context.ui.workspace_root.clone();
+    let resolved = markdown_images::source_in(uri, workspace_root.as_deref())
         .ok()
         .map(|source| markdown_images::resolve(&source, context.window, context.cx))
         .unwrap_or(Some(Err(())));
@@ -766,6 +774,12 @@ fn render_image(
     } else {
         theme.border_soft
     };
+    let clickable_owner = (link.is_none()
+        && markdown_images::local_path(uri, workspace_root.as_deref()).is_some())
+        .then(|| context.owner.clone())
+        .flatten();
+    let click_uri = uri.to_owned();
+    let click_session = context.ui.session.clone();
     let content = match resolved {
         Some(Ok(image)) => {
             let natural = image.size(0);
@@ -847,6 +861,13 @@ fn render_image(
                 }
             })
         })
+        .when_some(clickable_owner, move |image, owner| {
+            image.cursor_pointer().on_click(move |_, window, cx| {
+                let _ = owner.update(cx, |app, cx| {
+                    app.open_markdown_image(&click_session, &click_uri, window, cx);
+                });
+            })
+        })
         .child(content)
         .into_any_element()
 }
@@ -915,8 +936,8 @@ fn plain_inline(
         .into_any_element()
 }
 
-const ANSWER_SIZE: f32 = 14.5;
-const PROSE_LEADING: f32 = 22.75;
+const ANSWER_SIZE: f32 = theme::CHAT_SIZE;
+const PROSE_LEADING: f32 = theme::CHAT_LEADING;
 
 fn heading_size(level: markdown::HeadingLevel) -> f32 {
     match level {
@@ -1014,15 +1035,15 @@ fn bubble(
                 .when_some(label, |bubble, label| {
                     bubble.role(gpui::Role::Label).aria_label(label)
                 })
-                .max_w(gpui::relative(0.77))
+                .max_w(gpui::relative(if theme.is_crisp() { 0.70 } else { 0.77 }))
                 .min_w_0()
-                .px(px(12.))
-                .py(px(8.))
-                .rounded(px(16.))
+                .px(px(if theme.is_crisp() { 16. } else { 12. }))
+                .py(px(if theme.is_crisp() { 10. } else { 8. }))
+                .rounded(px(if theme.is_crisp() { 22. } else { 16. }))
                 .overflow_hidden()
-                .bg(theme.accent.opacity(if theme.dark { 0.22 } else { 0.12 }))
+                .bg(if theme.is_crisp() { theme.user_bubble } else { theme.accent.opacity(if theme.dark { 0.22 } else { 0.12 }) })
                 .text_size(px(14.))
-                .line_height(px(22.75))
+                .line_height(px(PROSE_LEADING))
                 .text_color(theme.text)
                 .whitespace_normal()
                 .child(content),
@@ -1681,7 +1702,7 @@ fn cell_image_width(nodes: &[Node], key: &str, context: &mut RenderContext) -> f
         let InlinePart::Image { uri, .. } = part else {
             continue;
         };
-        let resolved = markdown_images::source(&uri)
+        let resolved = markdown_images::source_in(&uri, context.ui.workspace_root.as_deref())
             .ok()
             .map(|source| markdown_images::resolve(&source, context.window, context.cx))
             .unwrap_or(Some(Err(())));
@@ -2458,7 +2479,7 @@ fn render(
                         .h(px(37.))
                         .pt(px(4.))
                         .text_size(px(12.))
-                        .line_height(px(22.75))
+                        .line_height(px(PROSE_LEADING))
                         .text_color(ink.opacity(0.62))
                         .flex()
                         .items_center()
@@ -2740,7 +2761,7 @@ fn prepared_document(
     context.streaming = streaming;
     div()
         .min_w_0()
-        .text_size(px(if assistant { ANSWER_SIZE } else { 14. }))
+        .text_size(px(ANSWER_SIZE))
         .line_height(px(PROSE_LEADING))
         .text_color(ink)
         .child(body)
@@ -3385,7 +3406,7 @@ mod tests {
             div()
                 .w(px(300.))
                 .text_size(px(14.))
-                .line_height(px(22.75))
+                .line_height(px(PROSE_LEADING))
                 .child(document(
                     "Line one  \nLine two",
                     "fractional-paragraph",

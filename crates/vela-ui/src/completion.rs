@@ -18,6 +18,9 @@ pub(super) struct CompletionItem {
     pub label: String,
     pub insert: String,
     pub caret: usize,
+    /// True for an Emmet abbreviation suggestion: the label is the whole
+    /// abbreviation and acceptance expands it instead of leaving the label.
+    pub emmet: bool,
 }
 
 impl CompletionItem {
@@ -28,6 +31,7 @@ impl CompletionItem {
             insert: label.clone(),
             label,
             caret,
+            emmet: false,
         }
     }
 
@@ -38,7 +42,14 @@ impl CompletionItem {
             label: label.into(),
             insert,
             caret,
+            emmet: false,
         }
+    }
+
+    fn emmet(label: impl Into<String>, insert: impl Into<String>, caret: usize) -> Self {
+        let mut item = Self::snippet(label, insert, caret);
+        item.emmet = true;
+        item
     }
 
     #[cfg(test)]
@@ -645,6 +656,159 @@ pub(super) fn html_caret_inside_tag(text: &str, caret: usize) -> bool {
         .is_some_and(|name| name.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic()))
 }
 
+/// True when the caret is inside an open HTML comment.
+fn html_comment_at(text: &str, caret: usize) -> bool {
+    let before = &text[..caret.min(text.len())];
+    before
+        .rfind("<!--")
+        .is_some_and(|open| !before[open + 4..].contains("-->"))
+}
+
+/// True inside an unclosed doctype/processing-instruction declaration, which
+/// is not a tag name and must not receive an Emmet suggestion.
+fn html_declaration_at(text: &str, caret: usize) -> bool {
+    let before = &text[..caret.min(text.len())];
+    let Some(open) = before.rfind('<') else {
+        return false;
+    };
+    let rest = &before[open + 1..];
+    rest.starts_with(['!', '?']) && !rest.contains('>')
+}
+
+/// True while caret is inside an HTML script element body, where an HTML
+/// abbreviation is not valid.
+pub(super) fn inside_script_tag(text: &str, caret: usize) -> bool {
+    let before = &text[..caret.min(text.len())];
+    let Some(open) = before.rfind("<script") else {
+        return false;
+    };
+    before.rfind("</script>").is_none_or(|close| close < open)
+}
+
+/// True when the last significant character before the caret was blanked by
+/// the shared comment masker (CSS block comments and SCSS/Less line comments).
+fn css_comment_at(text: &str, caret: usize) -> bool {
+    let caret = caret.min(text.len());
+    let Some((last_index, _)) = text[..caret]
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| !ch.is_whitespace())
+    else {
+        return false;
+    };
+    let masked = crate::semantic::mask_comments(text);
+    masked[last_index..]
+        .chars()
+        .next()
+        .is_some_and(char::is_whitespace)
+}
+
+/// True when the caret types a CSS declaration's property name: inside a rule
+/// block and before the declaration's colon. Selectors, declaration values,
+/// at-rules and conditional queries keep their existing semantic completion.
+fn css_declaration_name_context(text: &str, caret: usize) -> bool {
+    let before = &text[..caret.min(text.len())];
+    let statement = before
+        .rsplit([';', '{', '}'])
+        .next()
+        .unwrap_or_default()
+        .trim_start();
+    if statement.starts_with('@') || css_conditional_candidates(before).is_some() {
+        return false;
+    }
+    let open = before.rfind('{').map_or(0, |index| index + 1);
+    let close = before.rfind('}').map_or(0, |index| index + 1);
+    if open <= close {
+        return false;
+    }
+    let colon = before.rfind(':').map_or(0, |index| index + 1);
+    let semicolon = before.rfind(';').map_or(0, |index| index + 1);
+    !(colon > semicolon && colon > open)
+}
+
+struct EmmetCandidate {
+    range: Range<usize>,
+    item: CompletionItem,
+}
+
+fn push_candidate_start(starts: &mut Vec<usize>, line_len: usize, start: usize) {
+    if start <= line_len && !starts.contains(&start) {
+        starts.push(start);
+    }
+}
+
+/// An Emmet abbreviation suggestion at caret, when this document context is
+/// eligible and the abbreviation expands. The range always covers the whole
+/// abbreviation (including punctuation such as '!', '>' and '%').
+fn emmet_candidate(text: &str, caret: usize, rel: &str) -> Option<EmmetCandidate> {
+    let caret = caret.min(text.len());
+    if !text.is_char_boundary(caret) {
+        return None;
+    }
+    let language = crate::emmet::language_for_path(rel);
+    match language {
+        "html" => {
+            if html_caret_inside_tag(text, caret)
+                || html_comment_at(text, caret)
+                || html_declaration_at(text, caret)
+                || inside_script_tag(text, caret)
+            {
+                return None;
+            }
+        }
+        "css" | "scss" | "sass" | "less" => {
+            if css_comment_at(text, caret) || !css_declaration_name_context(text, caret) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let line_start = text[..caret].rfind('\n').map_or(0, |index| index + 1);
+    let line_before = &text[line_start..caret];
+    let raw_start = crate::emmet::emmet_abbreviation_start(line_before);
+    let mut starts = Vec::new();
+    push_candidate_start(&mut starts, line_before.len(), raw_start);
+    if language == "html" {
+        // A completed tag is not part of the abbreviation: '<div>p' and
+        // '<div class="x">p' suggest 'p', not 'div>p' or '>p'.
+        let after_tag = raw_start > 0 && line_before[..raw_start].ends_with('<');
+        if after_tag {
+            starts.clear();
+            if let Some(close) = line_before[raw_start..].find('>') {
+                push_candidate_start(&mut starts, line_before.len(), raw_start + close + 1);
+            }
+        }
+        for (index, ch) in line_before[raw_start..].char_indices() {
+            if ch == '>' {
+                push_candidate_start(&mut starts, line_before.len(), raw_start + index + 1);
+            }
+        }
+    }
+    for start in starts {
+        let before_caret = &line_before[start..];
+        let Some(expansion) = crate::emmet::emmet_expansion_at(before_caret, language) else {
+            continue;
+        };
+        let range_start = line_start + start + expansion.start;
+        if range_start >= caret {
+            continue;
+        }
+        let insertion = crate::emmet::emmet_insertion(&expansion.snippet);
+        return Some(EmmetCandidate {
+            range: range_start..caret,
+            item: CompletionItem::emmet(expansion.abbr, insertion.text, insertion.caret),
+        });
+    }
+    None
+}
+
+/// True when an Emmet suggestion is offered at the caret. Shared by the popup
+/// provider and the quick-suggestion trigger so both agree on eligible
+/// characters and contexts.
+pub(super) fn emmet_suggestion_at(text: &str, caret: usize, rel: &str) -> bool {
+    emmet_candidate(text, caret, rel).is_some()
+}
+
 fn html_void_attributes(name: &str) -> &'static [&'static str] {
     match name.to_ascii_lowercase().as_str() {
         "area" => &["href", "alt"],
@@ -768,11 +932,17 @@ fn path_value_start(text: &str, caret: usize, rel: &str) -> Option<usize> {
 }
 
 /// Completion range for the current context: the typed path value prefix when
-/// the caret is in a path value, otherwise the language word range.
+/// the caret is in a path value, an eligible Emmet abbreviation, otherwise the
+/// language word range.
 pub(super) fn completion_range_at(text: &str, caret: usize, rel: &str) -> Range<usize> {
     let caret = caret.min(text.len());
     path_value_start(text, caret, rel).map_or_else(
-        || word_range_at_lang(text, caret, rel),
+        || {
+            emmet_candidate(text, caret, rel).map_or_else(
+                || word_range_at_lang(text, caret, rel),
+                |candidate| candidate.range,
+            )
+        },
         |start| start..caret,
     )
 }
@@ -1328,7 +1498,14 @@ pub(super) fn completions_at_with_paths(
     // (`<a` → `a></a>`, `<div class` → `class=""`), unlike a word you have
     // already typed in prose or a value.
     let in_name = in_tag && html_tag_caret(text, caret).is_some();
-    let mut candidates = semantic_candidates(text, caret, rel);
+    let mut candidates = Vec::new();
+    if let Some(candidate) = emmet_candidate(text, caret, rel)
+        && (prefix_lower.is_empty()
+            || candidate.item.label.to_lowercase().starts_with(&prefix_lower))
+    {
+        candidates.push(candidate.item);
+    }
+    candidates.extend(semantic_candidates(text, caret, rel));
     if !html_value && !in_tag {
         candidates.extend(
             completions_with(text, prefix, limit, |ch| word_char_for(ch, rel))
@@ -1347,9 +1524,13 @@ pub(super) fn completions_at_with_paths(
             prefix_lower.is_empty() || item.label.to_lowercase().starts_with(&prefix_lower)
         })
         // Never offer the word already under the caret, except the element
-        // or attribute being typed in a tag name.
+        // or attribute being typed in a tag name, or an Emmet abbreviation
+        // (whose label is the abbreviation that acceptance expands).
         .filter(|item| {
-            prefix.is_empty() || in_name || !item.label.eq_ignore_ascii_case(prefix)
+            prefix.is_empty()
+                || in_name
+                || item.emmet
+                || !item.label.eq_ignore_ascii_case(prefix)
         })
         .take(limit)
         .collect()
@@ -1914,5 +2095,92 @@ mod tests {
         let text = "Value value VALUE value";
         let items = completions(text, "val", MAX_COMPLETIONS);
         assert_eq!(items, vec!["Value".to_owned()]);
+    }
+
+    #[test]
+    fn emmet_suggestions_are_context_scoped_and_cover_the_whole_abbreviation() {
+        assert!(emmet_suggestion_at("!", 1, "page.html"));
+        let items = completions_at("!", 1, "!", 8, "page.html");
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("!"));
+        assert!(items[0].emmet);
+        let expansion = crate::emmet::emmet_expansion_at("!", "html").unwrap();
+        let insertion = crate::emmet::emmet_insertion(&expansion.snippet);
+        assert_eq!(items[0].insert, insertion.text);
+        assert_eq!(items[0].caret, insertion.caret);
+        assert_eq!(completion_range_at("!", 1, "page.html"), 0..1);
+
+        // The range covers the punctuation, not just the trailing identifier.
+        let list = "ul>li*3";
+        assert_eq!(
+            completion_range_at(list, list.len(), "page.html"),
+            0..list.len()
+        );
+        let items = completions_at(list, list.len(), list, 8, "page.html");
+        assert_eq!(items.first().map(CompletionItem::as_str), Some(list));
+        assert!(items[0].emmet);
+        assert_eq!(
+            items[0].insert,
+            "<ul>\n\t<li></li>\n\t<li></li>\n\t<li></li>\n</ul>"
+        );
+
+        // A document word with the abbreviation's label must not duplicate the
+        // expanding suggestion.
+        let items = completions_at("div", 3, "div", 8, "page.html");
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("div"));
+        assert!(items[0].emmet);
+        assert_eq!(items.iter().filter(|item| *item == "div").count(), 1);
+
+        // CSS shorthands are offered while typing a declaration name, and the
+        // range includes unit punctuation.
+        let css = ".x { m10";
+        assert_eq!(completion_range_at(css, css.len(), "x.css"), 5..8);
+        let items = completions_at(css, css.len(), "m10", 8, "x.css");
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("m10"));
+        assert!(items[0].emmet);
+        assert_eq!(items[0].insert, "margin: 10px;");
+        assert_eq!(items[0].caret, "margin: 10px;".len());
+
+        let width = ".x { w50%";
+        assert_eq!(
+            completion_range_at(width, width.len(), "x.scss"),
+            5..width.len()
+        );
+        let items = completions_at(width, width.len(), "w50%", 8, "x.scss");
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("w50%"));
+        assert!(items[0].emmet);
+
+        // Start tags, attribute values, script bodies, comments, selectors,
+        // CSS values and plaintext keep their existing completion (or none).
+        for (text, rel) in [
+            ("<di", "page.html"),
+            ("<div cla", "page.html"),
+            ("<input type=\"em", "page.html"),
+            ("<script>\n!", "page.html"),
+            ("<!-- !", "page.html"),
+            ("!", "page.txt"),
+            (".m10", "x.css"),
+            (".x { display: m10", "x.css"),
+            (".x { /* m10", "x.css"),
+            ("@media (min-width: m10", "x.css"),
+        ] {
+            assert!(
+                !emmet_suggestion_at(text, text.len(), rel),
+                "{text:?} ({rel})"
+            );
+        }
+
+        // Typing after a completed tag starts a fresh abbreviation instead of
+        // treating the already-open tag as an abbreviation chain.
+        let after_tag = "<div>p";
+        let items = completions_at(after_tag, after_tag.len(), "p", 8, "page.html");
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("p"));
+        assert!(items[0].emmet);
+        assert_eq!(items[0].insert, "<p></p>");
+
+        // Existing HTML tag completion still owns the start-tag context: no
+        // duplicate Emmet item and no doubled opening bracket.
+        let items = completions_at("<di", 3, "di", 8, "page.html");
+        assert_eq!(items.first().map(CompletionItem::as_str), Some("div"));
+        assert!(items.iter().all(|item| !item.emmet), "{items:?}");
     }
 }

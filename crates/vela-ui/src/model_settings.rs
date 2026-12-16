@@ -15,8 +15,8 @@ impl VelaApp {
         let font_id = window.text_system().resolve_font(&font);
         // font-kit uses a negative descender; CSS font height includes its
         // magnitude below the baseline.
-        let font_height = window.text_system().ascent(font_id, px(11.)).round()
-            + window.text_system().descent(font_id, px(11.)).abs().round();
+        let font_height = window.text_system().ascent(font_id, px(13.)).round()
+            + window.text_system().descent(font_id, px(13.)).abs().round();
         // Chromium 138 adds themed inner spacing to the CSS select padding:
         // 4 at the start, 1 + a 15px arrow at the end, and 1 above/below.
         // layout_box.cc::MenuListIntrinsicInlineSize also rounds text up.
@@ -34,7 +34,7 @@ impl VelaApp {
                 };
                 window
                     .text_system()
-                    .shape_line(text, px(11.), &[run], None)
+                    .shape_line(text, px(13.), &[run], None)
                     .width()
             })
             .max()
@@ -59,7 +59,7 @@ impl VelaApp {
             .bg(theme.inset)
             .flex()
             .items_center()
-            .text_size(px(11.0))
+            .text_size(px(13.))
             .line_height(font_height)
             .text_color(theme.text)
             .when(model_enabled, |select| select.cursor_pointer())
@@ -103,7 +103,7 @@ impl VelaApp {
             .flex()
             .flex_shrink_0()
             .p(px(2.))
-            .rounded(px(999.))
+            .rounded(px(8.))
             .bg(theme.inset)
             .child(self.settings_approval_choice("Ask", false, cx))
             .child(self.settings_approval_choice("Approve", true, cx));
@@ -111,20 +111,19 @@ impl VelaApp {
             .flex()
             .flex_shrink_0()
             .p(px(2.))
-            .rounded(px(999.))
+            .rounded(px(8.))
             .bg(theme.inset)
             .child(self.settings_follow_up_choice("Queue", false, cx))
             .child(self.settings_follow_up_choice("Steer", true, cx));
         let body = div().w_full().min_w_0().flex().flex_col()
             .child(settings_list(setting_row("Default model",
-                if self.active_id.is_some() { format!("Used for new prompts in {}.", self.workspace_directory()) }
+                if self.active_id.is_some() { "For new prompts in this workspace.".to_owned() }
                 else { "Open a workspace to choose its default model.".into() }, select)))
-            .child(settings_group_title("SAFETY"))
             .when(self.runtime_capabilities.permissions, |body| {
                 body.child(settings_list(
                     setting_row(
                         "Tool permissions",
-                        "Choose whether agent tool actions need confirmation.",
+                        "Ask before running tools or approve automatically.",
                         permissions,
                     )
                     .debug_selector(|| "settings-permission-row".into()),
@@ -142,7 +141,7 @@ impl VelaApp {
             });
         self.render_settings_body(
             "Model",
-            "Choose the model used by the current workspace.",
+            "Workspace defaults and agent behavior.",
             body.into_any_element(),
             window,
             cx,
@@ -183,9 +182,9 @@ impl VelaApp {
             .py(px(7.))
             .border_1()
             .border_color(theme.border_strong)
-            .rounded(px(999.))
+            .rounded(px(8.))
             .bg(theme.inset)
-            .text_size(px(10.5))
+            .text_size(px(13.))
             .text_color(theme.text)
             .when(enabled, |button| {
                 button
@@ -264,11 +263,11 @@ impl VelaApp {
             })
             .role(gpui::Role::Button)
             .aria_label(label)
-            .px(px(11.))
+            .px(px(13.))
             .py(px(4.))
-            .rounded(px(999.))
+            .rounded(px(8.))
             .cursor_pointer()
-            .text_size(px(10.5))
+            .text_size(px(13.))
             .bg(if selected {
                 theme.selected
             } else {
@@ -326,11 +325,11 @@ impl VelaApp {
             })
             .role(gpui::Role::Button)
             .aria_label(label)
-            .px(px(11.))
+            .px(px(13.))
             .py(px(4.))
-            .rounded(px(999.))
+            .rounded(px(8.))
             .cursor_pointer()
-            .text_size(px(10.5))
+            .text_size(px(13.))
             .bg(if selected {
                 theme.selected
             } else {

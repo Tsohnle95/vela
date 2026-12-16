@@ -26,6 +26,11 @@ struct HarnessState {
     /// Optional delay on `/api/info`, used to hold a connect in flight.
     info_delay_ms: Arc<AtomicUsize>,
     sessions: Arc<AtomicUsize>,
+    session_requests: Arc<AtomicUsize>,
+    message_requests: Arc<AtomicUsize>,
+    location_forms_requests: Arc<AtomicUsize>,
+    /// Session-scoped requests that used an ID OpenCode rejects.
+    invalid_session_requests: Arc<Mutex<Vec<String>>>,
     events: broadcast::Sender<Value>,
 }
 
@@ -38,6 +43,10 @@ impl HarnessState {
             frames: Arc::default(),
             info_delay_ms: Arc::default(),
             sessions: Arc::default(),
+            session_requests: Arc::default(),
+            message_requests: Arc::default(),
+            location_forms_requests: Arc::default(),
+            invalid_session_requests: Arc::default(),
             events,
         }
     }
@@ -68,8 +77,12 @@ async fn harness_sessions(State(state): State<HarnessState>) -> Json<Value> {
     state.sessions.fetch_add(1, Ordering::SeqCst);
     // One stable session makes "the reconnect preserves the session list"
     // observable instead of asserting on an always-empty inventory.
-    Json(json!({"data":[{
-        "id":"ses_persisted",
+    Json(json!({"data":[harness_session_json("ses_persisted")],"cursor":{}}))
+}
+
+fn harness_session_json(id: &str) -> Value {
+    json!({
+        "id": id,
         "title":"Persisted session",
         "projectID":"proj",
         "model":{"modelID":"mock-model","providerID":"mock"},
@@ -77,7 +90,71 @@ async fn harness_sessions(State(state): State<HarnessState>) -> Json<Value> {
         "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
         "time":{"created":1,"updated":2},
         "location":{"directory":"/workspace"}
-    }],"cursor":{}}))
+    })
+}
+
+fn harness_invalid_session(state: &HarnessState, route: &str, id: &str) -> axum::response::Response {
+    state
+        .invalid_session_requests
+        .lock()
+        .unwrap()
+        .push(format!("{route} {id}"));
+    (
+        axum::http::StatusCode::BAD_REQUEST,
+        Json(json!({
+            "_tag": "InvalidRequestError",
+            "message": "Expected a string starting with \"ses\"\n at [\"sessionID\"]",
+            "kind": "Params"
+        })),
+    )
+        .into_response()
+}
+
+async fn harness_session(
+    Path(id): Path<String>,
+    State(state): State<HarnessState>,
+) -> axum::response::Response {
+    if !id.starts_with("ses") {
+        return harness_invalid_session(&state, "session", &id);
+    }
+    state.session_requests.fetch_add(1, Ordering::SeqCst);
+    Json(json!({ "data": harness_session_json(&id) })).into_response()
+}
+
+async fn harness_messages(
+    Path(id): Path<String>,
+    State(state): State<HarnessState>,
+) -> axum::response::Response {
+    if !id.starts_with("ses") {
+        return harness_invalid_session(&state, "messages", &id);
+    }
+    state.message_requests.fetch_add(1, Ordering::SeqCst);
+    Json(json!({ "data": [], "cursor": {} })).into_response()
+}
+
+async fn harness_forms(
+    Path(id): Path<String>,
+    State(state): State<HarnessState>,
+) -> axum::response::Response {
+    if !id.starts_with("ses") {
+        return harness_invalid_session(&state, "forms", &id);
+    }
+    Json(json!({ "data": [] })).into_response()
+}
+
+async fn harness_inbox(
+    Path(id): Path<String>,
+    State(state): State<HarnessState>,
+) -> axum::response::Response {
+    if !id.starts_with("ses") {
+        return harness_invalid_session(&state, "inbox", &id);
+    }
+    Json(json!({ "data": [] })).into_response()
+}
+
+async fn harness_location_forms(State(state): State<HarnessState>) -> Json<Value> {
+    state.location_forms_requests.fetch_add(1, Ordering::SeqCst);
+    Json(json!({ "data": [] }))
 }
 
 async fn harness_permissions() -> Json<Value> {
@@ -118,6 +195,11 @@ async fn start_harness_server(
     let app = Router::new()
         .route("/api/info", get(harness_info))
         .route("/api/session", get(harness_sessions))
+        .route("/api/session/{id}", get(harness_session))
+        .route("/api/session/{id}/message", get(harness_messages))
+        .route("/api/session/{id}/form", get(harness_forms))
+        .route("/api/session/{id}/inbox", get(harness_inbox))
+        .route("/api/form", get(harness_location_forms))
         .route("/api/permission/request", get(harness_permissions))
         .route("/api/event", get(harness_event_stream))
         .with_state(state);
@@ -964,6 +1046,136 @@ async fn draft_workspace_opens_without_a_session_and_supports_file_creation() {
     engine.shutdown_and_wait().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_update_rehydrates_real_sessions_without_querying_draft_ids() {
+    let state = HarnessState::new();
+    let (address, server) = start_harness_server(state.clone()).await;
+    let temp = tempfile::tempdir().unwrap();
+    let engine = spawn_harness_engine(temp.path(), address, None);
+    wait_for(Duration::from_secs(10), || {
+        engine.connection() == vela_engine::ConnectionState::Ready
+            && state.streams.load(Ordering::SeqCst) == 1
+            && engine
+                .sessions()
+                .iter()
+                .any(|session| session.id == "ses_persisted")
+    })
+    .await;
+    let mut updates = engine.subscribe();
+    let mut errors = engine.subscribe();
+
+    engine.open_session("ses_persisted");
+    wait_for(Duration::from_secs(5), || {
+        engine.view("ses_persisted").is_some()
+            && state.message_requests.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+
+    engine.open_draft_workspace("/tmp/vela-update-draft");
+    let draft = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match updates.recv().await {
+                Ok(EngineUpdate::DraftWorkspaceOpened { id, .. }) => break id,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => panic!("engine updates closed"),
+            }
+        }
+    })
+    .await
+    .expect("draft workspace opens");
+    engine.set_draft(draft.clone(), "keep this draft");
+    state
+        .events
+        .send(json!({"type":"session.text.delta","data":{
+            "sessionID":draft,"assistantMessageID":"draft-note","ordinal":0,
+            "delta":"draft survives update"
+        }}))
+        .unwrap();
+    wait_for(Duration::from_secs(5), || {
+        engine.view(&draft).is_some_and(|view| {
+            view.blocks()
+                .iter()
+                .any(|block| block.text.as_ref().contains("draft survives update"))
+        })
+    })
+    .await;
+
+    state.invalid_session_requests.lock().unwrap().clear();
+    let messages_before = state.message_requests.load(Ordering::SeqCst);
+    engine.manage_runtime(301, vela_engine::runtime::RuntimeAction::Update);
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match updates.recv().await {
+                Ok(EngineUpdate::RuntimeFinished {
+                    request_id: 301,
+                    result,
+                }) => break result,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => panic!("engine updates closed"),
+            }
+        }
+    })
+    .await
+    .expect("runtime update finishes");
+    assert!(result.is_ok(), "runtime update failed: {result:?}");
+    wait_for(Duration::from_secs(5), || {
+        state.streams.load(Ordering::SeqCst) == 2
+            && state.message_requests.load(Ordering::SeqCst) > messages_before
+    })
+    .await;
+
+    // A recovered transport's server.connected rematerializes open views too.
+    let before_rematerialize = state.message_requests.load(Ordering::SeqCst);
+    state
+        .events
+        .send(json!({"type": "server.connected", "data": {}}))
+        .unwrap();
+    wait_for(Duration::from_secs(5), || {
+        state.message_requests.load(Ordering::SeqCst) > before_rematerialize
+    })
+    .await;
+
+    // UI polling of forms/inbox for an active draft must stay local too.
+    engine.refresh_forms(draft.clone());
+    engine.refresh_inbox(draft.clone());
+    wait_for(Duration::from_secs(5), || {
+        state.location_forms_requests.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let invalid = state.invalid_session_requests.lock().unwrap().clone();
+    assert!(
+        invalid.is_empty(),
+        "draft IDs are local-only and must not reach OpenCode: {invalid:?}"
+    );
+    assert_eq!(
+        state.streams.load(Ordering::SeqCst),
+        2,
+        "the update installs one replacement event stream"
+    );
+    assert!(engine.view(&draft).is_some(), "draft survives the update");
+    let draft_view = engine.view(&draft).unwrap();
+    assert_eq!(draft_view.draft(), "keep this draft");
+    assert!(
+        draft_view
+            .blocks()
+            .iter()
+            .any(|block| block.text.as_ref().contains("draft survives update")),
+        "the draft transcript survives the update"
+    );
+    let mut emitted_errors = Vec::new();
+    while let Ok(update) = errors.try_recv() {
+        if let EngineUpdate::Error(message) = update {
+            emitted_errors.push(message);
+        }
+    }
+    assert!(emitted_errors.is_empty(), "unexpected error updates: {emitted_errors:?}");
+    assert_eq!(engine.last_error(), None);
+    engine.shutdown_and_wait().await;
+    server.abort();
+}
+
 #[tokio::test]
 async fn settings_handoff_persists_and_updates_engine_warm_limits() {
     let temp = tempfile::tempdir().unwrap();
@@ -977,7 +1189,7 @@ async fn settings_handoff_persists_and_updates_engine_warm_limits() {
     let mut updates = engine.subscribe();
     let mut settings = engine.settings();
     settings.appearance = "midnight".into();
-    settings.shell = "classic".into();
+    settings.shell = "crisp".into();
     settings.warm_sessions = 3;
     settings.warm_bytes = 9 * 1024 * 1024;
     settings.favorite_models.insert("provider:model".into());
@@ -993,7 +1205,7 @@ async fn settings_handoff_persists_and_updates_engine_warm_limits() {
     .expect("settings handoff finishes");
 
     assert_eq!(engine.settings().appearance, "midnight");
-    assert_eq!(engine.settings().shell, "classic");
+    assert_eq!(engine.settings().shell, "crisp");
     assert_eq!(engine.warm_limits(), (3, 9 * 1024 * 1024));
     let loaded = Settings::load(Some(temp.path()));
     assert_eq!(loaded.appearance, "midnight");
@@ -3196,6 +3408,10 @@ async fn end_to_end_replay_stream_prompt_and_permission() {
     // A normal Session update also describes background stream changes, so the
     // UI cannot use it to decide which workspace the user just requested.
     let mut navigation = engine.subscribe();
+    // Simulate switching to a fresh session and submitting before the first
+    // history snapshot arrives. The live answer must stay after its prompt.
+    state.block_next_history.store(true, Ordering::SeqCst);
+    let before_open = state.message_requests.load(Ordering::SeqCst);
     for name in ["first-workspace", "second-workspace"] {
         let directory = temp.path().join(name);
         std::fs::create_dir(&directory).unwrap();
@@ -3217,6 +3433,26 @@ async fn end_to_end_replay_stream_prompt_and_permission() {
         .expect("workspace navigation never completed");
         assert_eq!(engine.active_session().as_deref(), Some(id.as_str()));
         assert_eq!(engine.view(&id).unwrap().summary().directory, directory);
+        if name == "first-workspace" {
+            wait_for(Duration::from_secs(3), || {
+                state.message_requests.load(Ordering::SeqCst) > before_open
+            }).await;
+            let view = engine.view(&id).unwrap();
+            engine.prompt(id.clone(), "first prompt before history");
+            let visible = |text: &str| view.presentation().blocks.iter().any(|b| b.text.as_ref() == text);
+            wait_for(Duration::from_secs(3), || visible("first prompt before history")).await;
+            state.events.send(json!({"type":"session.text.delta", "data":{
+                "sessionID":id, "assistantMessageID":"first-answer",
+                "partID":"first-answer-text", "ordinal":0, "delta":"reply before history"
+            }})).unwrap();
+            wait_for(Duration::from_secs(3), || visible("reply before history")).await;
+            state.history_release.notify_one();
+            wait_for(Duration::from_secs(3), || visible("hello from replay")).await;
+            let presentation = view.presentation();
+            let exchange = presentation.blocks.iter().map(|b| b.text.as_ref())
+                .filter(|text| text.ends_with("before history")).collect::<Vec<_>>();
+            assert_eq!(exchange, ["first prompt before history", "reply before history"]);
+        }
     }
     // A live event that arrives while the authoritative replay request is in
     // flight must be replayed after hydration. Otherwise the older HTTP
@@ -4495,6 +4731,7 @@ async fn usage_ledger_records_only_vela_driven_turns() {
 
 #[derive(Clone)]
 struct TangentState {
+    side: Arc<Mutex<Vec<Value>>>,
     events: broadcast::Sender<Value>,
     stages: Arc<Mutex<Vec<Value>>>,
     commits: Arc<AtomicUsize>,
@@ -4508,6 +4745,7 @@ impl TangentState {
         let (events, _) = broadcast::channel(64);
         Self {
             events,
+            side: Arc::default(),
             stages: Arc::default(),
             commits: Arc::default(),
             clears: Arc::default(),
@@ -4525,6 +4763,7 @@ async fn start_tangent_server(
         .route("/api/session", get(tangent_sessions))
         .route("/api/session/{id}", get(tangent_session))
         .route("/api/session/{id}/message", get(tangent_messages))
+        .route("/api/session/{id}/prompt", post(tangent_prompt))
         .route("/api/session/{id}/revert/stage", post(tangent_stage_revert))
         .route("/api/session/{id}/revert/commit", post(tangent_commit_revert))
         .route("/api/session/{id}/revert", delete(tangent_clear_revert))
@@ -4591,9 +4830,24 @@ async fn tangent_session(Path(id): Path<String>) -> Json<Value> {
     Json(json!({ "data": summary }))
 }
 
+async fn tangent_prompt(State(state): State<TangentState>, Json(body): Json<Value>) -> Json<Value> {
+    let mut side = state.side.lock().unwrap();
+    let i = side.len();
+    side.push(json!({"id":format!("side_{i}"),"type":"user","text":body["text"]}));
+    side.push(json!({"id":format!("reply_{i}"),"type":"assistant","finish":"stop",
+        "content":[{"type":"text","text":"Side answer"}]}));
+    Json(json!({"id":"inbox"}))
+}
+
+async fn side_question(engine: &Engine, state: &TangentState) {
+    let previous = state.side.lock().unwrap().len();
+    engine.prompt_tangent("ses_tangent".into(), "Side question".into());
+    wait_for(Duration::from_secs(5), || state.side.lock().unwrap().len() > previous).await;
+}
+
 async fn tangent_messages(State(state): State<TangentState>) -> Json<Value> {
     state.history_requests.fetch_add(1, Ordering::SeqCst);
-    Json(json!({
+    let mut history = json!({
         "data": [
             { "id": "msg_u", "type": "user", "time": { "created": 1 }, "text": "main question" },
             { "id": "msg_a", "type": "assistant", "agent": "build",
@@ -4602,7 +4856,9 @@ async fn tangent_messages(State(state): State<TangentState>) -> Json<Value> {
               "content": [{ "type": "text", "text": "main answer" }] }
         ],
         "cursor": {}
-    }))
+    });
+    history["data"].as_array_mut().unwrap().extend(state.side.lock().unwrap().clone());
+    Json(history)
 }
 
 async fn tangent_stage_revert(
@@ -4628,6 +4884,8 @@ async fn tangent_commit_revert(
         )
             .into_response()
     } else {
+        assert_eq!(state.stages.lock().unwrap().last().unwrap()["messageID"], "side_0");
+        state.side.lock().unwrap().clear();
         axum::http::StatusCode::NO_CONTENT.into_response()
     }
 }
@@ -4744,20 +5002,36 @@ async fn tangent_revert_discards_side_conversation_and_retries_failures() {
         "Begin must not move the revert anchor mid-tangent"
     );
 
-    // End stages and commits at the boundary with files:false, then re-opens
-    // the session so the transcript is re-read from the reverted history.
+    // Browsing without a submission never stages a revert.
+    engine.end_tangent(420, "ses_tangent", false);
+    assert_eq!(tangent_finished(&mut updates, 420).await, None);
+    assert!(state.stages.lock().unwrap().is_empty());
+    assert_eq!(state.commits.load(Ordering::SeqCst), 0);
+    engine.begin_tangent(421, "ses_tangent", "msg_u");
+    assert!(tangent_started(&mut updates, 421).await.1.is_some());
+    engine.begin_tangent(422, "ses_tangent", "msg_a");
+    assert!(tangent_started(&mut updates, 422).await.1.is_none());
+    side_question(&engine, &state).await;
+    side_question(&engine, &state).await;
+    state.side.lock().unwrap().push(json!({"id":"foreign","type":"user","text":"main prompt"}));
+    engine.end_tangent(423, "ses_tangent", false);
+    assert!(tangent_finished(&mut updates, 423).await.is_some());
+    assert!(state.stages.lock().unwrap().is_empty());
+    state.side.lock().unwrap().pop();
+    // The runtime removes the targeted user message and everything after it.
     let history_before = state.history_requests.load(Ordering::SeqCst);
     engine.end_tangent(43, "ses_tangent", false);
     assert_eq!(tangent_finished(&mut updates, 43).await, None);
     assert_eq!(
         state.stages.lock().unwrap().as_slice(),
-        &[json!({"messageID":"msg_a","files":false})]
+        &[json!({"messageID":"side_0","files":false})]
     );
     assert_eq!(state.commits.load(Ordering::SeqCst), 1);
     assert_eq!(state.clears.load(Ordering::SeqCst), 0, "End reverts, never clears");
     assert_eq!(engine.tangent("ses_tangent"), None);
     wait_for(Duration::from_secs(3), || {
-        state.history_requests.load(Ordering::SeqCst) > history_before
+        state.history_requests.load(Ordering::SeqCst) >= history_before + 2
+            && engine.view("ses_tangent").is_some_and(|view| view.blocks().len() == 2)
     })
     .await;
     assert_eq!(
@@ -4780,6 +5054,7 @@ async fn tangent_revert_discards_side_conversation_and_retries_failures() {
     // retryable, and reports the error.
     engine.begin_tangent(45, "ses_tangent", "msg_a");
     assert!(tangent_started(&mut updates, 45).await.1.is_none());
+    side_question(&engine, &state).await;
     state.fail_commit.store(true, Ordering::SeqCst);
     engine.end_tangent(46, "ses_tangent", false);
     let failure = tangent_finished(&mut updates, 46).await;
@@ -4800,6 +5075,7 @@ async fn tangent_revert_discards_side_conversation_and_retries_failures() {
 
     // Busy policy: End is rejected while a turn is active, and the boundary is
     // kept for the retry after idle.
+    wait_for(Duration::from_secs(5), || engine.view("ses_tangent").is_some_and(|view| view.blocks().len() == 2)).await;
     engine.begin_tangent(48, "ses_tangent", "msg_a");
     assert!(tangent_started(&mut updates, 48).await.1.is_none());
     state
@@ -4862,6 +5138,7 @@ async fn persisted_tangent_boundary_reverts_on_open_after_restart() {
     let mut updates = first.subscribe();
     first.begin_tangent(51, "ses_tangent", "msg_a");
     assert!(tangent_started(&mut updates, 51).await.1.is_none());
+    side_question(&first, &state).await;
     first.shutdown_and_wait().await;
 
     // The boundary survived the restart, and the new process knows it predates
@@ -4893,7 +5170,7 @@ async fn persisted_tangent_boundary_reverts_on_open_after_restart() {
     .await;
     assert_eq!(
         state.stages.lock().unwrap().as_slice(),
-        &[json!({"messageID":"msg_a","files":false})],
+        &[json!({"messageID":"side_0","files":false})],
         "recovery reverts through the same stage+commit path as End"
     );
     wait_for(Duration::from_secs(5), || {
@@ -4912,6 +5189,24 @@ async fn persisted_tangent_boundary_reverts_on_open_after_restart() {
             .tangents
             .contains_key("ses_tangent")
     );
+
+    // Simulate an exit between a successful commit and the settings write.
+    persisted.save(Some(temp.path())).unwrap();
+    let third = spawn_tangent_engine(temp.path(), address);
+    wait_for(Duration::from_secs(10), || {
+        third.connection() == vela_engine::ConnectionState::Ready
+    })
+    .await;
+    assert!(third.tangent("ses_tangent").is_some());
+    third.open_session("ses_tangent");
+    wait_for(Duration::from_secs(5), || {
+        third.tangent("ses_tangent").is_none()
+            && third.view("ses_tangent").is_some_and(|view| view.blocks().len() == 2)
+    })
+    .await;
+    assert_eq!(state.stages.lock().unwrap().len(), 1);
+    assert_eq!(state.commits.load(Ordering::SeqCst), 1);
+    third.shutdown_and_wait().await;
     server.abort();
 }
 
@@ -4921,6 +5216,7 @@ async fn failed_tangent_recovery_keeps_the_boundary_and_surfaces_an_error() {
     state.fail_commit.store(true, Ordering::SeqCst);
     let (address, server) = start_tangent_server(state.clone()).await;
     let temp = tempfile::tempdir().unwrap();
+    state.side.lock().unwrap().push(json!({"id":"side_0","type":"user","text":"Side question"}));
     // A profile written by a previous process: the boundary predates this
     // engine, so opening the session must attempt recovery on its own.
     std::fs::write(
@@ -4928,6 +5224,7 @@ async fn failed_tangent_recovery_keeps_the_boundary_and_surfaces_an_error() {
         json!({"tangents": {"ses_tangent": {
             "session_id": "ses_tangent",
             "boundary_message_id": "msg_a",
+            "prompt_hashes": ["a3e6d8ef0dc8afbd04bedb6b8ca363ed2b14bd85d1be93ca79a472b434b72765"],
             "started_at": 1,
             "files": false
         }}})

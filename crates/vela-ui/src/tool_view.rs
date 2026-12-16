@@ -195,7 +195,7 @@ fn status_label(status: ToolStatus) -> &'static str {
 /// Static indicators deliberately work identically with reduced motion: no
 /// per-character animation, flashing label or animation backlog is needed to
 /// convey a tool's state.
-fn status_indicator(status: ToolStatus, kind: Kind, theme: &Theme) -> AnyElement {
+fn status_indicator(status: ToolStatus, kind: Kind, theme: &Theme, animate: bool) -> AnyElement {
     let tertiary = theme.text.opacity(0.46);
     let selector = match status {
         ToolStatus::None => "tool-status-none",
@@ -220,7 +220,19 @@ fn status_indicator(status: ToolStatus, kind: Kind, theme: &Theme) -> AnyElement
         })
         .child(match status {
             ToolStatus::Running | ToolStatus::Streaming => {
-                glyph("working-spinner", 11., tertiary).into_any_element()
+                use gpui::AnimationExt;
+                let spinner = glyph("working-spinner", 11., tertiary);
+                if animate {
+                    spinner.with_animation(
+                        "tool-spinner",
+                        gpui::Animation::new(std::time::Duration::from_millis(700)).repeat(),
+                        |svg, progress| svg.with_transformation(
+                            gpui::Transformation::rotate(gpui::percentage(progress))
+                        ),
+                    ).into_any_element()
+                } else {
+                    spinner.into_any_element()
+                }
             }
             ToolStatus::Success => crate::icons::inherited_glyph(match kind {
                 Kind::Read => "trace-book",
@@ -471,7 +483,7 @@ pub(super) fn render(
         .when(!expandable, |head| {
             head.debug_selector(|| "tool-disabled".into())
         })
-        .child(status_indicator(block.status, model.kind, theme))
+        .child(status_indicator(block.status, model.kind, theme, !cx.reduce_motion()))
         .child(summary)
         .child(
             div()
@@ -703,7 +715,7 @@ mod tests {
                 .flex()
                 .flex_col()
                 .items_start()
-                .child(status_indicator(self.block.status, Kind::Generic, &theme))
+                .child(status_indicator(self.block.status, Kind::Generic, &theme, false))
                 .child(card(
                     &self.block,
                     &theme,

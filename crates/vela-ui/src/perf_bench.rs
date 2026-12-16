@@ -196,10 +196,7 @@ pub fn run_native_perf_bench(engine: Engine, plan: BenchPlan) {
             marks: marks.clone(),
         });
         cx.set_reduce_motion(false);
-        let _ = cx.text_system().add_fonts(vec![
-            std::borrow::Cow::Borrowed(CODICON_FONT),
-            std::borrow::Cow::Borrowed(OPENCODE_INTER_FONT),
-        ]);
+        let _ = cx.text_system().add_fonts(bundled_fonts());
         theme::initialize_source_font(cx);
         let dimensions = size(px(1680.), px(1050.));
         // Never put the measured window on the user's main display. The

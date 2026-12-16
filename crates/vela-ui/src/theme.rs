@@ -160,7 +160,7 @@ impl Theme {
             namespace: c("syntaxNamespace"),
             regexp: c("syntaxRegexp"),
         };
-        Self {
+        let mut theme = Self {
             dark: profile.scheme == "dark",
             shell: shell(),
             aurora,
@@ -197,7 +197,24 @@ impl Theme {
             user_bubble: c("user"),
             code_bg: c("console"),
             syntax,
+        };
+        if theme.is_crisp() && profile.id == "midnight" {
+            theme.panel = rgb(0x212123);
+            theme.bg = theme.panel;
+            theme.agent = rgb(0x19191b);
+            theme.compose = rgb(0x343436);
+            theme.elevated = rgb(0x2d2d30);
+            theme.selected = rgb(0x323234);
+            theme.text = rgb(0xf7f7f8);
+            theme.dim = rgb(0xd3d3d6);
+            theme.faint = rgb(0x969699);
+            theme.user_bubble = rgb(0x183e75);
         }
+        theme
+    }
+
+    pub fn is_crisp(&self) -> bool {
+        self.shell == vela_core::appearance::Shell::Crisp
     }
     pub fn is_kitty(&self) -> bool {
         self.kitty
@@ -306,7 +323,9 @@ pub fn rgba(r: u8, g: u8, b: u8, a: f32) -> Rgba {
     }
 }
 
-pub const FONT_UI: &str = "Inter";
+pub const FONT_UI: &str = "Vela Sans";
+pub const CHAT_SIZE: f32 = 14.;
+pub const CHAT_LEADING: f32 = 22.75;
 pub const FONT_MONO: &str = "Menlo";
 thread_local! {static SOURCE_FONT: std::cell::Cell<&'static str> = const {std::cell::Cell::new(FONT_MONO)};}
 
@@ -366,13 +385,10 @@ pub fn ui_font() -> gpui::Font {
     }
 }
 
-/// GPUI selects a face per weight. The bundled variable Inter file only
-/// provides one face to that selector, so use the native family for prose.
+/// Static Inter instances keep Markdown shaping and inherited UI text on
+/// the same face, including bold and medium runs.
 pub fn agent_font() -> gpui::Font {
-    gpui::Font {
-        family: ".SystemUIFont".into(),
-        ..ui_font()
-    }
+    ui_font()
 }
 
 pub fn source_editor_font() -> gpui::Font {

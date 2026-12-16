@@ -643,15 +643,35 @@ impl Workspace {
             );
         }
     }
+    pub fn create_entry(&mut self, parent: &str, name: &str, is_dir: bool) -> files::Result<String> {
+        let rel = files::create_entry(&self.root, parent, name, is_dir)?;
+        if !is_dir {
+            // An owned creation has a known absent source. Recreating a file
+            // deleted earlier must keep that file's original baseline.
+            self.baselines.entry(rel.clone()).or_insert_with(|| Baseline::Known {
+                content: Arc::from(""),
+                existed: false,
+            });
+        }
+        Ok(rel)
+    }
+
     pub fn read_file(&mut self, rel: &str) -> files::Result<String> {
         let content = files::read_file(&self.root, rel)?;
         let metadata = files::confine(&self.root, rel)
             .and_then(|path| fs::metadata(path).map_err(Into::into))
             .ok();
+        // The first successful open is also the fallback for external edits
+        // in a plain folder. Preserve it across saves and subsequent reads.
+        let opened: Arc<str> = Arc::from(content.as_str());
+        self.baselines.entry(rel.to_owned()).or_insert_with(|| Baseline::Known {
+            content: opened.clone(),
+            existed: true,
+        });
         self.entries.insert(
             rel.to_owned(),
             Entry {
-                content: Some(Arc::from(content.as_str())),
+                content: Some(opened),
                 identity: metadata.as_ref().and_then(file_identity),
                 deleted: false,
             },
@@ -1287,6 +1307,28 @@ mod tests {
     }
 
     #[test]
+    fn plain_folder_keeps_the_opened_text_until_reverted_and_tracks_new_files() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("page.html"), "initial").unwrap();
+        let (mut observer, _) = workspace(root.path());
+        let mut review = crate::changes::Review::default();
+        observer.read_file("page.html").unwrap();
+        for (n, (before, after)) in [("initial", "draft"), ("draft", "final"), ("final", "initial")].into_iter().enumerate() {
+            observer.write_file("page.html", after, before, false, n as u64).unwrap();
+            observer.read_file("page.html").unwrap();
+            review.receive(&observer.snapshot.read().unwrap());
+            assert_eq!(review.get("page.html").is_some(), after != "initial");
+            assert_eq!(observer.baselines["page.html"], Baseline::Known {
+                content: Arc::from("initial"), existed: true,
+            });
+        }
+        observer.create_entry("", "empty.txt", false).unwrap();
+        flush(&mut observer, &["empty.txt"]);
+        review.receive(&observer.snapshot.read().unwrap());
+        assert!(review.get("empty.txt").is_some());
+    }
+
+    #[test]
     fn captured_tool_input_paths_become_known_baselines_before_the_first_write() {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("app.ts"), "before tool").unwrap();
@@ -1582,7 +1624,9 @@ mod tests {
         observer.read_file("opened.txt").unwrap();
         fs::write(root.join("opened.txt"), "external").unwrap();
         flush(&mut observer, &["opened.txt"]);
-        assert_eq!(observer.observed["opened.txt"].baseline, Baseline::Unknown);
+        assert_eq!(observer.observed["opened.txt"].baseline, Baseline::Known {
+            content: Arc::from("opened before"), existed: true,
+        });
         observer
             .write_file("saved.txt", "saved after", "saved before", false, 42)
             .unwrap();

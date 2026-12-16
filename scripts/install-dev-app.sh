@@ -12,7 +12,7 @@ if [[ -e "$target" && "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' 
   echo "Refusing to replace an unrelated app at $target" >&2
   exit 2
 fi
-if pgrep -f "$target/Contents/MacOS/Vela Native" >/dev/null 2>&1; then
+if pgrep -f "$target/Contents/MacOS/Vela" >/dev/null 2>&1; then
   echo "Quit Vela Dev before reinstalling it." >&2
   exit 1
 fi
@@ -28,8 +28,8 @@ fi
 "$cargo_bin" build -p vela
 bash scripts/package-macos.sh debug
 
-source_app="$VELA_TARGET_DIR/debug/Vela Native.app"
-if [[ ! -x "$source_app/Contents/MacOS/Vela Native" ]]; then
+source_app="$VELA_TARGET_DIR/debug/Vela.app"
+if [[ ! -x "$source_app/Contents/MacOS/Vela" ]]; then
   echo "Packaged app not found at $source_app" >&2
   exit 1
 fi
@@ -37,8 +37,9 @@ rm -rf "$target"
 mkdir -p "$(dirname "$target")"
 ditto "$source_app" "$target"
 
-/usr/libexec/PlistBuddy -c 'Set :CFBundleExecutable Vela Native' "$target/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Set :CFBundleExecutable Vela' "$target/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Set :CFBundleName Vela Dev' "$target/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Set :CFBundleDisplayName Vela Dev' "$target/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier dev.vela.native.dev' "$target/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Delete :LSEnvironment' "$target/Contents/Info.plist" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c 'Add :LSEnvironment dict' "$target/Contents/Info.plist"

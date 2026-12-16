@@ -18,7 +18,7 @@ use vela_browser::{BrowserEvent, BrowserHost, BrowserProfile};
 use vela_core::document::{DocumentKey, Documents, ExternalChange, FileRequest};
 use vela_core::event::{PermissionRequest, TodoItem};
 use vela_core::session::{SessionPhase, SessionSummary, SessionUsage};
-use vela_core::transcript::{Block, BlockKind, Role as MessageRole, ToolStatus};
+use vela_core::transcript::{Block, BlockKind, ToolStatus};
 use vela_engine::harness::Harness;
 use vela_engine::runtime::RuntimeCapabilities;
 use vela_engine::{ConnectionState, Engine, EngineUpdate, FileEntry, GitEntry, Settings};
@@ -46,10 +46,14 @@ use crate::theme::{
     AURORA_TRAFFIC_LIGHT_INSET, PANEL_RADIUS, RAIL_WIDTH, TITLEBAR_HEIGHT,
 };
 
-const SIDEBAR_MIN_WIDTH: f32 = 230.0;
+const SIDEBAR_MIN_WIDTH: f32 = AURORA_SIDEBAR_WIDTH;
 const SIDEBAR_MAX_WIDTH: f32 = 520.0;
-const SIDEBAR_DEFAULT_WIDTH: f32 = 234.0;
+const CRISP_TAB_HEIGHT: f32 = 36.;
+const SIDEBAR_DEFAULT_WIDTH: f32 = AURORA_SIDEBAR_WIDTH;
 const AGENT_MIN_WIDTH: f32 = 280.0;
+/// Top inset that keeps settings content clear of the native traffic lights in
+/// the Aurora and Crisp shells. It is also the Crisp settings drag strip height.
+const SETTINGS_TRAFFIC_LIGHT_INSET: f32 = 46.;
 
 
 const CODICON_FONT: &[u8] = include_bytes!("../assets/codicon.ttf");
@@ -58,7 +62,17 @@ const CODICON_FONT: &[u8] = include_bytes!("../assets/codicon.ttf");
 /// rejects faces without an 'm' glyph, so it never registered and every rail
 /// icon rendered as tofu. Glyph parity is not worth a broken rail.
 const RAIL_CODICON_FAMILY: &str = "codicon";
-const OPENCODE_INTER_FONT: &[u8] = include_bytes!("../assets/opencode-inter.ttf");
+
+fn bundled_fonts() -> Vec<std::borrow::Cow<'static, [u8]>> {
+    use std::borrow::Cow::Borrowed;
+    vec![
+        Borrowed(CODICON_FONT),
+        Borrowed(include_bytes!("../assets/vela-sans-regular.ttf")),
+        Borrowed(include_bytes!("../assets/vela-sans-medium.ttf")),
+        Borrowed(include_bytes!("../assets/vela-sans-bold.ttf")),
+    ]
+}
+
 
 /// Fraction of the viewport reserved for simultaneous agent panels. The
 /// single-panel layout keeps its fixed source width; tiled mode needs more room
@@ -385,10 +399,10 @@ mod inbox;
 pub(crate) mod inline_flow;
 #[path = "markdown_images.rs"]
 mod markdown_images;
+#[path = "image_view.rs"]
+mod image_view;
 #[path = "math_layout.rs"]
 mod math_layout;
-#[path = "mobile_qr.rs"]
-mod mobile_qr;
 #[path = "markdown_view.rs"]
 mod markdown_view;
 #[path = "model_picker.rs"]
@@ -409,6 +423,8 @@ mod sass_output;
 mod selection_clipboard;
 #[path = "session_sidebar.rs"]
 mod session_sidebar;
+#[path = "crisp.rs"]
+mod crisp;
 #[path = "tabs.rs"]
 mod tabs;
 #[path = "tool_view.rs"]
@@ -449,107 +465,6 @@ fn prompt_command(text: &str, commands_enabled: bool) -> Option<(String, String)
         .flatten()
 }
 
-/// Source's `statusLabel` for Settings > Mobile Setup.
-fn mobile_status_label(status: Option<&vela_engine::MobileStatus>, loading: bool) -> &'static str {
-    use vela_engine::MobileState;
-    if loading {
-        return "Checking mobile server…";
-    }
-    match status.map(|status| status.state) {
-        Some(MobileState::Ready) => "Ready to pair",
-        Some(MobileState::Starting) => "Starting mobile server…",
-        Some(MobileState::Offline) => "Mobile server is not responding",
-        Some(MobileState::SetupRequired) => "Mobile server setup required",
-        None => "Mobile server status unavailable",
-    }
-}
-
-/// Source's `statusDescription` for Settings > Mobile Setup. Native does not
-/// spawn the companion server, so the wording points at the checkout instead of
-/// the reference's spawned-process log path.
-fn mobile_status_description(
-    status: Option<&vela_engine::MobileStatus>,
-    loading: bool,
-) -> String {
-    use vela_engine::{MobileReason, MobileState};
-    if loading {
-        return "Checking that the mobile companion server is running on this Mac.".into();
-    }
-    let Some(status) = status else {
-        return "Restart Vela and try checking again.".into();
-    };
-    if status.reason == Some(MobileReason::CompanionCheckoutMissing) {
-        return format!(
-            "Vela's mobile server files were not found at {}. Set VELA_MOBILE_HOME to the folder that contains packages/web, then restart Vela.",
-            status.workspace_path
-        );
-    }
-    match status.state {
-        MobileState::Starting => {
-            "Vela is starting the mobile server. This panel will update when it is ready.".into()
-        }
-        MobileState::Offline => format!(
-            "Keep Vela open and restart the companion server. {} is not answering on port {}.",
-            status.workspace_path, status.port
-        ),
-        MobileState::SetupRequired => format!(
-            "Vela's mobile server files were not found at {}.",
-            status.workspace_path
-        ),
-        MobileState::Ready => {
-            "The desktop companion server is running. Generate a one-time code for your phone.".into()
-        }
-    }
-}
-
-/// Parse the server's RFC 3339 UTC expiry into epoch seconds.
-fn utc_epoch(timestamp: &str) -> Option<i64> {
-    let bytes = timestamp.as_bytes();
-    if bytes.len() < 19 {
-        return None;
-    }
-    let number = |range: std::ops::Range<usize>| timestamp.get(range)?.parse::<i64>().ok();
-    let year = number(0..4)?;
-    let month = number(5..7)?;
-    let day = number(8..10)?;
-    let hour = number(11..13)?;
-    let minute = number(14..16)?;
-    let second = number(17..19)?;
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let days_in_month = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return None,
-    };
-    if day < 1 || day > days_in_month || hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-    // Howard Hinnant's days_from_civil.
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = year - era * 400;
-    let month_index = (month + 9) % 12;
-    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era * 146_097 + day_of_era - 719_468;
-    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
-}
-
-fn now_epoch() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-fn pairing_remaining(expires_at: &str, now: i64) -> String {
-    let remaining = utc_epoch(expires_at).map(|expires| (expires - now).max(0)).unwrap_or(0);
-    format!("Expires in {}:{:02}", remaining / 60, remaining % 60)
-}
-
-/// Source's About feedback wording for a completed release check.
 fn app_update_feedback(status: &vela_engine::AppUpdateStatus) -> String {
     use vela_engine::AppUpdateState;
     let current = &status.current_version;
@@ -935,11 +850,7 @@ pub fn run(
     launch: Option<std::sync::Arc<LaunchQueue>>,
 ) {
     crate::startup::mark("ui_run_enter");
-    theme::set_shell(if settings.shell == "aurora" {
-        vela_core::appearance::Shell::Aurora
-    } else {
-        vela_core::appearance::Shell::Codex
-    });
+    theme::set_shell(theme_shell(shell_for_preference(&settings.shell)));
     theme::set_appearance(&settings.appearance);
     crate::startup::mark("appearance_set");
     let explicit_origin = std::env::var("VELA_WINDOW_ORIGIN").ok().and_then(|value| {
@@ -1055,10 +966,7 @@ pub fn run(
         };
         let _ = cx
             .text_system()
-            .add_fonts(vec![
-                std::borrow::Cow::Borrowed(CODICON_FONT),
-                std::borrow::Cow::Borrowed(OPENCODE_INTER_FONT),
-            ]);
+            .add_fonts(bundled_fonts());
         crate::startup::mark("bundle_fonts_ready");
         theme::initialize_source_font(cx);
         crate::startup::mark("source_font_ready");
@@ -1235,61 +1143,6 @@ struct AutosaveTimer {
     task: gpui::Task<()>,
 }
 
-/// The last completed assistant message at or before `clicked`. A tangent can
-/// only revert to a settled answer: an in-flight or empty assistant row has no
-/// history the runtime can safely cut back to.
-fn boundary_in_messages(
-    messages: &[vela_core::transcript::Message],
-    clicked: &str,
-) -> Result<String, &'static str> {
-    let position = messages
-        .iter()
-        .position(|message| message.id == clicked)
-        .ok_or("This message is not in the conversation yet.")?;
-    messages[..=position]
-        .iter()
-        .rev()
-        .find(|message| {
-            message.role == MessageRole::Assistant
-                && message.completed_at.is_some()
-                && !message.parts.iter().any(|part| part.kind.is_streaming())
-        })
-        .map(|message| message.id.clone())
-        .ok_or("No completed response at or before this message.")
-}
-
-/// Fallback boundary lookup before the session's engine view is installed.
-/// Blocks are in transcript order and carry the owning message id.
-fn boundary_in_blocks(blocks: &[Block], clicked: &str) -> Result<String, &'static str> {
-    let mut messages: Vec<(String, bool, bool)> = Vec::new();
-    for block in blocks {
-        let assistant = block.kind != BlockKind::User;
-        match messages.last_mut() {
-            Some((id, is_assistant, complete)) if id.as_str() == block.message_id.as_ref() => {
-                *is_assistant |= assistant;
-                if assistant {
-                    *complete = !block.streaming && block.completed_at.is_some();
-                }
-            }
-            _ => messages.push((
-                block.message_id.to_string(),
-                assistant,
-                assistant && !block.streaming && block.completed_at.is_some(),
-            )),
-        }
-    }
-    let position = messages
-        .iter()
-        .position(|(id, _, _)| id == clicked)
-        .ok_or("This message is not in the conversation yet.")?;
-    messages[..=position]
-        .iter()
-        .rev()
-        .find(|(_, assistant, complete)| *assistant && *complete)
-        .map(|(id, _, _)| id.clone())
-        .ok_or("No completed response at or before this message.")
-}
-
 fn message_export_name(message_id: &str) -> String {
     let safe: String = message_id
         .chars()
@@ -1306,17 +1159,13 @@ fn message_export_name(message_id: &str) -> String {
     format!("{}.md", if safe.is_empty() { "message" } else { safe })
 }
 
-/// One open message action menu. `boundary` is the last completed assistant
-/// message at or before the clicked message; `None` disables the tangent item
-/// and `reason` explains why in its accessible description.
+/// The clicked message supplies the tangent excerpt, never the history boundary.
 struct MessageMenu {
     session: String,
     message_id: String,
     answer_key: Option<String>,
     text: String,
     position: gpui::Point<gpui::Pixels>,
-    boundary: Option<String>,
-    reason: Option<&'static str>,
 }
 
 struct VelaApp {
@@ -1380,7 +1229,7 @@ struct VelaApp {
     session_bulk_selection: Option<session_sidebar::SessionBulkSelection>,
     session_bulk_delete_prompt: bool,
     session_bulk_delete_progress: Option<session_sidebar::SessionBulkDeleteProgress>,
-    session_context_focus: [gpui::FocusHandle; 4],
+    session_context_focus: [gpui::FocusHandle; 6],
     session_deletions: HashMap<String, (u64, String)>,
     /// Session currently showing the delete confirmation, if any.
     session_delete_prompt: Option<String>,
@@ -1391,6 +1240,8 @@ struct VelaApp {
     workspace_open_adds: bool,
     session_filter_focus: gpui::FocusHandle,
     session_search_input: gpui::Entity<TextInput>,
+    settings_search_input: gpui::Entity<TextInput>,
+    settings_filter: String,
     filtered_sessions: Arc<Vec<usize>>,
     pinned_session_list: ListState,
     session_pin_focus: Rc<RefCell<HashMap<String, gpui::FocusHandle>>>,
@@ -1460,16 +1311,6 @@ struct VelaApp {
     app_update: Option<vela_engine::AppUpdateStatus>,
     app_update_loading: bool,
     app_update_request: Option<u64>,
-    /// Mobile companion detection for Settings > Mobile Setup.
-    mobile_status: Option<vela_engine::MobileStatus>,
-    mobile_loading: bool,
-    mobile_request: Option<u64>,
-    mobile_pairing: Option<vela_engine::MobilePairing>,
-    mobile_pairing_error: Option<String>,
-    mobile_pairing_request: Option<u64>,
-    mobile_pairing_creating: bool,
-    mobile_pairing_copied: bool,
-    mobile_pairing_tick: bool,
     scroll_offsets: HashMap<String, ListOffset>,
     focused_once: bool,
     loading: bool,
@@ -1523,9 +1364,10 @@ struct VelaApp {
     /// cannot hide behind the same debug selector.
     #[cfg(test)]
     aurora_cluster_renders: std::cell::Cell<usize>,
-    /// Test-only count of Aurora titlebar drag starts.
+    /// Test-only count of window-drag requests from the custom titlebar
+    /// strips (default titlebar, Aurora, Crisp).
     #[cfg(test)]
-    aurora_drag_begins: std::cell::Cell<usize>,
+    window_drag_begins: std::cell::Cell<usize>,
     editor_focus_pending: bool,
     file_error: Option<String>,
     browser: Option<Rc<BrowserHost>>,
@@ -1541,6 +1383,7 @@ struct VelaApp {
     browser_address: String,
     browser_tabs: Vec<BrowserTab>,
     browser_active: usize,
+    browser_zoom_open: bool,
     browser_focus: gpui::FocusHandle,
     browser_nav_focus: [gpui::FocusHandle; 3],
     browser_close_focus: gpui::FocusHandle,
@@ -1626,6 +1469,7 @@ struct VelaApp {
     /// The sheet is open over the active conversation. `tangent_session` names
     /// the session whose boundary it renders; a different session closes it.
     tangent_open: bool,
+    tangent_reference: Option<String>,
     tangent_session: Option<String>,
     /// Boundary chosen by a just-issued Begin, before `TangentStarted` confirms.
     tangent_pending: Option<(String, String)>,
@@ -1648,7 +1492,6 @@ struct VelaApp {
     message_menu: Option<MessageMenu>,
     message_menu_focus: [gpui::FocusHandle; 3],
     strength_scroll: crate::scroll::AutoScrollHandle,
-    agent_picker_scroll: crate::scroll::AutoScrollHandle,
     model_picker_scroll: crate::scroll::AutoScrollHandle,
     model_menu_settings: bool,
     model_collapsed: HashSet<String>,
@@ -1684,10 +1527,16 @@ struct VelaApp {
     hidden_agent_anchor: Option<crate::panels::PanelState>,
     panel_tile_lists: HashMap<String, ListState>,
     sidebar_width: f32,
+    crisp_history: crisp::History,
+    crisp_header_over_chat: bool,
+    crisp_compact_header: bool,
+    crisp_stacked_groups: bool,
+    crisp_editor_width: f32,
+    crisp_stacked_agent_height: f32,
+    crisp_more: HashSet<String>,
     /// Open agent panels seen on the previous frame. Source shrinks the sidebar
     /// from its 234px launch default to its 230px minimum when the first
     /// workspace panel opens; native tracks the same 0 -> N edge.
-    open_workspaces_seen: usize,
     sidebar_drag: Option<f32>,
     agent_width: f32,
     agent_drag: Option<f32>,
@@ -1701,6 +1550,7 @@ struct VelaApp {
     status_menu_open: bool,
     sass_pending: Option<(uuid::Uuid, String)>,
     status_menu_focus: gpui::FocusHandle,
+    image_view_focus: gpui::FocusHandle,
     status_menu_anchor: Option<Bounds<gpui::Pixels>>,
     status_action_focus: [gpui::FocusHandle; 3],
     sass: vela_engine::SassWatchState,
@@ -1719,12 +1569,10 @@ struct VelaApp {
 enum SettingsSection {
     Appearance,
     Providers,
-    Voice,
     Model,
     Harnesses,
     Usage,
     Servers,
-    Mobile,
     About,
 }
 
@@ -1826,20 +1674,17 @@ enum TerminalPanel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UiShell {
     Default,
-    Classic,
-    /// The appearance-driven floating shell. Selected only by an appearance
-    /// whose `shell` field is `aurora`; the Default/Classic choice still owns
-    /// every Codex profile.
     Aurora,
+    Crisp,
 }
 
 /// Resolve the window shell from the persisted Interface preference. The
-/// color theme no longer selects a shell: Default, Classic and Aurora are three
+/// color theme no longer selects a shell: Default, Aurora and Crisp are three
 /// independent interface options sharing whichever palette is active.
 fn shell_for_preference(preference: &str) -> UiShell {
     match preference {
         "aurora" => UiShell::Aurora,
-        "classic" => UiShell::Classic,
+        "crisp" => UiShell::Crisp,
         _ => UiShell::Default,
     }
 }
@@ -1847,7 +1692,9 @@ fn shell_for_preference(preference: &str) -> UiShell {
 /// Theme-side shell flag used by shell-specific styling (for example the
 /// prompt rail's right inset).
 fn theme_shell(shell: UiShell) -> vela_core::appearance::Shell {
-    if shell == UiShell::Aurora {
+    if shell == UiShell::Crisp {
+        vela_core::appearance::Shell::Crisp
+    } else if shell == UiShell::Aurora {
         vela_core::appearance::Shell::Aurora
     } else {
         vela_core::appearance::Shell::Codex
@@ -1864,7 +1711,6 @@ fn theme_shell(shell: UiShell) -> vela_core::appearance::Shell {
 enum PickerKind {
     Root,
     Model,
-    Agent,
     Strength,
 }
 
@@ -1874,7 +1720,6 @@ impl PickerKind {
     fn toolbar_anchor(self) -> PickerKind {
         match self {
             PickerKind::Strength => PickerKind::Strength,
-            PickerKind::Agent => PickerKind::Agent,
             _ => PickerKind::Model,
         }
     }
@@ -2124,6 +1969,8 @@ impl VelaApp {
             .filter(|(_, session)| {
                 session.runtime == initial_runtime
                     && !settings.pinned_sessions.contains(&session.id)
+                    && (settings.shell != "crisp" || !settings.workspaces.iter()
+                        .any(|project| project.directory == session.directory))
             })
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
@@ -2197,7 +2044,16 @@ impl VelaApp {
             cx.notify();
         })
         .detach();
-        let model_search_input = cx.new(|cx| TextInput::new(false, "Search models…", cx));
+        let settings_search_input = cx.new(|cx| {
+            let mut input = TextInput::new(false, "Search settings", cx);
+            input.use_sidebar_field();
+            input
+        });
+        cx.subscribe(&settings_search_input, |app, _, change: &Changed, cx| {
+            app.settings_filter = change.0.trim().to_lowercase();
+            cx.notify();
+        }).detach();
+        let model_search_input = cx.new(|cx| TextInput::new(false, "Select model", cx));
         cx.subscribe(&model_search_input, |app, _, change: &Changed, cx| {
             app.model_search = change.0.clone();
             app.picker_cursor = None;
@@ -2327,7 +2183,7 @@ impl VelaApp {
             panel_transcripts: HashMap::new(),
             session_list: ListState::new(initial_filtered.len(), ListAlignment::Top, px(200.0)),
             session_filter: String::new(),
-            session_projects_open: false,
+            session_projects_open: ui_shell == UiShell::Crisp,
             session_projects_scroll: Default::default(),
             session_project_focus: Default::default(),
             expanded_session_projects: HashSet::new(),
@@ -2346,6 +2202,8 @@ impl VelaApp {
                 cx.focus_handle().tab_stop(true),
                 cx.focus_handle().tab_stop(true),
                 cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
             ],
             session_deletions: HashMap::new(),
             session_delete_prompt: None,
@@ -2353,6 +2211,8 @@ impl VelaApp {
             workspace_open_adds: false,
             session_filter_focus: cx.focus_handle().tab_stop(true),
             session_search_input,
+            settings_search_input,
+            settings_filter: String::new(),
             filtered_sessions: Arc::new(initial_filtered),
             session_pin_focus: Rc::new(RefCell::new(HashMap::new())),
             pinned_session_list: ListState::new(initial_pinned.len(), ListAlignment::Top, px(200.)),
@@ -2416,15 +2276,6 @@ impl VelaApp {
             app_update: None,
             app_update_loading: false,
             app_update_request: None,
-            mobile_status: None,
-            mobile_loading: false,
-            mobile_request: None,
-            mobile_pairing: None,
-            mobile_pairing_error: None,
-            mobile_pairing_request: None,
-            mobile_pairing_creating: false,
-            mobile_pairing_copied: false,
-            mobile_pairing_tick: false,
             scroll_offsets: HashMap::new(),
             focused_once: false,
             loading: false,
@@ -2464,7 +2315,7 @@ impl VelaApp {
             #[cfg(test)]
             aurora_cluster_renders: std::cell::Cell::new(0),
             #[cfg(test)]
-            aurora_drag_begins: std::cell::Cell::new(0),
+            window_drag_begins: std::cell::Cell::new(0),
             editor_focus_pending: false,
             file_error: None,
             browser: None,
@@ -2478,6 +2329,7 @@ impl VelaApp {
             browser_address: String::new(),
             browser_tabs: Vec::new(),
             browser_active: 0,
+            browser_zoom_open: false,
             browser_focus,
             browser_nav_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             browser_close_focus: cx.focus_handle().tab_stop(true),
@@ -2548,6 +2400,7 @@ impl VelaApp {
             composer_slot_bounds: None,
             tangent_boundaries: std::collections::HashMap::new(),
             tangent_open: false,
+            tangent_reference: None,
             tangent_session: None,
             tangent_pending: None,
             tangent_rows: Arc::new(Vec::new()),
@@ -2569,7 +2422,6 @@ impl VelaApp {
             message_menu: None,
             message_menu_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             strength_scroll: crate::scroll::AutoScrollHandle::default(),
-            agent_picker_scroll: crate::scroll::AutoScrollHandle::default(),
             model_picker_scroll: crate::scroll::AutoScrollHandle::default(),
             model_menu_settings: false,
             model_collapsed: HashSet::new(),
@@ -2602,7 +2454,13 @@ impl VelaApp {
             hidden_agent_anchor: None,
             panel_tile_lists: HashMap::new(),
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
-            open_workspaces_seen: 0,
+            crisp_more: HashSet::new(),
+            crisp_header_over_chat: false,
+            crisp_compact_header: false,
+            crisp_stacked_groups: false,
+            crisp_editor_width: 0.,
+            crisp_stacked_agent_height: 0.,
+            crisp_history: Default::default(),
             sidebar_drag: None,
             agent_width: AGENT_WIDTH,
             agent_drag: None,
@@ -2613,6 +2471,7 @@ impl VelaApp {
             status_menu_open: false,
             sass_pending: None,
             status_menu_focus: cx.focus_handle().tab_stop(true),
+            image_view_focus: cx.focus_handle(),
             status_menu_anchor: None,
             status_action_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             sass: Default::default(),
@@ -2729,11 +2588,10 @@ impl VelaApp {
                     {
                         self.refresh_files(cx);
                     }
-                    if (tree_changed || git_changed)
-                        && self.sidebar_tab == SidebarTab::Changes
-                        && !self.settings_open
+                    if (tree_changed || git_changed || !changes.is_empty())
+                        && let Some(review) = self.change_reviews.get(&self.document_workspace())
                     {
-                        self.refresh_changes(cx);
+                        review.update(cx, |view, cx| view.refresh_index(cx));
                     }
                     if !self.browser_open
                         && let Some(diff) = &self.diff
@@ -2934,9 +2792,8 @@ impl VelaApp {
                                 self.selected_model = Some(model.clone());
                                 self.engine.switch_model(id.clone(), model);
                             }
-                            if let Some((pending_directory, text, files)) =
-                                self.pending_prompt_after_session.take()
-                                && pending_directory == directory
+                            if let Some((_, text, files)) = self.pending_prompt_after_session
+                                .take_if(|(pending, _, _)| pending == &directory)
                             {
                                 self.request_turn_anchor(&id, &text);
                                 self.engine.prompt_with_behavior(
@@ -2953,12 +2810,18 @@ impl VelaApp {
                             });
                         }
                         Err(error) => {
-                            if self
-                                .pending_prompt_after_session
-                                .as_ref()
-                                .is_some_and(|(pending, _, _)| pending == &directory)
+                            if let Some((_, text, files)) = self.pending_prompt_after_session
+                                .take_if(|(pending, _, _)| pending == &directory)
+                                && self.active_id.is_some() && self.active_id == replaced_draft
                             {
-                                self.pending_prompt_after_session = None;
+                                // Preserve edits made while session creation was in flight.
+                                let newer = std::mem::take(&mut self.composer);
+                                self.composer = if newer.is_empty() { text } else { format!("{text}
+{newer}") };
+                                self.composer_input.update(cx, |input, cx| input.set_text(self.composer.clone(), cx));
+                                let staged = std::mem::take(&mut self.attachments);
+                                self.restore_prompt_files(&files);
+                                self.attachments.extend(staged);
                             }
                             self.error = Some(format!("Could not open workspace: {error}"));
                             self.toasts.update(cx, |toasts, cx| {
@@ -2997,7 +2860,7 @@ impl VelaApp {
                         self.catalog_session = Some(id.clone());
                         self.engine.load_catalog(id.clone());
                     }
-                    if self.inbox_session.as_deref() != Some(id.as_str()) {
+                    if self.draft_workspace.as_deref() != Some(id.as_str()) && self.inbox_session.as_deref() != Some(id.as_str()) {
                         self.inbox_session = Some(id.clone());
                         self.engine.refresh_inbox(id.clone());
                     }
@@ -3114,55 +2977,6 @@ impl VelaApp {
                     self.provider_usage_request = None;
                     self.provider_usage_loading = false;
                     self.provider_usage = results;
-                    cx.notify();
-                }
-            }
-            EngineUpdate::MobilePairing { request_id, result } => {
-                if self.mobile_pairing_request == Some(request_id) {
-                    self.mobile_pairing_request = None;
-                    self.mobile_pairing_creating = false;
-                    match result {
-                        Ok(pairing) => {
-                            self.mobile_pairing = Some(pairing);
-                            self.mobile_pairing_error = None;
-                            self.mobile_pairing_copied = false;
-                            self.mobile_pairing_tick = true;
-                            cx.spawn(async move |this, cx| {
-                                loop {
-                                    cx.background_executor()
-                                        .timer(Duration::from_secs(1))
-                                        .await;
-                                    let keep = this
-                                        .update(cx, |app, cx| {
-                                            if app.mobile_pairing.is_some() {
-                                                cx.notify();
-                                                true
-                                            } else {
-                                                app.mobile_pairing_tick = false;
-                                                false
-                                            }
-                                        })
-                                        .unwrap_or(false);
-                                    if !keep {
-                                        break;
-                                    }
-                                }
-                            })
-                            .detach();
-                        }
-                        Err(error) => {
-                            self.mobile_pairing = None;
-                            self.mobile_pairing_error = Some(error);
-                        }
-                    }
-                    cx.notify();
-                }
-            }
-            EngineUpdate::MobileStatus { request_id, status } => {
-                if self.mobile_request == Some(request_id) {
-                    self.mobile_request = None;
-                    self.mobile_loading = false;
-                    self.mobile_status = Some(status);
                     cx.notify();
                 }
             }
@@ -3610,6 +3424,12 @@ impl VelaApp {
                 items,
                 error,
             } => {
+                if let Some(error) = error {
+                    if self.active_id.as_deref() == Some(session_id.as_str()) && !session_id.starts_with("draft_") {
+                        self.toasts.update(cx, |toasts, cx| toasts.push(format!("Could not refresh inbox. {error}"), true, cx));
+                    }
+                    return;
+                }
                 if items.is_empty() {
                     self.inbox_cache.remove(&session_id);
                 } else {
@@ -3617,9 +3437,6 @@ impl VelaApp {
                 }
                 if self.active_id.as_deref() == Some(session_id.as_str()) {
                     self.inbox = items;
-                    if let Some(error) = error {
-                        self.file_error = Some(error);
-                    }
                 }
                 cx.notify();
             }
@@ -3770,7 +3587,6 @@ impl VelaApp {
                             self.rebuild_conversation_rows(&session_id, cx);
                         }
                     }
-                    self.file_error = Some(error.clone());
                     self.toasts
                         .update(cx, |toasts, cx| toasts.push(error, true, cx));
                 }
@@ -3828,7 +3644,6 @@ impl VelaApp {
                             self.tangent_open = true;
                             self.tangent_error = Some(error.clone());
                         }
-                        self.file_error = Some(error.clone());
                         self.toasts
                             .update(cx, |toasts, cx| toasts.push(error, true, cx));
                     }
@@ -4836,6 +4651,9 @@ impl VelaApp {
     }
 
     fn show_session(&mut self, id: String, replace_active: bool, cx: &mut Context<Self>) {
+        if self.is_crisp() {
+            self.crisp_history.visit(self.active_id.as_deref(), &id);
+        }
         if let Some(draft) = self.draft_workspace.clone()
             && draft != id
         {
@@ -5723,6 +5541,7 @@ impl VelaApp {
             },
         )
         .detach();
+        review.update(cx, |view, cx| view.warm(cx));
         self.change_reviews.insert(scope, review);
     }
 
@@ -5736,6 +5555,23 @@ impl VelaApp {
             .and_then(|id| self.engine.view(id))
             .map(|view| view.summary().directory.clone())
             .unwrap_or_default()
+    }
+
+    /// Filesystem root for a transcript row's session. Rows can belong to an
+    /// inactive panel, so resolve them from their own session rather than from
+    /// whichever session happens to be active.
+    fn session_workspace_root(&self, session: &str) -> Option<PathBuf> {
+        let directory = self
+            .engine
+            .view(session)
+            .map(|view| view.summary().directory.clone())
+            .filter(|directory| !directory.is_empty())
+            .or_else(|| {
+                (self.active_id.as_deref() == Some(session))
+                    .then(|| self.workspace_directory())
+                    .filter(|directory| !directory.is_empty())
+            })?;
+        Some(PathBuf::from(directory))
     }
 
     fn document_workspace(&self) -> String {
@@ -5805,6 +5641,7 @@ impl VelaApp {
         // Opening targets only the focused group. A document a group already
         // holds is revealed there instead of being copied into another group;
         // only splitting deliberately displays one document twice.
+        let pinned = pinned || self.is_crisp();
         let focused_group = self.active_editor_group(&key.workspace);
         let holders = self.editor_group_holders(&key);
         // Opening a tab makes it current; write the outgoing document first.
@@ -5826,11 +5663,17 @@ impl VelaApp {
         self.file_request += 1;
         let request = self.file_request;
         let protect = self.protected_group_documents(&key);
-        if self
-            .documents
-            .borrow_mut()
-            .open_protecting(request, key.clone(), pinned, &protect)
-        {
+        let wants_text_read = if image_view::is_image_path(&key.rel) {
+            self.documents
+                .borrow_mut()
+                .open_media_protecting(key.clone(), pinned, &protect);
+            false
+        } else {
+            self.documents
+                .borrow_mut()
+                .open_protecting(request, key.clone(), pinned, &protect)
+        };
+        if wants_text_read {
             self.engine.read_document(request, key.clone());
         }
         if let Some(owner) = holders
@@ -5868,7 +5711,7 @@ impl VelaApp {
                     .iter()
                     .any(|tab| tab.key == view.document)
         });
-        self.focus_editor_view(active_group, key, window, cx);
+        let _ = self.focus_editor_view(active_group, key, window, cx);
         cx.notify();
     }
 
@@ -5929,7 +5772,11 @@ impl VelaApp {
         }
         let workspace = key.workspace.clone();
         let holders = self.editor_group_holders(&key);
-        if !holders.contains(&group) {
+        // A background file in the Crisp strip can be open without owning a pane.
+        let background = self.is_crisp() && group == 0 && holders.is_empty()
+            && workspace == self.document_workspace()
+            && self.documents.borrow().tabs(&workspace).iter().any(|tab| tab.key == key);
+        if !background && !holders.contains(&group) {
             return;
         }
         if holders.len() > 1 {
@@ -6008,6 +5855,10 @@ impl VelaApp {
                 self.remove_editor_group(group, &workspace, cx);
             }
             self.release_unused_document_workspaces();
+            if background {
+                cx.notify();
+                return;
+            }
             let active_group = self.active_editor_group(&workspace);
             match self.editor_group_close_fallback(active_group, &workspace) {
                 Some((next_group, Some(next))) => {
@@ -6320,8 +6171,9 @@ impl VelaApp {
         }
         self.open_document_tab(key.clone(), false, window, cx);
         let group = self.editor_view_group(&key);
-        let editor = self.focus_editor_view(group, key, window, cx);
-        editor.update(cx, |editor, cx| editor.select_offset(offset, cx));
+        if let Some(editor) = self.focus_editor_view(group, key, window, cx) {
+            editor.update(cx, |editor, cx| editor.select_offset(offset, cx));
+        }
         cx.notify();
     }
 
@@ -6444,13 +6296,17 @@ impl VelaApp {
         key: DocumentKey,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> gpui::Entity<CodeEditor> {
+    ) -> Option<gpui::Entity<CodeEditor>> {
+        if image_view::is_image_path(&key.rel) {
+            window.focus(&self.image_view_focus, cx);
+            return None;
+        }
         let editor = self.editor_view(group, key, cx);
         // Put this pane's caret back on the shared buffer before the OS sends
         // it keystrokes; a different group may have painted last.
         editor.update(cx, |editor, _| editor.restore_view_selection());
         window.focus(&editor.focus_handle(cx), cx);
-        editor
+        Some(editor)
     }
 
     fn editor_view(
@@ -6518,7 +6374,7 @@ impl VelaApp {
         }
         if let Some(key) = key {
             self.documents.borrow_mut().activate(&key);
-            self.focus_editor_view(index, key, window, cx);
+            let _ = self.focus_editor_view(index, key, window, cx);
         }
         cx.notify();
     }
@@ -6762,9 +6618,32 @@ impl VelaApp {
                 return;
             };
             let layout = self.editor_group_layout(&workspace);
-            if target >= layout.len() || layout[target].as_ref() == Some(&key) {
+            if target >= layout.len() || (!self.is_crisp() && layout[target].as_ref() == Some(&key)) {
                 return;
             }
+        }
+        if self.is_crisp() {
+            self.changes_open = false;
+            self.diff = None;
+            // A workspace tab can already be visible in a different pane.
+            // Exchange the two selections without closing either buffer.
+            self.documents.borrow_mut().pin(&key);
+            let displaced = self.editor_group_document(index, &workspace);
+            let holders = self.editor_group_holders(&key);
+            if holders.len() == 1 && holders[0] != index && displaced.is_some() {
+                if holders[0] == 0 {
+                    self.set_editor_group_main(&workspace, displaced);
+                } else {
+                    self.editor_group_layout_mut(&workspace)[holders[0] - 1] = displaced;
+                }
+            }
+            if index > 0 {
+                let primary = self.editor_group_main_document(&workspace);
+                self.set_editor_group_main(&workspace, primary);
+                self.editor_group_layout_mut(&workspace)[index - 1] = Some(key.clone());
+            }
+            self.activate_editor_group(index, Some(key), window, cx);
+            return;
         }
         // Dragging is a move, not a split: group 0's selection leaves with the
         // document, and another primary tab takes its place.
@@ -6847,7 +6726,7 @@ impl VelaApp {
             self.documents.borrow_mut().activate(&key);
             // The removed group's entity kept keyboard focus; send it to the
             // surviving pane so typing cannot edit a hidden buffer.
-            self.focus_editor_view(next, key, window, cx);
+            let _ = self.focus_editor_view(next, key, window, cx);
         } else {
             window.focus(&self.composer_focus, cx);
         }
@@ -7042,6 +6921,14 @@ impl VelaApp {
             for event in host.take_events() {
                 match event {
                     BrowserEvent::Title(title) => tab.title = title,
+                    BrowserEvent::ZoomKey(key) => {
+                        if index == self.browser_active && self.browser_open
+                            && let Some(zoom) = vela_browser::shortcut_zoom(tab.zoom, key)
+                        {
+                            tab.zoom = zoom;
+                            host.set_zoom(zoom);
+                        }
+                    }
                     BrowserEvent::Loading { url, loading } => {
                         if loading {
                             tab.begin_load(url);
@@ -7178,6 +7065,7 @@ impl VelaApp {
     }
 
     fn activate_browser_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.browser_zoom_open = false;
         if index >= self.browser_tabs.len() {
             return;
         }
@@ -7243,6 +7131,7 @@ impl VelaApp {
     }
 
     fn new_browser_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.browser_zoom_open = false;
         self.settings_open = false;
         self.changes_open = false;
         self.sync_browser_tab();
@@ -7266,6 +7155,7 @@ impl VelaApp {
     }
 
     fn close_browser_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.browser_zoom_open = false;
         if index >= self.browser_tabs.len() {
             return;
         }
@@ -7675,10 +7565,13 @@ impl VelaApp {
             self.ensure_browser_host(window, &url, cx);
         }
         if let Some(browser) = &self.browser {
-            if has_page && body_state == tabs::BrowserBodyState::Ready {
+            if has_page && body_state == tabs::BrowserBodyState::Ready
+                && !(self.sidebar_open && self.crisp_overlays_sidebar(window)) {
                 let window_size = window.bounds().size;
                 let default_shell = self.is_default_shell();
-                let left = if default_shell {
+                let left = if self.is_crisp() {
+                    if self.sidebar_open { self.sidebar_width } else { 0. }
+                } else if default_shell {
                     RAIL_WIDTH
                         + if self.sidebar_open {
                             self.sidebar_width
@@ -7695,8 +7588,10 @@ impl VelaApp {
                         }
                 };
                 let top =
-                    TITLEBAR_HEIGHT + if default_shell { 36.0 } else { 46.0 } + downloads_height;
-                let right = if self.agent_panel_open && self.active_id.is_some() {
+                    (if self.is_crisp() { self.crisp_header_height() + CRISP_TAB_HEIGHT } else { TITLEBAR_HEIGHT }) + if default_shell { 36.0 } else { 46.0 } + downloads_height;
+                let right = if self.stacked_agent_height() > 0. {
+                    0.
+                } else if self.agent_panel_open && self.active_id.is_some() {
                     if default_shell {
                         self.agent_width
                     } else {
@@ -7708,10 +7603,10 @@ impl VelaApp {
                     10.0
                 };
                 let bottom = if self.tray.open {
-                    self.tray.height + 10.
+                    self.terminal_display_height(window) + 10.
                 } else {
                     0.
-                } + if default_shell { 0. } else { 10. };
+                } + if default_shell { self.stacked_agent_height() } else { 10. };
                 let width = (f32::from(window_size.width) - left - right).max(1.0);
                 let height = (f32::from(window_size.height) - top - bottom).max(1.0);
                 browser.set_bounds(left as f64, top as f64, width as f64, height as f64);
@@ -7830,7 +7725,25 @@ impl VelaApp {
                             .map(|tab| tab.zoom)
                             .unwrap_or(1.0);
                         let percent = (zoom * 100.0).round() as i32;
-                        row.child(
+                        row.child(div().id("browser-zoom-menu").flex().items_center().flex_shrink_0()
+                            .on_mouse_down_out(cx.listener(|app, _, _, cx| {
+                                if app.browser_zoom_open {
+                                    app.browser_zoom_open = false;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(div().id("browser-zoom-toggle")
+                                .debug_selector(|| "browser-zoom-toggle".into())
+                                .role(Role::Button).aria_label(format!("Page zoom, {percent}%"))
+                                .aria_expanded(self.browser_zoom_open).tab_index(0)
+                                .size(px(26.)).rounded(px(6.)).flex().items_center().justify_center()
+                                .cursor_pointer().hover(|s| s.bg(theme.selected))
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.browser_zoom_open = !app.browser_zoom_open;
+                                    cx.notify();
+                                }))
+                                .child(crate::icons::glyph("more-horizontal", 16., theme.dim)))
+                            .when(self.browser_zoom_open, |menu| menu.child(
                             div()
                                 .debug_selector(|| "browser-zoom-controls".into())
                                 .h(px(25.0))
@@ -7903,7 +7816,7 @@ impl VelaApp {
                                         }))
                                         .child("+"),
                                 ),
-                        )
+                        )))
                     })
                     .when(download_count > 0, |row| {
                         row.child(
@@ -8194,6 +8107,9 @@ impl VelaApp {
 
     fn refresh_changes(&mut self, cx: &mut Context<Self>) {
         self.ensure_changes_view(cx);
+        if let Some(review) = self.change_reviews.get(&self.document_workspace()) {
+            review.update(cx, |view, cx| view.ensure_index(cx));
+        }
         self.changes = self
             .change_reviews
             .get(&self.document_workspace())
@@ -8233,14 +8149,24 @@ impl VelaApp {
 
     fn set_shell(&mut self, shell: UiShell, cx: &mut Context<Self>) {
         tracing::info!(?shell, "ui shell selected");
+        if (shell == UiShell::Crisp) != self.is_crisp() {
+            self.row_cache.invalidate_all();
+            self.transcript_list.remeasure_items(0..self.transcript_list.item_count());
+            self.session_context_menu = None;
+            self.crisp_history = Default::default();
+        }
+        if shell == UiShell::Crisp {
+            self.session_projects_open = true;
+        }
         self.ui_shell = shell;
         self.settings.shell = match shell {
             UiShell::Default => "default",
-            UiShell::Classic => "classic",
             UiShell::Aurora => "aurora",
+            UiShell::Crisp => "crisp",
         }
         .into();
         theme::set_shell(theme_shell(shell));
+        self.refresh_session_filter();
         if shell == UiShell::Aurora {
             self.session_projects_open = true;
         }
@@ -8308,6 +8234,8 @@ impl VelaApp {
     fn toggle_changes(&mut self, cx: &mut Context<Self>) {
         self.changes_open = !self.changes_open;
         if self.changes_open {
+            self.diff = None;
+            self.diff_request = None;
             self.settings_open = false;
             if self.browser_open {
                 self.browser_open = false;
@@ -8325,8 +8253,12 @@ impl VelaApp {
 
     fn reveal_change(&mut self, path: String, cx: &mut Context<Self>) {
         let was_open = self.changes_open;
-        self.ensure_changes_view(cx);
+        self.diff = None;
+        self.diff_request = None;
+        self.browser_open = false;
+        if let Some(browser) = &self.browser { browser.set_visible(false); }
         self.changes_open = true;
+        self.refresh_changes(cx);
         if let Some(review) = self.change_reviews.get(&self.document_workspace()) {
             if !was_open {
                 review.update(cx, |view, cx| view.reset_transient(cx));
@@ -8339,6 +8271,7 @@ impl VelaApp {
     fn render_changes_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         self.ensure_changes_view(cx);
         if let Some(review) = self.change_reviews.get(&self.document_workspace()) {
+            review.update(cx, |view, _| view.set_width(self.crisp_editor_width));
             return div()
                 .debug_selector(|| "changes-page".into())
                 .size_full()
@@ -8450,7 +8383,6 @@ impl VelaApp {
 
     fn choose_agent(&mut self, agent: AgentInfo, cx: &mut Context<Self>) {
         self.picker = None;
-        self.picker_anchors.pending = Some(PickerKind::Agent);
         let active = self.active_id.clone();
         if let Some(id) = active
             && self.draft_workspace.as_deref() != Some(id.as_str())
@@ -8468,7 +8400,6 @@ impl VelaApp {
         match self.picker {
             Some(PickerKind::Root) => self.render_root_picker(cx),
             Some(PickerKind::Strength) => self.render_strength_picker(cx),
-            Some(PickerKind::Agent) => self.render_agent_picker(cx),
             Some(PickerKind::Model) => self.render_model_picker(cx),
             None => div().into_any_element(),
         }
@@ -8491,6 +8422,13 @@ impl VelaApp {
         let origin = origin.toolbar_anchor();
         if self.picker.is_some() && self.picker_origin == origin {
             self.dismiss_picker(cx);
+        } else if self.is_crisp() && origin == PickerKind::Model {
+            self.picker_origin = origin;
+            self.model_menu_settings = false;
+            self.open_model_page(cx);
+        } else if self.is_crisp() && origin == PickerKind::Strength {
+            self.picker_origin = origin;
+            self.open_effort_page(cx);
         } else {
             self.open_root_picker(origin, cx);
         }
@@ -8510,7 +8448,7 @@ impl VelaApp {
     /// page) close.
     fn picker_escape(&mut self, cx: &mut Context<Self>) {
         match self.picker {
-            Some(kind) if kind.is_subpage() => {
+            Some(kind) if kind.is_subpage() && !self.is_crisp() => {
                 self.picker = Some(PickerKind::Root);
                 self.picker_cursor = None;
                 self.picker_focus_search = false;
@@ -8563,6 +8501,10 @@ impl VelaApp {
     /// be adjusted without reopening the popover.
     fn choose_model_from_picker(&mut self, model: ModelInfo, cx: &mut Context<Self>) {
         self.choose_model(model, cx);
+        if self.is_crisp() {
+            self.dismiss_picker(cx);
+            return;
+        }
         self.picker = Some(PickerKind::Root);
         self.picker_cursor = None;
         self.picker_focus_search = false;
@@ -8971,6 +8913,12 @@ impl VelaApp {
         let Some(id) = self.active_id.clone() else {
             return;
         };
+        if self.active_tangent_boundary_id(&id).is_some() {
+            self.open_tangent_sheet(&id);
+            self.tangent_error = Some("End the tangent before sending a main conversation prompt.".into());
+            cx.notify();
+            return;
+        }
         if self.draft_workspace.as_deref() == Some(id.as_str()) {
             let mut text = self.composer.trim().to_string();
             if text.is_empty() && self.attachments.is_empty() {
@@ -8979,7 +8927,6 @@ impl VelaApp {
             if text.is_empty() {
                 text = "Review the attached files.".into();
             }
-            let files = self.take_prompt_files(&text);
             let Some(directory) = self
                 .engine
                 .view(&id)
@@ -8988,6 +8935,10 @@ impl VelaApp {
             else {
                 return;
             };
+            if self.pending_prompt_after_session.as_ref().is_some_and(|(pending, _, _)| pending == &directory) {
+                return;
+            }
+            let files = self.take_prompt_files(&text);
             self.pending_prompt_after_session = Some((directory.clone(), text, files));
             self.workspace_hint = Some(directory.clone());
             self.workspace_open_adds = false;
@@ -9249,7 +9200,7 @@ impl VelaApp {
     }
 
     fn is_default_shell(&self) -> bool {
-        self.ui_shell == UiShell::Default
+        matches!(self.ui_shell, UiShell::Default | UiShell::Crisp)
     }
 
     fn render_rail(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -9262,71 +9213,69 @@ impl VelaApp {
         let changes_active = self.changes_open;
         let settings_active = self.settings_open;
         let terminal_active = self.tray.open;
+        let dock = self.is_crisp() && !self.settings_open;
         let mut rail = div()
             .id("activity-rail")
             .debug_selector(|| "activity-rail".into())
             .role(Role::Navigation)
             .aria_label("Workspace views")
-            .w(px(if self.is_default_shell() { RAIL_WIDTH } else { 44.2 }))
+            .w(px(RAIL_WIDTH))
             .h_full()
             .flex_shrink_0()
             .bg(theme.rail)
             .flex()
             .flex_col()
             .items_center()
-            .gap(if self.is_default_shell() { px(6.0) } else { px(10.0) });
-        if self.is_default_shell() {
-            rail = rail.py(px(14.0));
+            .gap(px(6.));
+        if dock {
+            rail = rail.w_full().h(px(44.)).px(px(8.)).flex_row().gap_0().bg(theme.panel);
         } else {
-            rail = rail
-                .rounded(px(PANEL_RADIUS))
-                .border_1()
-                .border_color(theme.border)
-                .shadow(theme.medium_shadow())
-                .px(px(5.0))
-                .py(px(10.0));
+            rail = rail.py(px(14.0));
         }
-        rail.child(rail_tool(
-            "eac7",
-            sessions_active,
-            theme,
-            self.is_default_shell(),
-            weak.clone(),
-            |app, _, cx| app.activate_sidebar_tab(SidebarTab::Sessions, cx),
-        ))
-        .child(rail_tool(
-            "eaf0",
-            files_active,
-            theme,
-            self.is_default_shell(),
-            weak.clone(),
-            |app, _, cx| app.activate_sidebar_tab(SidebarTab::Files, cx),
-        ))
-        .child(rail_tool(
-            "ea85",
-            terminal_active,
-            theme,
-            self.is_default_shell(),
-            weak.clone(),
-            |app, window, cx| app.toggle_terminal(window, cx),
-        ))
-        .child(rail_tool(
-            "eae1",
-            changes_active,
-            theme,
-            self.is_default_shell(),
-            weak.clone(),
-            |app, _, cx| app.toggle_changes(cx),
-        ))
-        .child(rail_tool(
-            "eb01",
-            false,
-            theme,
-            self.is_default_shell(),
-            weak.clone(),
-            |app, window, cx| app.new_browser_tab(window, cx),
-        ))
-        .child(div().flex_1())
+        if !dock {
+            rail = rail.child(rail_tool(
+                "eac7",
+                sessions_active,
+                theme,
+                self.is_default_shell(),
+                weak.clone(),
+                |app, _, cx| app.activate_sidebar_tab(SidebarTab::Sessions, cx),
+            ))
+            .child(rail_tool(
+                "eaf0",
+                files_active,
+                theme,
+                self.is_default_shell(),
+                weak.clone(),
+                |app, _, cx| app.activate_sidebar_tab(SidebarTab::Files, cx),
+            ))
+            .child(rail_tool(
+                "ea85",
+                terminal_active,
+                theme,
+                self.is_default_shell(),
+                weak.clone(),
+                |app, window, cx| app.toggle_terminal(window, cx),
+            ))
+            .child(rail_tool(
+                "eae1",
+                changes_active,
+                theme,
+                self.is_default_shell(),
+                weak.clone(),
+                |app, _, cx| app.toggle_changes(cx),
+            ))
+            .child(rail_tool(
+                "eb01",
+                false,
+                theme,
+                self.is_default_shell(),
+                weak.clone(),
+                |app, window, cx| app.new_browser_tab(window, cx),
+            ))
+            .child(div().flex_1());
+        }
+        rail
         .child(settings_rail_tool(
             settings_active,
             theme,
@@ -9349,6 +9298,52 @@ impl VelaApp {
         .into_any_element()
     }
 
+    /// Ask the platform to move the window from a custom drag surface. The
+    /// test window's `start_window_move` is unimplemented, so tests count the
+    /// request instead of panicking.
+    fn begin_window_drag(&mut self, window: &mut Window) {
+        #[cfg(test)]
+        {
+            let _ = window;
+            self.window_drag_begins
+                .set(self.window_drag_begins.get() + 1);
+        }
+        #[cfg(not(test))]
+        window.start_window_move();
+    }
+
+    /// A full-width window-drag strip for a shell whose settings view has no
+    /// titlebar. It paints behind the settings controls, which stop the press
+    /// before it reaches this layer. Double-click keeps the titlebar zoom.
+    fn settings_drag_region(
+        &self,
+        selector: &'static str,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(selector)
+            .debug_selector(move || selector.to_owned())
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .w_full()
+            .h(px(height))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, _, window, cx| {
+                    app.begin_window_drag(window);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_click(|event, window, _| {
+                if event.click_count() >= 2 {
+                    window.zoom_window();
+                }
+            })
+            .into_any_element()
+    }
+
     /// The aurora shell: an edge-to-edge window split into the independently
     /// painted 226px sidebar and a conversation column whose composer is the
     /// only dock. It composes the retained session/composer logic instead of
@@ -9366,7 +9361,7 @@ impl VelaApp {
                 .flex_shrink_0()
                 .bg(theme.aurora.sidebar)
                 .overflow_hidden()
-                .child(self.render_settings_nav(cx))
+                .child(self.render_settings_nav(window, cx))
                 .into_any_element()
         } else if self.sidebar_open {
             self.render_aurora_sidebar(cx)
@@ -9404,11 +9399,7 @@ impl VelaApp {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|app, _, window, cx| {
-                            let _ = &app;
-                            #[cfg(test)]
-                            app.aurora_drag_begins
-                                .set(app.aurora_drag_begins.get() + 1);
-                            window.start_window_move();
+                            app.begin_window_drag(window);
                             cx.stop_propagation();
                         }),
                     )
@@ -9632,7 +9623,7 @@ impl VelaApp {
                                     .pl(px(16.))
                                     .pr(px(8.))
                                     .pb(px(4.))
-                                    .text_size(px(10.5))
+                                    .text_size(px(13.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.faint)
                                     .child("Recent"),
@@ -9669,7 +9660,7 @@ impl VelaApp {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .text_size(px(10.5))
+                            .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.faint)
                             .child("Files")
@@ -9723,7 +9714,7 @@ impl VelaApp {
                             .px(px(8.))
                             .flex()
                             .items_center()
-                            .text_size(px(10.5))
+                            .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.faint)
                             .child("Changes"),
@@ -10069,7 +10060,7 @@ impl VelaApp {
                     .w_full()
                     .flex()
                     .child(editor)
-                    .child(self.render_agent_panel(window, cx))
+                    .child(self.render_agent_panel(window, cx, true))
                     .into_any_element()
             } else {
                 editor
@@ -10249,29 +10240,11 @@ impl VelaApp {
             .into_any_element()
     }
 
-    fn render_classic_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let rail = self.render_rail(cx);
-        let sidebar = self.render_sidebar(cx);
-        let workspace = self.render_workspace(window, cx);
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .h_full()
-            .flex()
-            .gap(px(10.0))
-            .child(rail)
-            .child(sidebar)
-            .child(workspace)
-            .child(self.panel_drag_observer(cx))
-            .into_any_element()
-    }
-
     fn render_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::default();
         if self.agent_mode {
             let body = if self.agent_panel_open || !self.panels.is_empty() {
-                self.render_agent_panel(window, cx)
+                self.render_agent_panel(window, cx, true)
             } else {
                 div()
                     .debug_selector(|| "agent-mode-hidden".into())
@@ -10300,7 +10273,7 @@ impl VelaApp {
             let was_agent_mode = self.agent_mode;
             self.agent_mode = true;
             let body = if self.agent_panel_open {
-                self.render_agent_panel(window, cx)
+                self.render_agent_panel(window, cx, !self.is_crisp())
             } else {
                 div()
                     .flex_1()
@@ -10335,7 +10308,7 @@ impl VelaApp {
         // Source gives the Changes view the agent column's width plus 10px of
         // right margin, so the shell's top-surface gutter separates the review
         // from the agent card. The editor and tray keep their flush edge.
-        let changes_agent_gutter = default_shell && self.changes_open && self.agent_panel_open;
+        let changes_agent_gutter = default_shell && !self.is_crisp() && self.changes_open && self.agent_panel_open;
         let surface = self.render_editor_surface(window, cx);
         let terminal = if self.tray.open {
             self.render_terminal(window, cx)
@@ -10381,13 +10354,18 @@ impl VelaApp {
             .debug_selector(|| "workspace-editor-column".into())
             .flex_1()
             .min_w_0()
-            .h_full()
+            .min_h_0()
+            .when(self.stacked_agent_height() == 0., |col| col.h_full())
+            .when(self.stacked_agent_height() > 0., |col| col.w_full())
             .flex()
             .flex_col()
+            .when(self.is_crisp() && (!self.changes_open || self.diff.is_some()) && (self.browser_open || self.active_document_key().is_some() || self.diff.is_some()), |col| {
+                col.child(self.render_crisp_tabs(cx))
+            })
             .child(surface)
             .child(terminal);
         let agent = if self.agent_panel_open {
-            self.render_agent_panel(window, cx)
+            self.render_agent_panel(window, cx, !self.is_crisp())
         } else {
             div().into_any_element()
         };
@@ -10397,6 +10375,7 @@ impl VelaApp {
             .h_full()
             .flex()
             .when(!default_shell, |row| row.gap(px(10.0)))
+            .when(self.stacked_agent_height() > 0., |row| row.flex_col())
             .child(editor_column)
             .child(agent)
             .into_any_element()
@@ -10477,43 +10456,6 @@ impl VelaApp {
         self.provider_usage_request = Some(request);
         self.provider_usage_loading = true;
         self.engine.load_provider_usage(request);
-        cx.notify();
-    }
-
-    fn refresh_mobile_status(&mut self, cx: &mut Context<Self>) {
-        if self.mobile_loading {
-            return;
-        }
-        self.file_request += 1;
-        let request = self.file_request;
-        self.mobile_request = Some(request);
-        self.mobile_loading = true;
-        self.engine.check_mobile(request);
-        cx.notify();
-    }
-
-    fn request_mobile_pairing(&mut self, cx: &mut Context<Self>) {
-        if self.mobile_pairing_creating {
-            return;
-        }
-        self.file_request += 1;
-        let request = self.file_request;
-        self.mobile_pairing_request = Some(request);
-        self.mobile_pairing_creating = true;
-        self.mobile_pairing_error = None;
-        self.mobile_pairing_copied = false;
-        self.engine.request_mobile_pairing(request);
-        cx.notify();
-    }
-
-    fn copy_mobile_pairing_link(&mut self, cx: &mut Context<Self>) {
-        let Some(pairing) = &self.mobile_pairing else {
-            return;
-        };
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-            pairing.connection_url.clone(),
-        ));
-        self.mobile_pairing_copied = true;
         cx.notify();
     }
 
@@ -11215,7 +11157,12 @@ impl VelaApp {
         button.into_any_element()
     }
 
-    fn render_agent_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_agent_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        show_header: bool,
+    ) -> AnyElement {
         self.ensure_agent_tui_views(cx);
         let theme = Theme::default();
         let active_session = self.active_id.clone();
@@ -11228,12 +11175,12 @@ impl VelaApp {
                     && self.agent_tui.views.contains_key(*session)
             })
             .map(str::to_owned);
-        let mut options = active_session
-            .as_deref()
+        // Crisp moves the controls to the floating header for a single chat.
+        // Embedded terminals and tiled conversations keep their own controls.
+        let local_header = show_header || tui_session.is_some();
+        let mut options = active_session.as_deref().filter(|_| local_header)
             .map(|session| self.render_agent_panel_options(session, cx));
-        let mut timer = self
-            .phase
-            .is_active()
+        let mut timer = (local_header && self.phase.is_active())
             .then(|| turn_started_at_blocks(&self.blocks))
             .flatten()
             .map(|started| turn_timer_element(started, "agent-turn-timer".into(), &theme, !cx.reduce_motion()));
@@ -11400,15 +11347,20 @@ impl VelaApp {
             .overflow_hidden()
             .flex()
             .flex_col();
-        if self.agent_mode {
+        let stacked = self.stacked_agent_height();
+        if stacked > 0. {
+            panel = panel.w_full().h(px(stacked)).border_t_1().border_color(theme.border);
+        } else if self.agent_mode {
             panel = panel.flex_1().w_full().min_w_0();
         } else {
             panel = panel.w(px(AGENT_WIDTH));
         }
-        if !self.agent_mode {
+        if !self.agent_mode && stacked == 0. {
             panel = panel.w(px(self.agent_width));
         }
-        panel = if self.is_default_shell() {
+        panel = if self.is_crisp() && (self.agent_mode || stacked > 0.) {
+            panel
+        } else if self.is_default_shell() {
             panel.border_l_1().border_color(theme.border)
         } else {
             panel
@@ -11434,7 +11386,7 @@ impl VelaApp {
         } else {
             RoundedSurface::new(content, px(PANEL_RADIUS - 1.)).into_any_element()
         });
-        if self.agent_mode {
+        if self.agent_mode || stacked > 0. {
             return panel.into_any_element();
         }
         let handle = div()
@@ -11463,23 +11415,24 @@ impl VelaApp {
             .into_any_element()
     }
 
-    fn render_settings_nav(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_settings_nav(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let width = f32::from(window.viewport_size().width);
+        let compact = self.is_crisp() && width < 570.;
         let theme = Theme::default();
         let mut nav = div()
             .id("settings-nav")
-            .w(px(if self.is_default_shell() {
+            .w(px(if compact {
+                56.
+            } else if self.is_crisp() {
+                self.sidebar_width.min((width * 0.32).clamp(190., 290.))
+            } else if self.is_default_shell() {
                 self.sidebar_width - 1.
-            } else if self.is_aurora_shell() {
-                AURORA_SIDEBAR_WIDTH
             } else {
-                self.sidebar_width
+                AURORA_SIDEBAR_WIDTH
             }))
             .h_full()
             .flex_shrink_0()
             .when(self.is_default_shell(), |nav| nav.border_r_1())
-            .when(!self.is_default_shell() && !self.is_aurora_shell(), |nav| {
-                nav.border_1().rounded(px(PANEL_RADIUS))
-            })
             .border_color(theme.border)
             .bg(theme.panel)
             .overflow_hidden()
@@ -11487,43 +11440,44 @@ impl VelaApp {
             .aria_label("Settings sections")
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .px(px(18.0))
-                    // Aurora has no titlebar row: the native window controls sit
-                    // over the sidebar, so the header starts below their strip.
-                    .pt(px(if self.is_aurora_shell() { 44.0 } else { 20.0 }))
-                    .pb(px(16.0))
-                    .mb(px(9.0))
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .debug_selector(|| "settings-nav-kicker".into())
-                            .child(tracked_label("PREFERENCES", 9., 0.15, theme.accent)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(18.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme.text)
-                            .child("Settings"),
-                    ),
-            );
-        for (section, label, mark) in [
-            (SettingsSection::Appearance, "Appearance", "eye"),
-            (SettingsSection::Providers, "Providers", "cloud-download"),
-            (SettingsSection::Voice, "Voice", "mic"),
-            (SettingsSection::Model, "Model", "robot"),
-            (SettingsSection::Harnesses, "Harnesses", "agent-mode"),
-            (SettingsSection::Usage, "Usage", "dashboard"),
-            (SettingsSection::Servers, "Servers", "server"),
-            (SettingsSection::Mobile, "Mobile Setup", "dashboard"),
-            (SettingsSection::About, "About", "dashboard"),
+            .overflow_y_scroll()
+            .pt(px(if self.is_aurora_shell() || self.is_crisp() {
+                SETTINGS_TRAFFIC_LIGHT_INSET
+            } else {
+                14.
+            }))
+            .pb(px(16.))
+            .child(div().id("back-to-app").debug_selector(|| "settings-nav-kicker".into())
+                .role(Role::Button).aria_label("Back to app").tab_index(0)
+                .mx(px(10.)).h(px(32.)).px(px(10.)).flex_shrink_0().rounded(px(8.))
+                .flex().items_center().gap(px(9.)).cursor_pointer()
+                .hover(|s| s.bg(theme.selected)).text_size(px(14.)).text_color(theme.text)
+                .on_click(cx.listener(|app, _, window, cx| {
+                    app.settings_open = false;
+                    window.focus(&app.composer_focus, cx);
+                    cx.notify();
+                }))
+                .child(div().font_family("codicon").child(icon("ea9b"))).when(!compact, |row| row.child("Back to app")))
+            .when(!compact, |nav| nav.child(div().mx(px(12.)).mt(px(12.)).px(px(8.)).h(px(32.)).flex_shrink_0()
+                .flex().items_center().rounded(px(8.)).bg(theme.inset).text_size(px(13.))
+                .child(self.settings_search_input.clone())));
+        let mut group = "";
+        for (category, section, label, mark, keywords) in [
+            ("General", SettingsSection::Appearance, "Appearance", "eye", "interface color theme art crisp"),
+            ("Agent", SettingsSection::Providers, "Providers", "cloud-download", "keys credentials"),
+            ("Agent", SettingsSection::Model, "Model", "robot", "default permissions steer queue"),
+            ("Agent", SettingsSection::Harnesses, "Harnesses", "agent-mode", "opencode deepseek runtime"),
+            ("Agent", SettingsSection::Usage, "Usage", "dashboard", ""),
+            ("Workspace", SettingsSection::Servers, "Servers", "server", "vite preview"),
+            ("Workspace", SettingsSection::About, "About", "dashboard", "version updates"),
         ] {
+            if !compact && !format!("{category} {label} {keywords}").to_lowercase().contains(&self.settings_filter) {
+                continue;
+            }
+            if category != group {
+                group = category;
+                nav = nav.child(div().mt(px(16.)).mb(px(5.)).when(!compact, |row| row.px(px(20.)).text_size(px(12.)).text_color(theme.dim).child(category)));
+            }
             let active = self.settings_section == section;
             nav = nav.child(
                 div()
@@ -11535,8 +11489,8 @@ impl VelaApp {
                     .focusable()
                     .tab_stop(true)
                     .mx(px(10.0))
-                    .mt(px(3.0))
-                    .h(px(38.0))
+                    .flex_shrink_0()
+                    .h(px(32.))
                     .px(px(9.0))
                     .rounded(px(10.0))
                     .flex()
@@ -11545,12 +11499,12 @@ impl VelaApp {
                     .cursor_pointer()
                     .bg(if active { theme.selected } else { theme.panel })
                     .hover(|style| style.bg(theme.selected))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if active { theme.text } else { theme.dim })
+                    .text_size(px(14.))
+                    .text_color(theme.text)
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
                         if event.keystroke.key == "enter" || event.keystroke.key == "space" {
                             this.settings_section = section;
+                            this.settings_scroll.native_handle().set_offset(point(px(0.), px(0.)));
                             cx.notify();
                             cx.stop_propagation();
                         }
@@ -11559,24 +11513,15 @@ impl VelaApp {
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             this.settings_section = section;
+                            this.settings_scroll.native_handle().set_offset(point(px(0.), px(0.)));
                             cx.notify();
                         }),
                     )
-                    .child(
-                        div()
-                            .size(px(26.0))
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(theme.border_strong)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(glyph(mark, 16., theme.accent)),
-                    )
-                    .child(label),
+                    .child(if section == SettingsSection::About { div().font_family("codicon").text_size(px(16.)).text_color(theme.dim).child(icon("ea74")).into_any_element() } else { glyph(mark, 16., theme.dim).into_any_element() })
+                    .when(!compact, |row| row.child(label)),
             );
         }
-        nav.into_any_element()
+        nav.when(group.is_empty(), |nav| nav.child(div().p(px(20.)).text_color(theme.dim).text_size(px(13.)).child("No matching settings"))).into_any_element()
     }
 
     fn render_titlebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -11608,7 +11553,7 @@ impl VelaApp {
         let control = |id: &'static str| {
             div()
                 .id(id)
-                .size(px(36.))
+                .size(px(if self.is_crisp() { 30. } else { 36. }))
                 .flex_shrink_0()
                 .rounded(px(10.))
                 .flex()
@@ -11636,7 +11581,7 @@ impl VelaApp {
                 } else {
                     "panel-left-dashed"
                 },
-                20.,
+                if self.is_crisp() { 16. } else { 20. },
             ));
         // Multi-panel ownership and Agent Mode are still tracked as migration
         // work; this replaces the previous hand-built decorative bot geometry.
@@ -11658,7 +11603,7 @@ impl VelaApp {
             .cursor_pointer()
             .when(agent_mode_active, |button| button.bg(theme.selected))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_agent_mode(cx)))
-            .child(crate::icons::inherited_glyph("agent-mode-sparkle", 20.));
+            .child(crate::icons::inherited_glyph("agent-mode-sparkle", if self.is_crisp() { 16. } else { 20. }));
         let agent = control("titlebar-agent")
             .role(gpui::Role::Button)
             .focusable()
@@ -11676,8 +11621,11 @@ impl VelaApp {
                 } else {
                     "panel-right-dashed"
                 },
-                20.,
+                if self.is_crisp() { 16. } else { 20. },
             ));
+        if self.is_crisp() && !self.settings_open {
+            return self.crisp_header(sidebar.into_any_element(), agent_mode.into_any_element(), agent.into_any_element(), cx);
+        }
         div()
             .id("titlebar")
             .debug_selector(|| "titlebar".into())
@@ -11700,20 +11648,26 @@ impl VelaApp {
                     .top_0()
                     .left_0()
                     .size_full()
-                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                        window.start_window_move();
-                        cx.stop_propagation();
-                    }),
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|app, _, window, cx| {
+                            app.begin_window_drag(window);
+                            cx.stop_propagation();
+                        }),
+                    ),
             )
             .child(
                 div()
                     .id("titlebar-drag-left")
                     .w(px(leading_width))
                     .flex_shrink_0()
-                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                        window.start_window_move();
-                        cx.stop_propagation();
-                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|app, _, window, cx| {
+                            app.begin_window_drag(window);
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(sidebar),
             )
             .child(
@@ -11721,10 +11675,13 @@ impl VelaApp {
                     .id("titlebar-tabs-area")
                     .flex_1()
                     .min_w_0()
-                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                        window.start_window_move();
-                        cx.stop_propagation();
-                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|app, _, window, cx| {
+                            app.begin_window_drag(window);
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(self.render_titlebar_tabs(cx)),
             )
             .child(
@@ -11733,10 +11690,13 @@ impl VelaApp {
                     .flex()
                     .items_center()
                     .gap(px(2.))
-                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                        window.start_window_move();
-                        cx.stop_propagation();
-                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|app, _, window, cx| {
+                            app.begin_window_drag(window);
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(agent_mode)
                     .child(agent),
             )
@@ -11778,7 +11738,7 @@ impl VelaApp {
         };
         let mut sidebar = div()
             .debug_selector(|| "sidebar-root".into())
-            .w(px(if self.is_default_shell() {
+            .w(px(if self.ui_shell == UiShell::Default {
                 self.sidebar_width - 1.
             } else {
                 self.sidebar_width
@@ -11789,7 +11749,9 @@ impl VelaApp {
             .overflow_hidden()
             .flex()
             .flex_col();
-        sidebar = if self.is_default_shell() {
+        sidebar = if self.is_crisp() {
+            sidebar
+        } else if self.is_default_shell() {
             sidebar.border_r_1().border_color(theme.border)
         } else {
             sidebar
@@ -11803,9 +11765,10 @@ impl VelaApp {
             .h_full()
             .flex()
             .flex_col()
+            .when(self.is_crisp(), |body| body.child(self.crisp_sidebar_controls(cx)))
             .child(
                 div()
-                    .h(px(56.))
+                    .h(px(if self.is_crisp() { 54. } else { 56. }))
                     .flex_shrink_0()
                     // Source keeps the brand at the same inset on every tab:
                     // 6px pane padding plus 10px header padding.
@@ -11831,7 +11794,7 @@ impl VelaApp {
                             .text_color(theme.text)
                             .when(self.sidebar_tab == SidebarTab::Sessions, |brand| {
                                 let expanded = self.harness_menu.is_some();
-                                let reveal = expanded || self.harness_brand_hovered;
+                                let reveal = self.is_crisp() || expanded || self.harness_brand_hovered;
                                 brand.child(
                                     div()
                                         .id("sidebar-brand-harness")
@@ -11968,7 +11931,11 @@ impl VelaApp {
                             )
                     }),
             )
-            .child(body)
+            .child(if self.is_crisp() {
+                div().flex_1().min_h_0().w_full().flex().flex_col().overflow_hidden()
+                    .child(body).into_any_element()
+            } else { body })
+            .when(self.is_crisp(), |body| body.child(self.render_rail(cx)))
             .into_any_element();
         let sidebar = sidebar.child(if self.is_default_shell() {
             content
@@ -12033,12 +12000,12 @@ impl VelaApp {
                     .group("new-session")
                     .h(px(30.0))
                     .px(px(8.0))
-                    .rounded(px(999.0))
+                    .rounded(px(if self.is_crisp() { 10. } else { 999. }))
                     .flex()
                     .items_center()
                     .gap(px(7.0))
                     .cursor_pointer()
-                    .text_size(px(13.0))
+                    .text_size(px(theme::CHAT_SIZE))
                     .text_color(theme.text)
                     .hover(|style| style.bg(theme.selected))
                     .on_click(cx.listener(|this, _, _, cx| this.choose_workspace(cx)))
@@ -12083,7 +12050,7 @@ impl VelaApp {
                         .flex()
                         .items_center()
                         .group("pinned-section")
-                        .text_size(px(13.0))
+                        .text_size(px(theme::CHAT_SIZE))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.faint)
                         .child("Pinned")
@@ -12119,13 +12086,13 @@ impl VelaApp {
                 // toggle's 8px padding, so they line up with row titles.
                 .pl(px(14.0))
                 .pr(px(6.0))
-                .pt(px(21.0))
+                .pt(px(if self.is_crisp() { 10. } else { 21. }))
                 .pb(px(4.0))
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(theme::CHAT_SIZE))
+                .font_weight(if self.is_crisp() { FontWeight::NORMAL } else { FontWeight::MEDIUM })
                 .text_color(theme.faint)
                 .id("session-projects-toggle")
                 .group("projects-section")
@@ -12179,7 +12146,7 @@ impl VelaApp {
                     cx,
                 )),
         );
-        if self.session_projects_open && !self.settings.workspaces.is_empty() {
+        if self.session_projects_open && !self.settings.workspaces.is_empty() && (!self.is_crisp() || self.session_filter.is_empty()) {
             body = body.child(self.render_workspaces(cx));
         }
         body = body.child(
@@ -12191,8 +12158,8 @@ impl VelaApp {
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(theme::CHAT_SIZE))
+                .font_weight(if self.is_crisp() { FontWeight::NORMAL } else { FontWeight::MEDIUM })
                 .text_color(theme.faint)
                 .id("session-recents-toggle")
                 .debug_selector(|| "session-recents-toggle".into())
@@ -12268,7 +12235,7 @@ impl VelaApp {
                     .p(px(10.0))
                     .text_size(px(10.5))
                     .text_color(theme.faint)
-                    .child("No changes yet. Files the agent edits appear here."),
+                    .child("No changes to review."),
             );
         }
         for (ix, entry) in self.changes.iter().enumerate() {
@@ -12692,26 +12659,6 @@ impl VelaApp {
             })
     }
 
-    /// The boundary for a tangent opened from `clicked`: the last completed
-    /// assistant message at or before it. The engine transcript is authoritative;
-    /// the current block projection is the fallback for a session whose view is
-    /// still loading.
-    fn tangent_boundary_candidate(
-        &self,
-        session: &str,
-        clicked: &str,
-    ) -> Result<String, &'static str> {
-        if let Some(view) = self.engine.view(session) {
-            let from_messages = view.with_transcript(|transcript| {
-                boundary_in_messages(transcript.messages(), clicked)
-            });
-            if from_messages.is_ok() {
-                return from_messages;
-            }
-        }
-        boundary_in_blocks(&self.blocks, clicked)
-    }
-
     fn open_message_menu(
         &mut self,
         session: &str,
@@ -12721,10 +12668,7 @@ impl VelaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (boundary, reason) = match self.tangent_boundary_candidate(session, message_id) {
-            Ok(boundary) => (Some(boundary), None),
-            Err(reason) => (None, Some(reason)),
-        };
+        // The selected row supplies the excerpt only. It is never a revert target.
         self.message_menu = Some(MessageMenu {
             session: session.to_owned(),
             message_id: message_id.to_owned(),
@@ -12734,8 +12678,6 @@ impl VelaApp {
                 .composer_bounds
                 .map(|bounds| bounds.origin)
                 .unwrap_or_else(|| point(px(24.), px(24.))),
-            boundary,
-            reason,
         });
         let origin = window.mouse_position();
         if let Some(menu) = self.message_menu.as_mut() {
@@ -12812,21 +12754,12 @@ impl VelaApp {
     fn begin_tangent_at(
         &mut self,
         session: &str,
-        boundary: &str,
+        reference: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.file_request += 1;
-        let request = self.file_request;
-        self.tangent_begin_requests
-            .insert(request, (session.to_owned(), boundary.to_owned()));
-        self.tangent_pending = Some((session.to_owned(), boundary.to_owned()));
-        self.tangent_error = None;
-        self.engine
-            .begin_tangent(request, session.to_owned(), boundary.to_owned());
-        self.clear_tangent_turn_anchor(session);
         self.open_tangent_sheet(session);
-        self.rebuild_conversation_rows(session, cx);
+        self.tangent_reference = Some(reference.to_owned());
         window.focus(&self.tangent_focus, cx);
         cx.notify();
     }
@@ -12842,6 +12775,7 @@ impl VelaApp {
 
     fn open_tangent_sheet(&mut self, session: &str) {
         if self.tangent_session.as_deref() != Some(session) {
+            self.tangent_reference = None;
             self.tangent_composer.clear();
             self.tangent_error = None;
         }
@@ -12866,6 +12800,7 @@ impl VelaApp {
     fn clear_tangent_sheet(&mut self) {
         self.tangent_open = false;
         self.tangent_session = None;
+        self.tangent_reference = None;
         self.tangent_pending = None;
         self.tangent_error = None;
         self.tangent_rows = Arc::new(Vec::new());
@@ -12879,7 +12814,7 @@ impl VelaApp {
         let Some(session) = self.active_id.clone() else {
             return;
         };
-        if self.phase.is_active() {
+        if self.phase.is_active() && self.active_tangent_boundary_id(&session).is_some() {
             self.tangent_open = false;
             cx.notify();
             return;
@@ -12888,12 +12823,15 @@ impl VelaApp {
     }
 
     fn end_tangent(&mut self, session: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.phase.is_active() {
-            return;
-        }
         if self.active_tangent_boundary_id(session).is_none() {
             self.clear_tangent_sheet();
+            self.tangent_composer.clear();
+            self.tangent_input.update(cx, |input, cx| input.set_text(String::new(), cx));
+            window.focus(&self.composer_focus, cx);
             cx.notify();
+            return;
+        }
+        if self.phase.is_active() || self.tangent_end_requests.values().any(|id| id == session) {
             return;
         }
         self.file_request += 1;
@@ -12916,8 +12854,29 @@ impl VelaApp {
         if text.is_empty() {
             return;
         }
-        self.engine
-            .prompt_with_behavior(session.clone(), text.clone(), Vec::new(), None);
+        if self.tangent_session.as_deref() != Some(&session) || !self.tangent_open
+            || self.tangent_end_requests.values().any(|id| id == &session)
+        {
+            return;
+        }
+        if self.active_tangent_boundary_id(&session).is_none() {
+            // Capture the entire current main transcript on first send. An
+            // earlier menu click may predate several completed turns.
+            let Some(last) = self.blocks.last().filter(|last| !self.phase.is_active()
+                && !last.streaming && !last.message_id.starts_with("local:")) else {
+                self.tangent_error = Some("Wait for the current response to finish.".into());
+                cx.notify();
+                return;
+            };
+            let boundary = last.message_id.to_string();
+            self.file_request += 1;
+            let request = self.file_request;
+            self.tangent_begin_requests.insert(request, (session.clone(), boundary.clone()));
+            self.tangent_pending = Some((session.clone(), boundary.clone()));
+            self.engine.begin_tangent(request, session.clone(), boundary);
+            self.clear_tangent_turn_anchor(&session);
+        }
+        self.engine.prompt_tangent(session.clone(), text.clone());
         #[cfg(test)]
         self.tangent_sent.push((session.clone(), text));
         self.tangent_composer.clear();
@@ -12934,7 +12893,7 @@ impl VelaApp {
             .blocks
             .iter()
             .rev()
-            .find(|block| block.message_id.as_ref() == boundary && block.kind == BlockKind::Assistant)
+            .find(|block| block.message_id.as_ref() == boundary && matches!(block.kind, BlockKind::Assistant | BlockKind::User))
             .map(|block| block.text.to_string())
             .unwrap_or_else(|| "the selected message".to_owned());
         let first = text.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
@@ -12961,8 +12920,8 @@ impl VelaApp {
             .y
             .max(px(4.))
             .min((size.height - px(150.)).max(px(4.)));
-        let tangent_enabled = menu.boundary.is_some();
-        let tangent_reason = menu.reason.unwrap_or("No completed response at or before this message.");
+        let tangent_enabled = self.settings.active_runtime() == vela_core::runtime::RuntimeId::OpenCode;
+        let tangent_reason = "This runtime cannot remove tangent messages from history.";
         let focused = |index: usize| self.message_menu_focus[index].clone();
         let item = |index: usize,
                     id: &'static str,
@@ -13095,33 +13054,15 @@ impl VelaApp {
                         tangent
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 cx.stop_propagation();
-                                let Some(session) = app.message_menu.as_ref().map(|menu| menu.session.clone()) else {
-                                    return;
-                                };
-                                let Some(boundary) = app
-                                    .message_menu
-                                    .as_ref()
-                                    .and_then(|menu| menu.boundary.clone())
-                                else {
-                                    return;
-                                };
-                                app.message_menu = None;
-                                app.begin_tangent_at(&session, &boundary, window, cx);
+                                if let Some(menu) = app.message_menu.take() {
+                                    app.begin_tangent_at(&menu.session, &menu.message_id, window, cx);
+                                }
                             }))
                             .on_key_down(cx.listener(move |app, event: &KeyDownEvent, window, cx| {
                                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                    let Some(session) = app.message_menu.as_ref().map(|menu| menu.session.clone()) else {
-                                        return;
-                                    };
-                                    let Some(boundary) = app
-                                        .message_menu
-                                        .as_ref()
-                                        .and_then(|menu| menu.boundary.clone())
-                                    else {
-                                        return;
-                                    };
-                                    app.message_menu = None;
-                                    app.begin_tangent_at(&session, &boundary, window, cx);
+                                    if let Some(menu) = app.message_menu.take() {
+                                        app.begin_tangent_at(&menu.session, &menu.message_id, window, cx);
+                                    }
                                     cx.stop_propagation();
                                 }
                             }))
@@ -13139,13 +13080,12 @@ impl VelaApp {
         if !self.tangent_open {
             return div().into_any_element();
         }
-        let Some(boundary) = self.active_tangent_boundary_id(&session) else {
-            return div().into_any_element();
-        };
+        let boundary = self.active_tangent_boundary_id(&session);
         let theme = Theme::default();
-        let busy = self.phase.is_active();
-        let excerpt = self.tangent_excerpt(&boundary);
-        let split = transcript_view::tangent_split(&self.blocks, Some(&boundary));
+        let busy = boundary.is_some() && self.phase.is_active();
+        let reference = self.tangent_reference.as_deref().or(boundary.as_deref()).unwrap_or_default();
+        let excerpt = self.tangent_excerpt(reference);
+        let split = transcript_view::tangent_split(&self.blocks, boundary.as_deref());
         let tail = self.blocks[split..].to_vec();
         self.tangent_ui.markdown.install(self.transcript_ui.markdown.snapshot());
         self.tangent_ui.markdown.attach_session(&session);
@@ -13566,6 +13506,7 @@ impl VelaApp {
 
     fn render_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::default();
+        let (font_size, row_height) = terminal_state::TRAY_METRICS;
         if !self.tray.open {
             return div().into_any_element();
         }
@@ -13597,7 +13538,7 @@ impl VelaApp {
                 .text_system()
                 .shape_line(
                     "W".into(),
-                    px(12.),
+                    px(font_size),
                     &[TextRun {
                         len: 1,
                         font: theme::source_editor_font(),
@@ -13637,18 +13578,18 @@ impl VelaApp {
                 cell_width,
                 (rows, cols),
                 cursor_blink_visible,
-                (12., 15.),
+                (font_size, row_height),
                 &theme,
                 cx,
             ),
             None => div()
                 .relative()
                 .w_full()
-                .h(px(15.0))
+                .h(px(row_height))
                 .overflow_hidden()
-                .font_family(theme::source_font())
-                .text_size(px(12.))
-                .line_height(px(15.))
+                .font_family(theme::FONT_UI)
+                .text_size(px(13.))
+                .line_height(px(row_height))
                 .text_color(theme.text)
                 .child(
                     div()
@@ -13685,6 +13626,26 @@ impl VelaApp {
                     MouseButton::Middle,
                     cx.listener(Self::begin_terminal_selection),
                 )
+                .debug_selector(|| "terminal-grid".into())
+                .when(self.is_crisp(), |grid| grid
+                    .drag_over::<tabs::DraggedEditorTab>(|style, _, _, _| {
+                        style.border_1().border_color(Theme::default().accent)
+                    })
+                    .on_drop(cx.listener(|app, tab: &tabs::DraggedEditorTab, window, cx| {
+                        let workspace = app.document_workspace();
+                        if tab.key.workspace != workspace ||
+                            !app.documents.borrow().tabs(&workspace).iter().any(|t| t.key == tab.key) {
+                            return;
+                        }
+                        // Hide the tray without retiring its PTY. Never type into the shell.
+                        app.close_terminal(cx);
+                        app.terminal_focus_pending = false;
+                        if app.editor_group_layout(&workspace).is_empty() {
+                            app.add_editor_group(window, cx);
+                        }
+                        let index = app.editor_group_layout(&workspace).len();
+                        app.move_document_to_editor_group(tab.key.clone(), index, window, cx);
+                    })))
                 .on_scroll_wheel(cx.listener(Self::scroll_terminal))
                 .on_key_down(cx.listener(Self::on_terminal_key))
                 .on_action(cx.listener(|app, _: &crate::input::Copy, _, cx| app.copy_terminal(cx)))
@@ -13711,7 +13672,7 @@ impl VelaApp {
                     gpui::canvas(
                         move |bounds, window, _| {
                             if let Some(geometry) = &selection_geometry {
-                                geometry.set(Some((bounds, cell_width)));
+                                geometry.set(Some((bounds, cell_width, font_size, row_height)));
                             }
                             let Some((id, cols, rows)) = &measured_terminal else {
                                 return;
@@ -13720,7 +13681,7 @@ impl VelaApp {
                                 f32::from(bounds.size.width),
                                 f32::from(bounds.size.height),
                                 cell_width,
-                                15.,
+                                row_height,
                             ) else {
                                 return;
                             };
@@ -13773,7 +13734,7 @@ impl VelaApp {
                 .when_some(self.problem_path.clone(), |list, path| {
                     list.child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text)
                             .child(path),
@@ -13790,8 +13751,8 @@ impl VelaApp {
                             "Line {}, column {}: {}",
                             problem.line, problem.column, problem.message
                         )))
-                        .text_size(px(11.0))
-                        .line_height(px(16.0))
+                        .text_size(px(13.))
+                        .line_height(px(19.))
                         .text_color(if problem.severity == "error" {
                             theme.red
                         } else {
@@ -13813,6 +13774,7 @@ impl VelaApp {
             }
         };
         let tab = |label: &'static str, index: usize, selected: bool, cx: &mut Context<Self>| {
+            let compact = self.is_crisp() && self.crisp_editor_width < 370. && index > 0;
             let focus = panel_focus[index].clone();
             terminal_state::reveal_on_focus(
                 div()
@@ -13820,28 +13782,31 @@ impl VelaApp {
                     .role(Role::Button)
                     .aria_label(label)
                     .track_focus(&focus)
-                    .h(px(34.0))
+                    .h(px(27.))
                     .flex_shrink_0()
-                    .px(px(9.0))
+                    .px(px(if compact { 5. } else { 9. }))
                     .flex()
                     .items_center()
                     .gap(px(6.0))
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.inset))
-                    .border_b_1()
-                    .border_color(if selected { theme.accent } else { theme.editor })
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if selected { theme.accent } else { theme.dim })
+                    .rounded(px(7.)).bg(if selected { theme.selected } else { theme.editor })
+                    .font_family(theme::FONT_UI)
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(if selected { theme.text } else { theme.dim })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.terminal_panel = match label {
-                            "PROBLEMS" => TerminalPanel::Problems,
-                            "SASS OUTPUT" => TerminalPanel::Sass,
+                            "Problems" => TerminalPanel::Problems,
+                            "Sass output" => TerminalPanel::Sass,
                             _ => TerminalPanel::Terminal,
                         };
                         cx.notify();
                     }))
-                    .child(label),
+                    .child(if compact {
+                        div().font_family("codicon").text_size(px(15.))
+                            .child(icon(if index == 1 { "ea6c" } else { "eb9d" })).into_any_element()
+                    } else { div().child(label).into_any_element() }),
                 vec![focus],
                 self.terminals.scroll.clone(),
                 index,
@@ -13851,11 +13816,11 @@ impl VelaApp {
         let mut first_tabs = self.render_terminal_tabs(active, cx);
         let remaining_tabs = first_tabs.split_off(first_tabs.len().min(1));
         let panel = div()
-            .h(px(self.tray.height))
+            .h(px(self.terminal_display_height(window)))
             .w_full()
             .flex_shrink_0()
-            .rounded_t(px(PANEL_RADIUS))
-            .border_1()
+            .when(!self.is_crisp(), |tray| tray.rounded_t(px(PANEL_RADIUS)).border_1())
+            .when(self.is_crisp(), |tray| tray.border_t_1())
             .border_color(theme.border)
             .bg(theme.editor)
             .overflow_hidden()
@@ -13873,13 +13838,13 @@ impl VelaApp {
                             cx.notify();
                         }
                     }))
-                    .h(px(34.0))
+                    .h(px(if self.is_crisp() { 39. } else { 34. }))
                     .flex_shrink_0()
-                    .px(px(6.0))
+                    .px(px(if self.is_crisp() { 10. } else { 6. }))
                     .flex()
                     .items_center()
                     .gap(px(2.0))
-                    .border_b_1()
+                    .when(!self.is_crisp(), |bar| bar.border_b_1())
                     .border_color(theme.border)
                     .when(self.tray.snapped, |bar| {
                         bar.child(
@@ -13916,8 +13881,8 @@ impl VelaApp {
                                 bar.child(tab("Terminal", 0, active, cx))
                             })
                             .children(first_tabs)
-                            .child(tab("PROBLEMS", 1, panel == TerminalPanel::Problems, cx))
-                            .child(tab("SASS OUTPUT", 2, panel == TerminalPanel::Sass, cx))
+                            .child(tab("Problems", 1, panel == TerminalPanel::Problems, cx))
+                            .child(tab("Sass output", 2, panel == TerminalPanel::Sass, cx))
                             .children(remaining_tabs),
                     )
                     .child(
@@ -13933,7 +13898,7 @@ impl VelaApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(12.0))
+                            .text_size(px(16.))
                             .font_family("codicon")
                             .text_color(theme.dim)
                             .child(icon("ea60")),
@@ -13951,7 +13916,7 @@ impl VelaApp {
                                 div()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(10.5))
+                                    .text_size(px(12.))
                                     .text_color(theme.yellow)
                                     .child(notice),
                             )
@@ -13971,7 +13936,7 @@ impl VelaApp {
                             }))
                             .cursor_pointer()
                             .px(px(4.0))
-                            .text_size(px(12.0))
+                            .text_size(px(16.))
                             .font_family("codicon")
                             .text_color(theme.faint)
                             .hover(|style| style.text_color(theme.red))
@@ -13982,7 +13947,7 @@ impl VelaApp {
             .into_any_element();
         div()
             .debug_selector(|| "workspace-terminal".into())
-            .h(px(self.tray.height))
+            .h(px(self.terminal_display_height(window)))
             .w_full()
             .flex_shrink_0()
             .relative()
@@ -14495,6 +14460,7 @@ impl VelaApp {
         &mut self,
         key: Option<DocumentKey>,
         index: usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::default();
@@ -14539,10 +14505,20 @@ impl VelaApp {
                     &key.rel,
                     true,
                     &format!("editor-breadcrumb-pane-{index}"),
+                    index, cx,
                 );
-                let editor = self.editor_view(index, key, cx);
+                let editor = if image_view::is_image_path(&key.rel) {
+                    image_view::render_image_document(
+                        &key,
+                        &self.image_view_focus,
+                        window,
+                        cx,
+                    )
+                } else {
+                    self.editor_view(index, key, cx).into_any_element()
+                };
                 let mut actions = div().flex().items_center().gap(px(2.));
-                if index == 0 {
+                if !self.is_crisp() && index == 0 {
                     actions = actions.child(
                         div()
                             .id(SharedString::from(format!("editor-group-split-{index}")))
@@ -14562,7 +14538,7 @@ impl VelaApp {
                             .child(crate::icons::inherited_glyph("split-editor", 16.)),
                     );
                 }
-                if index > 0 {
+                if !self.is_crisp() && index > 0 {
                     actions = actions.child(
                         div()
                             .id(SharedString::from(format!("editor-group-close-{index}")))
@@ -14602,7 +14578,7 @@ impl VelaApp {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .border_b_1()
+                            .when(!self.is_crisp(), |header| header.border_b_1())
                             .border_color(theme.border)
                             .when(flash > 0., |header| {
                                 header.bg(theme.selected.opacity(flash))
@@ -14626,7 +14602,7 @@ impl VelaApp {
                     .pr(px(10.))
                     .flex()
                     .items_center()
-                    .border_b_1()
+                    .when(!self.is_crisp(), |header| header.border_b_1())
                     .border_color(theme.border)
                     .when(flash > 0., |header| {
                         header.bg(theme.selected.opacity(flash))
@@ -14762,9 +14738,13 @@ impl VelaApp {
         rel: &str,
         compact: bool,
         id: &str,
+        group: usize,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::default();
+        let hover = format!("path-close-{group}");
         let mut path = div()
+            .group(hover.clone())
             .id(SharedString::from(format!("{id}-path")))
             .debug_selector({
                 let selector = id.to_owned();
@@ -14772,18 +14752,21 @@ impl VelaApp {
             })
             .h(px(30.))
             .min_w_0()
-            .px(px(16.))
-            .rounded(px(999.))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.bg)
+            .pl(px(if self.is_crisp() { 9. } else { 16. }))
+            .pr(px(if self.is_crisp() { 5. } else { 16. }))
+            .when(!self.is_crisp(), |path| path.rounded(px(999.)).border_1().border_color(theme.border).bg(theme.bg))
             .flex()
             .items_center()
             .gap(px(2.))
             .overflow_hidden()
             .role(gpui::Role::Group)
             .aria_label("File path");
-        let segments = Self::breadcrumb_segments(workspace_name, rel, compact);
+        let pane_width = self.crisp_editor_width / (1 + self.editor_group_layout(&self.document_workspace()).len()).min(2) as f32;
+        let segments = if self.is_crisp() && pane_width < 260. {
+            vec![rel.rsplit('/').next().unwrap_or(rel).to_owned()]
+        } else {
+            Self::breadcrumb_segments(workspace_name, rel, compact || self.is_crisp())
+        };
         for (index, segment) in segments.iter().enumerate() {
             if index > 0 {
                 path = path.child(
@@ -14804,6 +14787,9 @@ impl VelaApp {
                         .child(icon("eab6")),
                 );
             }
+            if self.is_crisp() && index + 1 == segments.len() {
+                path = path.child(crate::tree_icons::tab_glyph(segment));
+            }
             path = path.child(
                 div()
                     .debug_selector({
@@ -14817,7 +14803,9 @@ impl VelaApp {
                     .flex()
                     .items_center()
                     .text_size(px(13.))
-                    .font_weight(if index + 1 == segments.len() {
+                    .font_weight(if index + 1 == segments.len() && self.is_crisp() {
+                        FontWeight::MEDIUM
+                    } else if index + 1 == segments.len() {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::NORMAL
@@ -14829,6 +14817,20 @@ impl VelaApp {
                     })
                     .child(SharedString::from(segment.clone())),
             );
+        }
+        if self.is_crisp() {
+            let selector = format!("breadcrumb-close-{group}");
+            path = path.child(div().id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone()).role(Role::Button)
+                .aria_label(format!("Close {rel} in pane {}", group + 1)).tab_index(0)
+                .size(px(20.)).flex_shrink_0().flex().items_center().justify_center().rounded(px(6.))
+                .opacity(0.).group_hover(hover, |s| s.opacity(1.))
+                .focus(|s| s.opacity(1.)).cursor_pointer().hover(|s| s.bg(theme.selected))
+                .on_mouse_down(MouseButton::Left, |_,_,cx| cx.stop_propagation())
+                .on_click(cx.listener(move |app,_,window,cx| {
+                    cx.stop_propagation();
+                    app.close_crisp_pane(group,window,cx);
+                })).child(crate::icons::inherited_glyph("close",13.)));
         }
         path.into_any_element()
     }
@@ -14877,15 +14879,17 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
             return div().into_any_element();
         };
         let rel = key.rel.clone();
-        let Some(editor) = documents.get(key) else {
+        let (conflict, deleted, cursor_line, cursor_col) = if let Some(editor) = documents.get(key) {
+            let (cursor_line, cursor_col) = editor.line_col();
+            (editor.conflict.clone(), editor.deleted, cursor_line, cursor_col)
+        } else if image_view::is_image_path(&rel) {
+            (None, false, 0, 0)
+        } else {
             return div().flex_1().child("Loading file…").into_any_element();
         };
-        let conflict = editor.conflict.clone();
         let has_conflict = conflict.is_some();
-        let deleted = editor.deleted;
         let compact = f32::from(window.viewport_size().width) < 900.;
-        let path = self.render_editor_path(&workspace_name, &rel, compact, "editor-breadcrumb");
-        let (cursor_line, cursor_col) = editor.line_col();
+        let path = self.render_editor_path(&workspace_name, &rel, compact, "editor-breadcrumb", 0, cx);
         let key = key.clone();
         drop(documents);
         let conflict_banner =
@@ -14908,7 +14912,16 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
         let drag_axis = self.editor_group_drag.map(|drag| drag.axis);
         let group_measure = cx.weak_entity();
         let editor_pane = if group_count == 1 {
-            self.editor_view(0, key.clone(), cx).into_any_element()
+            if image_view::is_image_path(&key.rel) {
+                image_view::render_image_document(
+                    &key,
+                    &self.image_view_focus,
+                    window,
+                    cx,
+                )
+            } else {
+                self.editor_view(0, key.clone(), cx).into_any_element()
+            }
         } else {
             let cells = crate::editor_groups::group_cells(group_count, fraction_x, fraction_y);
             let mut panes = Vec::new();
@@ -14916,6 +14929,7 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                 let pane = self.render_editor_group_pane(
                     group_keys.get(index).cloned().flatten(),
                     index,
+                    window,
                     cx,
                 );
                 let right_column = index % 2 == 1;
@@ -14937,13 +14951,20 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                         .top(relative(cell.top / 100.))
                         .w(relative(cell.width / 100.))
                         .h(relative(cell.height / 100.))
-                        .when(right_column, |pane| {
+                        .when(!self.is_crisp() && right_column, |pane| {
                             pane.border_l_1().border_color(theme.border)
                         })
-                        .when(bottom_row, |pane| {
+                        .when(!self.is_crisp() && bottom_row, |pane| {
                             pane.border_t_1().border_color(theme.border)
                         })
-                        .child(pane),
+                        .child(pane)
+                        .when(self.is_crisp() && right_column, |cell| {
+                            cell.child(div().debug_selector(|| "crisp-column-rule".into())
+                                .absolute().left_0().top(px(40.)).bottom_0().w(px(1.))
+                                .bg(if self.editor_group_drag.as_ref().is_some_and(|drag| drag.axis == EditorGroupAxis::Horizontal) {
+                                    theme.accent
+                                } else { theme.text.opacity(0.09) }))
+                        }),
                 );
             }
             let mut groups = div()
@@ -15063,7 +15084,9 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                             .debug_selector(|| "editor-group-divider-x-line".into())
                             .w(px(1.))
                             .h_full()
-                            .bg(if drag_axis == Some(EditorGroupAxis::Horizontal) {
+                            .bg(if self.is_crisp() {
+                                theme.text.opacity(0.)
+                            } else if drag_axis == Some(EditorGroupAxis::Horizontal) {
                                 theme.accent
                             } else {
                                 theme.border
@@ -15127,6 +15150,8 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                                 .w_full()
                                 .bg(if drag_axis == Some(EditorGroupAxis::Vertical) {
                                     theme.accent
+                                } else if self.is_crisp() {
+                                    theme.text.opacity(0.09)
                                 } else {
                                     theme.border
                                 }),
@@ -15157,15 +15182,14 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
             .when(group_count == 1, |root| {
                 root.child(
                 div()
-                    .h(px(52.))
+                    .h(px(if self.is_crisp() { 36. } else { 52. }))
                     .flex_shrink_0()
                     .pl(px(10. + self.aurora_main_left_inset()))
                     .pr(px(10.))
-                    .pt(px(8.))
-                    .pb(px(14.))
+                    .when(!self.is_crisp(), |bar| bar.pt(px(8.)).pb(px(14.)))
                     .flex()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(px(if self.is_crisp() { 3. } else { 12. }))
                     .relative()
                     .child(path)
                     .child(div().flex_1())
@@ -15187,7 +15211,7 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                                 .child("deleted on disk"),
                         )
                     })
-                    .child({
+                    .when(!self.is_crisp(), |bar| bar.child({
                         let at_limit = group_count >= crate::editor_groups::MAX_EDITOR_GROUPS;
                         let mut controls = div().flex().items_center().gap(px(6.));
                         let mut split = div()
@@ -15240,7 +15264,7 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                             );
                         }
                         controls
-                    })
+                    }))
                     .child(
                         div()
                             .id("editor-status-menu")
@@ -15349,8 +15373,9 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
         }
         self.file_error = None;
         let group = self.editor_view_group(&key);
-        let editor = self.focus_editor_view(group, key, window, cx);
-        editor.update(cx, |_, cx| cx.notify());
+        if let Some(editor) = self.focus_editor_view(group, key, window, cx) {
+            editor.update(cx, |_, cx| cx.notify());
+        }
         cx.notify();
     }
 
@@ -15673,6 +15698,7 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                     .child(
                         div()
                             .id("settings-back")
+                            .debug_selector(|| "settings-back".into())
                             .role(gpui::Role::Button)
                             .aria_label("Back to workspace")
                             .focusable()
@@ -15703,6 +15729,7 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                                 cx.listener(|this, _, _, cx| {
                                     this.settings_open = false;
                                     cx.notify();
+                                    cx.stop_propagation();
                                 }),
                             )
                             .child("Back to workspace"),
@@ -15719,9 +15746,20 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let header = self.render_settings_header(title, description, cx);
+        let header = if self.settings_section == SettingsSection::Usage {
+            self.render_settings_header(title, description, cx)
+        } else {
+            let theme = Theme::default();
+            div().flex().flex_col().gap(px(6.))
+                .child(div().id("settings-heading").role(Role::Heading).aria_label(title).aria_level(1)
+                    .text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text).child(title))
+                .child(div().text_size(px(13.)).text_color(theme.dim).whitespace_normal().child(description.into()))
+                .into_any_element()
+        };
         let viewport = window.viewport_size();
-        let padding = if f32::from(viewport.width) <= 760. {
+        let padding = if self.settings_section != SettingsSection::Usage {
+            (f32::from(viewport.width) * 0.04).clamp(20., 48.)
+        } else if f32::from(viewport.width) <= 760. {
             20.
         } else {
             (f32::from(viewport.width) * 0.06).clamp(34., 76.)
@@ -15731,7 +15769,8 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
             body,
             padding,
             self.settings_scroll.clone(),
-            self.is_default_shell(),
+            self.is_default_shell() || self.is_crisp(),
+            self.settings_section != SettingsSection::Usage,
         )
     }
 
@@ -16003,24 +16042,6 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                 self.engine.load_providers(request, session);
             }
         }
-        if self.settings_section == SettingsSection::Mobile {
-            if self.mobile_status.is_none()
-                && !self.mobile_loading
-                && self.mobile_request.is_none()
-            {
-                self.refresh_mobile_status(cx);
-            }
-        } else {
-            self.mobile_status = None;
-            self.mobile_request = None;
-            self.mobile_loading = false;
-            self.mobile_pairing = None;
-            self.mobile_pairing_error = None;
-            self.mobile_pairing_request = None;
-            self.mobile_pairing_creating = false;
-            self.mobile_pairing_copied = false;
-            self.mobile_pairing_tick = false;
-        }
         match self.settings_section {
             SettingsSection::Appearance => {
                 let theme = Theme::default();
@@ -16035,30 +16056,12 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                     .into_any_element()
             }
             SettingsSection::Providers => self.render_settings_providers(window, cx),
-            SettingsSection::Voice => self.render_settings_voice(window, cx),
             SettingsSection::Model => self.render_settings_model(window, cx),
             SettingsSection::Harnesses => self.render_settings_harnesses(window, cx),
             SettingsSection::Usage => self.render_settings_usage(window, cx),
             SettingsSection::Servers => self.render_settings_servers(window, cx),
-            SettingsSection::Mobile => self.render_settings_mobile(window, cx),
             SettingsSection::About => self.render_settings_about(window, cx),
         }
-    }
-
-    fn render_settings_voice(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let badge = crate::settings::badge("Unavailable");
-        let body = settings_list(setting_row(
-            "Voice input",
-            "Voice transcription is not included in this build. Controls will appear here when a voice service is available.",
-            badge,
-        ));
-        self.render_settings_body(
-            "Voice",
-            "Configure voice input preferences and review availability.",
-            body,
-            window,
-            cx,
-        )
     }
 
     fn render_settings_about(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -16100,7 +16103,7 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
             .flex_col()
             .child(settings_list(setting_row(
                 "GitHub Releases",
-                "Check the latest published release for a newer Vela build. Signed download and install ship with the packaged app.",
+                "Check for a newer version of Vela.",
                 control,
             )));
         if let Some(status) = self.app_update.clone() {
@@ -16148,20 +16151,12 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
             updates = updates.child(line);
         }
         let body = div().w_full().min_w_0().flex().flex_col()
-            .child(div().w_full().min_w_0().p(px(26.)).rounded(px(12.)).border_1()
-                .border_color(theme.border).bg(theme.panel).flex().items_center().gap(px(24.))
-                .child(vela_mark(72., theme.accent, theme.text))
-                .child(div().flex_1().min_w_0().flex().flex_col()
-                    .child(div().text_size(px(24.)).font_weight(FontWeight::BOLD).child("Vela"))
-                    .child(div().my(px(4.)).text_size(px(12.)).text_color(theme.dim)
-                        .child(concat!("Version ", env!("CARGO_PKG_VERSION"), " · Development/test build")))
-                    .child(div().text_size(px(13.)).text_color(theme.faint)
-                        .child("A native desktop cockpit for coding agents."))))
-            .child(settings_group_title("APP UPDATES"))
+            .child(setting_row("Vela", concat!("Version ", env!("CARGO_PKG_VERSION")),
+                vela_mark(36., theme.accent, theme.text)))
             .child(updates);
         self.render_settings_body(
             "About",
-            "Version and product information for this installation.",
+            "Installed version and releases.",
             body.into_any_element(),
             window,
             cx,
@@ -16177,14 +16172,14 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                 (
                     "Managed by OpenCode",
                     "Provider credentials managed by OpenCode",
-                    "This runtime does not expose provider credential editing through Vela. Configure credentials in OpenCode, then refresh its model list here.",
+                    "Add credentials in OpenCode, then refresh the model list.",
                     "Connect model services supported by OpenCode.",
                 )
             } else {
                 (
                     "Not available on DeepSeek Harness",
                     "Provider credential editing is not available for DeepSeek Harness",
-                    "The DeepSeek Harness runtime does not expose provider credential editing through Vela in this build.",
+                    "Manage credentials in DeepSeek Harness.",
                     "Model services exposed by the active runtime.",
                 )
             };
@@ -16269,361 +16264,6 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
         )
     }
 
-    fn render_settings_mobile(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::default();
-        let mut steps = div().flex().flex_col();
-        for (number, title, text) in [
-            (
-                "01",
-                "Prepare this Mac",
-                "Leave Vela open. This desktop starts the mobile server automatically and stops it when you quit.",
-            ),
-            (
-                "02",
-                "Open the mobile companion app",
-                "On your phone, open the mobile companion app and choose Scan QR code on its connection screen.",
-            ),
-            (
-                "03",
-                "Scan the code from this page",
-                "The code works once and expires after 10 minutes. It contains no reusable password or device token.",
-            ),
-        ] {
-            steps = steps.child(
-                div()
-                    .py(px(12.0))
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .gap(px(16.0))
-                    .child(
-                        div()
-                            .w(px(28.0))
-                            .text_size(px(11.0))
-                            .font_family(theme::FONT_MONO)
-                            .text_color(theme.accent)
-                            .child(number),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .whitespace_normal()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme.text)
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .whitespace_normal()
-                                    .text_size(px(10.5))
-                                    .line_height(px(16.0))
-                                    .text_color(theme.dim)
-                                    .child(text),
-                            ),
-                    ),
-            );
-        }
-        let left = div()
-            .w(px(450.0))
-            .flex_shrink_0()
-            .min_w_0()
-            .overflow_hidden()
-            .whitespace_normal()
-            .rounded(px(14.0))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.panel)
-            .px(px(24.0))
-            .py(px(22.0))
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .text_size(px(8.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme.accent)
-                    .child("VELA · PHONE COMPANION"),
-            )
-            .child(
-                div()
-                    .whitespace_normal()
-                    .text_size(px(26.0))
-                    .font_weight(FontWeight::BOLD)
-                    .line_height(px(30.0))
-                    .text_color(theme.text)
-                    .child("Continue your workspace on your phone."),
-            )
-            .child(
-                div()
-                    .whitespace_normal()
-                    .text_size(px(11.0))
-                    .line_height(px(17.0))
-                    .text_color(theme.dim)
-                    .child("Vela Desktop starts an authenticated companion server while this app is open. Pair once; your phone then remembers this desktop. When the desktop OpenCode service is available, conversations are shared across both apps."),
-            )
-            .child(steps)
-            .child(
-                div()
-                    .pt(px(4.0))
-                    .whitespace_normal()
-                    .text_size(px(9.5))
-                    .line_height(px(15.0))
-                    .text_color(theme.faint)
-                    .child("The code includes this Mac's reachable network address and a relay route when available. For manual setup, use an address the phone can reach—never localhost."),
-            );
-        let status = self.mobile_status.clone();
-        let loading = self.mobile_loading;
-        let label = mobile_status_label(status.as_ref(), loading);
-        let dot = match status.as_ref().map(|status| status.state) {
-            Some(vela_engine::MobileState::Ready) => theme.green,
-            Some(vela_engine::MobileState::Offline)
-            | Some(vela_engine::MobileState::SetupRequired) => theme.red,
-            _ => theme.faint,
-        };
-        let check = div()
-            .id("mobile-check-again")
-            .debug_selector(|| "mobile-check-again".into())
-            .role(Role::Button)
-            .aria_label("Check mobile server again")
-            .h(px(28.0))
-            .w_full()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(theme.border)
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(10.5))
-            .text_color(theme.text)
-            .cursor_pointer()
-            .hover(|style| style.border_color(theme.accent).text_color(theme.accent))
-            .on_click(cx.listener(|this, _, _, cx| this.refresh_mobile_status(cx)))
-            .child("Check again");
-        let show_check = !loading
-            && !status
-                .as_ref()
-                .is_some_and(|status| status.state == vela_engine::MobileState::Ready);
-        let ready = !loading
-            && status
-                .as_ref()
-                .is_some_and(|status| status.state == vela_engine::MobileState::Ready);
-        let pairing = self.mobile_pairing.clone();
-        let creating = self.mobile_pairing_creating;
-        let copied = self.mobile_pairing_copied;
-        let pairing_error = self.mobile_pairing_error.clone();
-        let expired = pairing
-            .as_ref()
-            .is_some_and(|pairing| utc_epoch(&pairing.expires_at).is_some_and(|expires| expires <= now_epoch()));
-        let middle = if let Some(pairing) = &pairing {
-            if expired {
-                div()
-                    .flex_1()
-                    .min_h(px(150.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .id("mobile-pairing-expired")
-                            .debug_selector(|| "mobile-pairing-expired".into())
-                            .role(Role::Status)
-                            .text_center()
-                            .whitespace_normal()
-                            .text_size(px(10.5))
-                            .line_height(px(16.0))
-                            .text_color(theme.faint)
-                            .child("This code expired. Generate a new one to pair your phone."),
-                    )
-                    .into_any_element()
-            } else {
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(mobile_qr::render(&pairing.connection_url, 190., theme.text))
-                    .child(
-                        div()
-                            .text_center()
-                            .text_size(px(10.0))
-                            .text_color(theme.faint)
-                            .child(format!(
-                                "One use · {} · {}",
-                                pairing.server_label,
-                                pairing_remaining(&pairing.expires_at, now_epoch())
-                            )),
-                    )
-                    .into_any_element()
-            }
-        } else {
-            div()
-                .flex_1()
-                .min_h(px(150.0))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .text_size(px(54.0))
-                        .font_family(theme::FONT_MONO)
-                        .text_color(theme.accent_soft)
-                        .child("⌜     ⌝\n       \n⌞     ⌟"),
-                )
-                .child(
-                    div()
-                        .text_center()
-                        .text_size(px(10.0))
-                        .text_color(theme.faint)
-                        .child("Your pairing code will appear here."),
-                )
-                .into_any_element()
-        };
-        let copy = div()
-            .id("mobile-copy-link")
-            .debug_selector(|| "mobile-copy-link".into())
-            .role(Role::Button)
-            .aria_label("Copy pairing link")
-            .h(px(28.0))
-            .w_full()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(theme.border)
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(10.5))
-            .text_color(theme.text)
-            .cursor_pointer()
-            .hover(|style| style.border_color(theme.accent).text_color(theme.accent))
-            .on_click(cx.listener(|this, _, _, cx| this.copy_mobile_pairing_link(cx)))
-            .child(if copied { "Copied" } else { "Copy pairing link" });
-        let generate_label = if creating {
-            "Creating secure code…"
-        } else if pairing.is_some() {
-            "Generate a new pairing QR"
-        } else {
-            "Generate pairing QR"
-        };
-        let generate = div()
-            .id("mobile-generate")
-            .debug_selector(|| "mobile-generate".into())
-            .role(Role::Button)
-            .aria_label("Generate pairing QR")
-            .h(px(34.0))
-            .w_full()
-            .rounded(px(8.0))
-            .bg(theme.accent)
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(11.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.bg)
-            .when(ready && !creating, |button| {
-                button
-                    .cursor_pointer()
-                    .hover(|style| style.opacity(0.9))
-                    .on_click(cx.listener(|this, _, _, cx| this.request_mobile_pairing(cx)))
-            })
-            .when(!ready || creating, |button| button.opacity(0.5))
-            .child(generate_label);
-        let right = div()
-            .w(px(390.0))
-            .flex_shrink_0()
-            .whitespace_normal()
-            .rounded(px(14.0))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.panel)
-            .px(px(24.0))
-            .py(px(22.0))
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .text_size(px(8.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme.faint)
-                    .child("PAIR A DEVICE"),
-            )
-            .child(
-                div()
-                    .text_size(px(14.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text)
-                    .child("Connect the mobile companion"),
-            )
-            .child(
-                div()
-                    .id("mobile-status")
-                    .debug_selector(|| "mobile-status".into())
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .text_size(px(10.0))
-                    .text_color(theme.dim)
-                    .child(div().size(px(5.0)).rounded(px(2.5)).bg(dot))
-                    .child(label),
-            )
-            .child(div().h(px(1.0)).w_full().bg(theme.border).my(px(4.0)))
-            .child(middle)
-            .when_some(pairing_error, |card, error| {
-                card.child(
-                    div()
-                        .id("mobile-pairing-error")
-                        .debug_selector(|| "mobile-pairing-error".into())
-                        .role(Role::Alert)
-                        .whitespace_normal()
-                        .text_size(px(10.0))
-                        .line_height(px(15.0))
-                        .text_color(theme.red)
-                        .child(error),
-                )
-            })
-            .when(pairing.is_some() && !expired, |card| card.child(copy))
-            .child(
-                div()
-                    .id("mobile-status-copy")
-                    .debug_selector(|| "mobile-status-copy".into())
-                    .role(Role::Status)
-                    .aria_label(mobile_status_description(status.as_ref(), loading))
-                    .text_size(px(10.0))
-                    .line_height(px(15.0))
-                    .text_color(theme.faint)
-                    .child(mobile_status_description(status.as_ref(), loading)),
-            )
-            .when(show_check, |card| card.child(check))
-            .child(generate);
-        let body = div()
-            .w_full()
-            .flex()
-            .gap(px(16.0))
-            .items_start()
-            .child(left)
-            .child(right);
-        self.render_settings_body(
-            "Mobile Setup",
-            "Prepare secure access to Vela from another device.",
-            body.into_any_element(),
-            window,
-            cx,
-        )
-    }
-
     fn render_appearance_settings(
         &mut self,
         window: &mut Window,
@@ -16645,8 +16285,6 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
             let name = profile.name.as_str();
             let base_color = theme::color(&profile.colors["base"]);
             let preview_muted = theme::color(&profile.colors["muted"]);
-            let line = preview_muted.opacity(0.24);
-            let soft_line = preview_muted.opacity(0.18);
             let accent_color = theme::color(&profile.colors["accent"]);
             let pane_color = theme::color(&profile.colors["pane"]);
             let appearance_id = profile.id.clone();
@@ -16714,104 +16352,11 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                         .gap(px(10.0))
                         .child(
                             div()
-                                .h(px(68.0))
-                                .w_full()
-                                .rounded(px(6.0))
-                                .border_1()
-                                .border_color(line)
-                                .bg(base_color)
-                                .p(px(4.0))
-                                .flex()
-                                .gap(px(3.0))
-                                .child(
-                                    div()
-                                        .w(px(8.0))
-                                        .h_full()
-                                        .rounded(px(4.0))
-                                        .border_1()
-                                        .border_color(preview_muted.opacity(0.22))
-                                        .bg(base_color),
-                                )
-                                .child(
-                                    div()
-                                        .w(gpui::relative(0.22))
-                                        .h_full()
-                                        .rounded(px(4.0))
-                                        .border_1()
-                                        .border_color(soft_line)
-                                        .bg(pane_color),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .h_full()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(3.0))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .rounded(px(4.0))
-                                                .border_1()
-                                                .border_color(soft_line)
-                                                .bg(theme::color(&profile.colors["editor"]))
-                                                .p(px(6.0))
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(4.0))
-                                                .child(
-                                                    div()
-                                                        .h(px(3.0))
-                                                        .w(gpui::relative(0.78))
-                                                        .rounded(px(2.0))
-                                                        .bg(accent_color.opacity(0.72)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .h(px(3.0))
-                                                        .w(gpui::relative(0.48))
-                                                        .rounded(px(2.0))
-                                                        .bg(accent_color.opacity(0.35)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .h(px(3.0))
-                                                        .w(gpui::relative(0.64))
-                                                        .rounded(px(2.0))
-                                                        .bg(accent_color.opacity(0.5)),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .h(gpui::relative(0.32))
-                                                .rounded(px(4.0))
-                                                .border_1()
-                                                .border_color(soft_line)
-                                                .bg(base_color),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .relative()
-                                        .overflow_hidden()
-                                        .w(gpui::relative(0.27))
-                                        .h_full()
-                                        .rounded(px(4.0))
-                                        .border_1()
-                                        .border_color(soft_line)
-                                        .bg(theme::color(&profile.colors["agent"]))
-                                        .when(profile.id == "observatory", |pane| {
-                                            let image = Arc::new(gpui::Image::from_bytes(
-                                                gpui::ImageFormat::Png,
-                                                include_bytes!("../assets/observatory.png").to_vec(),
-                                            ));
-                                            pane.child(
-                                                gpui::img(image)
-                                                    .size_full()
-                                                    .object_fit(gpui::ObjectFit::Cover),
-                                            )
-                                        }),
-                                ),
+                                .h(px(58.)).w_full().rounded(px(6.)).overflow_hidden().flex()
+                                .child(div().flex_1().h_full().bg(base_color))
+                                .child(div().flex_1().h_full().bg(pane_color))
+                                .child(div().flex_1().h_full().bg(preview_muted))
+                                .child(div().flex_1().h_full().bg(accent_color)),
                         )
                         .child(
                             div()
@@ -16821,7 +16366,7 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                                 .justify_between()
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
+                                        .text_size(px(13.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.text)
                                         .child(SharedString::from(name.to_owned())),
@@ -16871,7 +16416,7 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                 } else {
                     theme::rgba(0, 0, 0, 0.)
                 })
-                .text_size(px(12.))
+                .text_size(px(13.))
                 .text_color(theme.text)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_shell(shell, cx)))
                 .child(label)
@@ -16895,27 +16440,6 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                     .aria_level(1)
                     .aria_label("Appearance")
                     .child(crate::typography::TrackedText::new("Appearance", px(-0.55))),
-            )
-            .child(
-                div()
-                    .id("settings-close")
-                    .role(gpui::Role::Button)
-                    .aria_label("Back to workspace")
-                    .tab_index(0)
-                    .size(px(30.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .font_family("codicon")
-                    .text_size(px(14.))
-                    .text_color(theme.dim)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.settings_open = false;
-                        window.focus(&this.composer_focus, cx);
-                        cx.notify();
-                    }))
-                    .child(icon("ea76")),
             )
             .into_any_element();
         let body = div()
@@ -16949,25 +16473,27 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                                     .gap(px(5.))
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .text_size(px(14.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child("Interface"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.))
+                                            .text_size(px(13.))
                                             .text_color(theme.dim)
                                             .line_height(px(18.))
                                             .child(
-                                                "Choose your workspace layout. Aurora keeps the active color theme and replaces the shell.",
+                                                "Workspace layout",
                                             ),
                                     ),
                             )
                             .child(
                                 div()
-                                    .h(px(38.))
+                                    .min_h(px(38.))
+                                    .max_w_full()
                                     .flex_shrink_0()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .rounded(px(9.))
                                     .border_1()
@@ -16980,15 +16506,11 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                                         "shell-default",
                                     ))
                                     .child(shell_choice(
-                                        UiShell::Classic,
-                                        "Classic",
-                                        "shell-classic",
-                                    ))
-                                    .child(shell_choice(
                                         UiShell::Aurora,
                                         "Aurora",
                                         "shell-aurora",
-                                    )),
+                                    ))
+                                    .child(shell_choice(UiShell::Crisp, "Crisp", "shell-crisp")),
                             ),
                     )
                     .child(
@@ -17007,18 +16529,18 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                                     .gap(px(4.))
                                     .child(
                                         div()
-                                            .text_size(px(12.))
+                                            .text_size(px(14.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .child("Experimental art"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.))
+                                            .text_size(px(13.))
                                             .text_color(theme.dim)
                                             .line_height(px(16.))
                                             .whitespace_normal()
                                             .child(
-                                                "Show optional artwork in the empty agent panel.",
+                                                "Show artwork in empty conversations.",
                                             ),
                                     ),
                             )
@@ -17077,10 +16599,10 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(13.))
                             .text_color(theme.dim)
                             .line_height(px(18.))
-                            .child("Applies to your workspace, editor and terminal."),
+                            .child("Workspace, editor and terminal"),
                     ),
             )
             .child(cards)
@@ -17318,13 +16840,6 @@ fn breadcrumb_segments(workspace_name: &str, rel: &str, compact: bool) -> Vec<St
 impl Render for VelaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::startup::mark_first_render();
-        // Source's sidebar effect: the 234px launch width gives way to the
-        // 230px minimum the first time a workspace panel opens.
-        let open_workspaces = self.panels.len();
-        if open_workspaces > 0 && self.open_workspaces_seen == 0 {
-            self.sidebar_width = SIDEBAR_MIN_WIDTH;
-        }
-        self.open_workspaces_seen = open_workspaces;
         // Settings > Usage is a snapshot page: re-read the engine ledger when
         // the tab becomes visible or the user asks for a refresh.
         let usage_visible =
@@ -17346,7 +16861,7 @@ impl Render for VelaApp {
             self.editor_focus_pending = false;
             if let Some(key) = self.active_document_key() {
                 let group = self.editor_view_group(&key);
-                self.focus_editor_view(group, key, window, cx);
+                let _ = self.focus_editor_view(group, key, window, cx);
             } else {
                 window.focus(&self.composer_focus, cx);
             }
@@ -17397,7 +16912,7 @@ impl Render for VelaApp {
         if std::mem::take(&mut self.composer_focus_pending) {
             window.focus(&self.composer_focus, cx);
         }
-        if let Some(anchor) = self.picker_anchors.take_pending() {
+if let Some(anchor) = self.picker_anchors.take_pending() {
             if self.settings_open {
                 window.focus(&self.settings_model_focus, cx);
             } else {
@@ -17476,17 +16991,13 @@ impl Render for VelaApp {
                 self.settings_open = true;
                 self.settings_section = match section {
                     "providers" => SettingsSection::Providers,
-                    "voice" => SettingsSection::Voice,
                     "model" => SettingsSection::Model,
                     "harnesses" => SettingsSection::Harnesses,
                     "usage" => SettingsSection::Usage,
                     "servers" => SettingsSection::Servers,
-                    "mobile" => SettingsSection::Mobile,
                     "about" => SettingsSection::About,
                     _ => SettingsSection::Appearance,
                 };
-            } else if action == "classic" {
-                self.set_shell(UiShell::Classic, cx);
             } else if action == "default" {
                 self.set_shell(UiShell::Default, cx);
             } else if let Some(id) = action.strip_prefix("appearance:") {
@@ -17595,12 +17106,12 @@ impl Render for VelaApp {
 
         self.sync_window_traffic_lights(window);
         let aurora = self.is_aurora_shell();
-        let rail = if aurora {
+        let rail = if aurora || self.is_crisp() {
             div().into_any_element()
         } else {
             self.render_rail(cx)
         };
-        let titlebar = if aurora {
+        let titlebar = if aurora || self.is_crisp() {
             None
         } else {
             Some(self.render_titlebar(cx))
@@ -17609,8 +17120,29 @@ impl Render for VelaApp {
             self.render_aurora_shell(window, cx)
         } else if self.settings_open {
             let settings = self.render_settings(window, cx);
-            let nav = self.render_settings_nav(cx);
-            crate::settings::shell(rail, nav, settings, self.is_default_shell())
+            let nav = self.render_settings_nav(window, cx);
+            if self.is_crisp() {
+                // Crisp settings has no titlebar or crisp_header. Keep a
+                // full-width strip above the nav and page (the same height as
+                // the traffic-light inset) as its window-drag surface.
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(self.settings_drag_region(
+                        "crisp-settings-drag-region",
+                        SETTINGS_TRAFFIC_LIGHT_INSET,
+                        cx,
+                    ))
+                    .child(nav)
+                    .child(settings)
+                    .into_any_element()
+            } else {
+                crate::settings::shell(rail, nav, settings)
+            }
+        } else if self.is_crisp() {
+            self.render_crisp_shell(window, cx)
         } else if self.agent_mode {
             let rail = self.render_rail(cx);
             let workspace = self.render_workspace(window, cx);
@@ -17623,7 +17155,7 @@ impl Render for VelaApp {
                 .child(rail)
                 .child(workspace)
                 .into_any_element()
-        } else if self.is_default_shell() {
+        } else {
             if self.sidebar_open {
                 self.render_default_shell(window, cx)
             } else {
@@ -17640,24 +17172,12 @@ impl Render for VelaApp {
                     ))
                     .into_any_element()
             }
-        } else if self.sidebar_open {
-            self.render_classic_shell(window, cx)
-        } else {
-            let workspace = self.render_workspace(window, cx);
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .gap(px(10.0))
-                .child(rail)
-                .child(workspace)
-                .into_any_element()
         };
 
         // Aurora floats the recovery banner inside its panel so connection
         // state never shifts the reference geometry; the Codex shell keeps
         // the in-flow banner.
-        let connection_recovery = if self.is_aurora_shell() {
+        let connection_recovery = if self.is_aurora_shell() || (self.is_crisp() && !self.settings_open) {
             div().into_any_element()
         } else {
             self.render_connection_recovery(cx)
@@ -17737,6 +17257,23 @@ impl Render for VelaApp {
                 }
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if this.browser_zoom_open && key.key == "escape" {
+                    this.browser_zoom_open = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.browser_open && !this.settings_open && key.modifiers.control
+                    && !key.modifiers.alt && !key.modifiers.platform
+                    && !this.terminals.active().is_some_and(|t| t.focus.is_focused(window))
+                    && let Some(tab) = this.browser_tabs.get(this.browser_active)
+                    && let Some(zoom) = vela_browser::shortcut_zoom(tab.zoom, &key.key)
+                {
+                    this.set_browser_zoom(this.browser_active, zoom, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.is_aurora_shell()
                     && !this.settings_open
                     && event.keystroke.modifiers.platform
@@ -17858,24 +17395,7 @@ impl Render for VelaApp {
             .flex_col()
             .when_some(titlebar, |root, titlebar| root.child(titlebar))
             .child(connection_recovery)
-            .child(if aurora || self.is_default_shell() {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .flex()
-                    .child(body)
-                    .into_any_element()
-            } else {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .p(px(10.0))
-                    .flex()
-                    .child(body)
-                    .into_any_element()
-            })
+            .child(div().flex_1().min_h_0().w_full().flex().child(body))
             .child(self.render_message_menu(window, cx))
             .child(self.render_preview_menu(window, cx))
             .child(self.render_tab_overflow(window, cx))
@@ -18700,6 +18220,7 @@ fn settings_rail_tool(
 ) -> AnyElement {
     div()
         .id("rail-settings")
+        .debug_selector(|| "rail-settings".into())
         .role(gpui::Role::Button)
         .aria_label("Settings")
         .aria_toggled(if active {
@@ -18709,7 +18230,7 @@ fn settings_rail_tool(
         })
         .focusable()
         .tab_stop(true)
-        .size(px(36.0))
+        .size(px(if theme.is_crisp() { 30. } else { 36. }))
         .rounded(px(10.0))
         .flex()
         .items_center()
@@ -18720,7 +18241,7 @@ fn settings_rail_tool(
         } else {
             theme::rgba(0, 0, 0, 0.)
         })
-        .text_size(px(20.0))
+        .text_size(px(if theme.is_crisp() { 16. } else { 20. }))
         .line_height(gpui::relative(1.))
         .font_family(RAIL_CODICON_FAMILY)
         .text_color(if active {
@@ -21868,7 +21389,7 @@ mod tests {
             });
         };
         app.update(cx, |app, _cx| {
-            app.ui_shell = UiShell::Classic; // This test targets the Classic panel header.
+            app.ui_shell = UiShell::Default;
             app.bootstrapped = true;
             app.loading = false;
             app.workspace_closed = false;
@@ -23053,6 +22574,15 @@ mod tests {
                 "a normal prompt cannot arm an additive workspace open"
             );
         });
+        app.update(cx, |app, cx| {
+            app.on_update(EngineUpdate::WorkspaceOpened {
+                directory: root.clone(),
+                result: Err("fixture offline".into()),
+            }, cx);
+            assert_eq!(app.composer, "explain the draft");
+            assert!(app.pending_prompt_after_session.is_none());
+        });
+        open_agent_panel_and_send(&app, cx, "explain the draft");
         // `send` starts the engine's workspace open; `WorkspaceOpened` is the
         // same update the engine emits when the new session is ready.
         app.update(cx, |app, cx| {
@@ -23786,7 +23316,7 @@ mod tests {
             });
         };
         app.update(cx, |app, _| {
-            app.ui_shell = UiShell::Classic; // This test targets the Classic panel header.
+            app.ui_shell = UiShell::Default;
             app.bootstrapped = true;
             app.loading = false;
             app.workspace_closed = false;
@@ -24822,7 +24352,7 @@ mod tests {
         });
         draw(cx);
         assert!(cx.debug_bounds("composer-add").is_some());
-        assert!(cx.debug_bounds("agent-picker").is_some());
+        assert!(cx.debug_bounds("agent-picker").is_none());
         assert!(cx.debug_bounds("composer-slash-menu").is_some());
 
         app.update(cx, |app, cx| {
@@ -25017,187 +24547,6 @@ mod tests {
         runtime.block_on(engine.shutdown_and_wait());
     }
 
-    #[test]
-    fn mobile_status_copy_matches_source_states() {
-        use vela_engine::{MobileReason, MobileState, MobileStatus};
-        let status = |state, reason, path: &str, port| MobileStatus {
-            state,
-            reason,
-            workspace_path: path.into(),
-            port,
-        };
-        assert_eq!(mobile_status_label(None, true), "Checking mobile server…");
-        assert_eq!(
-            mobile_status_description(None, true),
-            "Checking that the mobile companion server is running on this Mac."
-        );
-        assert_eq!(
-            mobile_status_label(None, false),
-            "Mobile server status unavailable"
-        );
-        let setup = status(
-            MobileState::SetupRequired,
-            Some(MobileReason::CompanionCheckoutMissing),
-            "/tmp/openchamber",
-            3011,
-        );
-        assert_eq!(mobile_status_label(Some(&setup), false), "Mobile server setup required");
-        assert!(
-            mobile_status_description(Some(&setup), false).contains("VELA_MOBILE_HOME"),
-            "setup guidance names the override"
-        );
-        let offline = status(
-            MobileState::Offline,
-            Some(MobileReason::ServerNotRunning),
-            "/tmp/openchamber",
-            3011,
-        );
-        assert_eq!(
-            mobile_status_label(Some(&offline), false),
-            "Mobile server is not responding"
-        );
-        assert!(mobile_status_description(Some(&offline), false).contains("3011"));
-        let ready = status(MobileState::Ready, None, "/tmp/openchamber", 3011);
-        assert_eq!(mobile_status_label(Some(&ready), false), "Ready to pair");
-    }
-
-    #[test]
-    fn pairing_expiry_parses_and_counts_down() {
-        assert_eq!(utc_epoch("1970-01-01T00:00:00.000Z"), Some(0));
-        assert_eq!(utc_epoch("2026-11-21T04:18:44.396Z"), Some(1_795_234_724));
-        assert_eq!(utc_epoch("2026-02-30T00:00:00Z"), None);
-        assert_eq!(utc_epoch("2024-02-29T00:00:00Z"), Some(1_709_164_800));
-        assert_eq!(utc_epoch("not-a-date"), None);
-        assert_eq!(pairing_remaining("2026-11-21T04:20:00.000Z", 1_795_234_724), "Expires in 1:16");
-        assert_eq!(pairing_remaining("2026-11-21T04:20:00.000Z", 1_795_274_000), "Expires in 0:00");
-    }
-
-    #[gpui::test]
-    fn mobile_settings_render_pairing_qr_and_expiry(cx: &mut gpui::TestAppContext) {
-        use vela_engine::{MobilePairing, MobileState, MobileStatus};
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
-        let settings = engine.settings();
-        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
-        let engine_for_app = engine.clone();
-        let (app, cx) = cx.add_window_view(move |_, cx| {
-            VelaApp::new(engine_for_app, settings, None, pending, cx)
-        });
-        cx.simulate_resize(size(px(1200.), px(800.)));
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
-                app.clone().into_any_element()
-            });
-        };
-        app.update(cx, |app, _| {
-            app.settings_open = true;
-            app.settings_section = SettingsSection::Mobile;
-            app.mobile_status = Some(MobileStatus {
-                state: MobileState::Ready,
-                reason: None,
-                workspace_path: "/tmp/openchamber".into(),
-                port: 3011,
-            });
-            app.mobile_pairing = Some(MobilePairing {
-                connection_url: "vela://connect?v=2&p=fixture".into(),
-                expires_at: "2099-01-01T00:00:00.000Z".into(),
-                server_label: "Tys-MacBook-Pro.local".into(),
-            });
-        });
-        draw(cx);
-        assert!(
-            cx.debug_bounds("mobile-pairing-qr").is_some(),
-            "an unexpired pairing renders its QR"
-        );
-        assert!(cx.debug_bounds("mobile-copy-link").is_some());
-        assert!(cx.debug_bounds("mobile-pairing-expired").is_none());
-
-        app.update(cx, |app, _| {
-            app.mobile_pairing = Some(MobilePairing {
-                connection_url: "vela://connect?v=2&p=expired".into(),
-                expires_at: "2000-01-01T00:00:00.000Z".into(),
-                server_label: "Tys-MacBook-Pro.local".into(),
-            });
-        });
-        draw(cx);
-        assert!(
-            cx.debug_bounds("mobile-pairing-expired").is_some(),
-            "an expired code is replaced by the expiry notice"
-        );
-        assert!(cx.debug_bounds("mobile-pairing-qr").is_none());
-        assert!(cx.debug_bounds("mobile-copy-link").is_none());
-        runtime.block_on(engine.shutdown_and_wait());
-    }
-
-    #[gpui::test]
-    fn mobile_settings_render_the_companion_status(cx: &mut gpui::TestAppContext) {
-        use vela_engine::{MobileReason, MobileState, MobileStatus};
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
-        let settings = engine.settings();
-        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
-        let engine_for_app = engine.clone();
-        let (app, cx) = cx.add_window_view(move |_, cx| {
-            VelaApp::new(engine_for_app, settings, None, pending, cx)
-        });
-        cx.simulate_resize(size(px(1200.), px(800.)));
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
-                app.clone().into_any_element()
-            });
-        };
-        let status = |state, reason| MobileStatus {
-            state,
-            reason,
-            workspace_path: "/tmp/openchamber".into(),
-            port: 3011,
-        };
-        app.update(cx, |app, _| {
-            app.settings_open = true;
-            app.settings_section = SettingsSection::Mobile;
-            app.mobile_status = Some(status(
-                MobileState::SetupRequired,
-                Some(MobileReason::CompanionCheckoutMissing),
-            ));
-        });
-        draw(cx);
-        assert!(cx.debug_bounds("mobile-status").is_some());
-        assert!(cx.debug_bounds("mobile-status-copy").is_some());
-        assert!(
-            cx.debug_bounds("mobile-check-again").is_some(),
-            "a non-ready status offers a re-check"
-        );
-        assert!(
-            cx.debug_bounds("mobile-generate").is_some(),
-            "the pairing control stays visible"
-        );
-
-        app.update(cx, |app, _| {
-            app.mobile_status = Some(status(MobileState::Ready, None));
-        });
-        draw(cx);
-        assert!(
-            cx.debug_bounds("mobile-check-again").is_none(),
-            "a ready server hides the re-check action"
-        );
-
-        app.update(cx, |app, _| {
-            app.mobile_status = Some(status(
-                MobileState::Offline,
-                Some(MobileReason::ServerNotRunning),
-            ));
-        });
-        draw(cx);
-        assert!(cx.debug_bounds("mobile-check-again").is_some());
-        runtime.block_on(engine.shutdown_and_wait());
-    }
-
     #[gpui::test]
     fn about_settings_surface_the_release_check_and_its_status(
         cx: &mut gpui::TestAppContext,
@@ -25326,22 +24675,22 @@ mod tests {
         app.update(cx, |app, cx| {
             app.settings_open = true;
             app.settings_section = SettingsSection::Appearance;
-            app.set_shell(UiShell::Classic, cx);
+            app.set_shell(UiShell::Crisp, cx);
         });
         cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
             app.clone().into_any_element()
         });
-        assert_eq!(app.read_with(cx, |app, _| app.ui_shell), UiShell::Classic);
+        assert_eq!(app.read_with(cx, |app, _| app.ui_shell), UiShell::Crisp);
         runtime.block_on(async {
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while engine.settings().shell != "classic" {
+                while engine.settings().shell != "crisp" {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             })
             .await
             .expect("engine receives the settings handoff");
         });
-        assert_eq!(engine.settings().shell, "classic");
+        assert_eq!(engine.settings().shell, "crisp");
     }
 
     #[gpui::test]
@@ -25391,7 +24740,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn harnesses_settings_render_the_harness_cards_and_disabled_actions(
+    fn harnesses_settings_offer_only_supported_actions(
         cx: &mut gpui::TestAppContext,
     ) {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -25422,28 +24771,18 @@ mod tests {
         draw(cx);
         for selector in [
             "harness-opencode-header",
-            "harness-opencode-version",
             "harness-opencode-sync",
             "harness-opencode-update",
             "harness-deepseek-header",
-            "harness-deepseek-version",
             "harness-deepseek-use",
-            "harness-deepseek-sync",
-            "harness-deepseek-update",
         ] {
             assert!(
                 cx.debug_bounds(selector).is_some(),
                 "Settings > Harnesses must render {selector}"
             );
         }
-        assert!(
-            cx.debug_bounds("harness-deepseek-sync-reason").is_some(),
-            "the disabled DSH Sync control explains that the runtime is not connected"
-        );
-        assert!(
-            cx.debug_bounds("harness-deepseek-update-reason").is_some(),
-            "the disabled DSH Update control explains that DSH updates itself"
-        );
+        assert!(cx.debug_bounds("harness-deepseek-sync").is_none());
+        assert!(cx.debug_bounds("harness-deepseek-update").is_none());
         assert!(
             cx.debug_bounds("harness-deepseek-notice").is_none(),
             "the DSH warning only appears once DeepSeek is selected"
@@ -26002,7 +25341,6 @@ mod tests {
         for selector in [
             "harness-opencode-card",
             "harness-opencode-header",
-            "harness-opencode-version",
             "harness-opencode-sync",
             "harness-opencode-update",
             "runtime-sync",
@@ -28858,7 +28196,7 @@ mod tests {
             attachments: Vec::new(),
         };
         app.update(cx, |app, _| {
-            app.ui_shell = UiShell::Classic; // This test targets the Classic panel header.
+            app.ui_shell = UiShell::Default;
             app.active_id = Some("ses_timer".into());
             app.loading = false;
             app.workspace_closed = false;
@@ -29651,7 +28989,8 @@ mod tests {
             app.bootstrapped = true;
             app.loading = false;
             app.workspace_closed = false;
-            app.ui_shell = UiShell::Classic;
+            app.ui_shell = UiShell::Default;
+            app.changes_open = true;
             app.active_id = Some("ses_resize".into());
             app.panels
                 .open(crate::panels::PanelState::new("ses_resize", "Resize"))
@@ -29685,12 +29024,12 @@ mod tests {
         runtime.block_on(engine.shutdown_and_wait());
     }
 
-    /// Paired 1280x800 ground truth (archived Electron, Codex/Daybreak light):
-    /// rail 50, sidebar block 50..280 (229px pane + 1px right border at 279),
-    /// workspace 280..1280, Changes 280..945 (the reference gives the review a
+    /// Default layout at 1280x800 after opening a session.
+    /// Rail 50, sidebar block 50..276 (225px pane and 1px border),
+    /// workspace 276..1280, Changes 276..945 (the reference gives the review a
     /// 10px gutter before the 325px agent column at 955..1280).
     #[gpui::test]
-    fn default_shell_geometry_matches_reference_at_1280(cx: &mut gpui::TestAppContext) {
+    fn default_shell_keeps_startup_width_at_1280(cx: &mut gpui::TestAppContext) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -29751,19 +29090,19 @@ mod tests {
         near(f32::from(rail.size.width), 50., "rail width");
         let sidebar = cx.debug_bounds("sidebar-root").expect("sidebar");
         near(f32::from(sidebar.left()), 51., "sidebar content left");
-        near(f32::from(sidebar.size.width), 229., "sidebar pane width");
-        near(f32::from(sidebar.right()), 280., "sidebar block right");
-        // The reference's measured 279 is the pane's 1px right border, which
-        // sits inside the block at 50..280.
+        near(f32::from(sidebar.size.width), 225., "sidebar pane width");
+        near(f32::from(sidebar.right()), 276., "sidebar block right");
+        // The pane's 1px right border
+        // sits inside the block at 50..276.
         near(
             f32::from(sidebar.right() - px(1.)),
-            279.,
+            275.,
             "sidebar right border",
         );
         let changes = cx.debug_bounds("changes-page").expect("changes page");
-        near(f32::from(changes.left()), 280., "changes left");
+        near(f32::from(changes.left()), 276., "changes left");
         near(f32::from(changes.right()), 945., "changes right");
-        near(f32::from(changes.size.width), 665., "changes width");
+        near(f32::from(changes.size.width), 669., "changes width");
         let agent = cx
             .debug_bounds("agent-panel-root")
             .expect("agent panel");
@@ -29777,8 +29116,8 @@ mod tests {
         );
         assert_eq!(
             app.read_with(cx, |app, _| app.sidebar_width),
-            SIDEBAR_MIN_WIDTH,
-            "the first open panel shrinks the sidebar to Source's minimum"
+            SIDEBAR_DEFAULT_WIDTH,
+            "opening a session preserves the startup width"
         );
         let tool = cx.debug_bounds("rail-eae1").expect("changes rail tool");
         near(f32::from(tool.size.width), 36., "rail tool width");
@@ -29813,7 +29152,7 @@ mod tests {
             app.agent_panel_open = false;
             app.settings_open = false;
             app.agent_mode = false;
-            app.ui_shell = UiShell::Classic;
+            app.ui_shell = UiShell::Default;
             app.active_id = Some("ses_inset".into());
             app.sessions = Arc::new(vec![SessionSummary {
                 id: "ses_inset".into(),
@@ -31316,7 +30655,7 @@ mod tests {
             app.settings_open = false;
             app.agent_mode = false;
             app.agent_panel_open = false;
-            app.ui_shell = UiShell::Classic;
+            app.ui_shell = UiShell::Default;
             app.active_id = Some("ses_breadcrumb".into());
             app.document_scopes
                 .insert("ses_breadcrumb".into(), "ws_breadcrumb".into());
@@ -31625,6 +30964,428 @@ mod tests {
         app.rebuild_conversation_rows("ses_tan", cx);
     }
 
+    #[gpui::test]
+    fn crisp_empty_files_footer_and_session_width(cx: &mut gpui::TestAppContext) {
+        let _guard = AuroraThemeGuard;
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        app.update(cx, |app, cx| {
+            app.set_shell(UiShell::Crisp, cx);
+            assert_eq!(app.sidebar_width, SIDEBAR_DEFAULT_WIDTH);
+            app.sidebar_open = true;
+            app.sidebar_tab = SidebarTab::Files;
+            app.test_workspace_directory = Some(String::new());
+        });
+        draw_group_app(&app, cx);
+        let sidebar = cx.debug_bounds("sidebar-root").unwrap();
+        let gear = cx.debug_bounds("rail-settings").unwrap();
+        assert!(sidebar.bottom() - gear.bottom() <= px(12.), "{sidebar:?} {gear:?}");
+        app.update(cx, |app, _| {
+            app.sidebar_width = 312.;
+            app.panels.open(crate::panels::PanelState::new("session","Example")).unwrap();
+        });
+        draw_group_app(&app, cx);
+        assert_eq!(app.read_with(cx, |app,_| app.sidebar_width), 312.);
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    fn crisp_drag(
+        app: &gpui::Entity<VelaApp>, cx: &mut gpui::VisualTestContext,
+        from: &'static str, to: &'static str,
+    ) {
+        draw_group_app(app, cx);
+        draw_group_app(app, cx);
+        let start = cx.debug_bounds(from).unwrap_or_else(|| panic!("missing {from}")).center();
+        let end = cx.debug_bounds(to).unwrap_or_else(|| panic!("missing {to}")).center();
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: start, button: MouseButton::Left, ..Default::default()
+        });
+        for position in [start + point(px(6.), px(6.)), end] {
+            draw_group_app(app, cx);
+            cx.simulate_event(gpui::MouseMoveEvent {
+                position, pressed_button: Some(MouseButton::Left), ..Default::default()
+            });
+        }
+        draw_group_app(app, cx);
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: end, button: MouseButton::Left, ..Default::default()
+        });
+        draw_group_app(app, cx);
+    }
+
+    #[gpui::test]
+    fn crisp_drag_reassigns_the_pane_without_losing_a_buffer(cx: &mut gpui::TestAppContext) {
+        let _guard = AuroraThemeGuard;
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let first = seed_group_document(&app, cx, 1, "index.html", "<main/>");
+        let second = seed_group_document(&app, cx, 2, "styles.css", "main{}");
+        app.update(cx, |app, cx| {
+            app.set_shell(UiShell::Crisp, cx);
+            app.editor_group_layout_mut("workspace").push(Some(first.clone()));
+        });
+        crisp_drag(&app, cx, "crisp-tab-0", "editor-group-0");
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.editor_group_document(0, "workspace"), Some(first.clone()));
+            assert_eq!(app.editor_group_document(1, "workspace"), Some(second.clone()));
+        });
+        crisp_drag(&app, cx, "crisp-tab-0", "editor-group-1");
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.editor_group_document(0, "workspace"), Some(second));
+            assert_eq!(app.editor_group_document(1, "workspace"), Some(first));
+            assert_eq!(app.crisp_tab_counts(), (2, 0));
+        });
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn crisp_terminal_drop_preserves_the_shell(cx: &mut gpui::TestAppContext) {
+        let _guard = AuroraThemeGuard;
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let first = seed_group_document(&app, cx, 1, "index.html", "<main/>");
+        let second = seed_group_document(&app, cx, 2, "styles.css", "main{}");
+        app.update(cx, |app, cx| {
+            app.set_shell(UiShell::Crisp, cx);
+            app.tray.show();
+            app.synchronize_terminal_workspace(cx);
+            app.terminals.insert(TerminalView::new("shell".into(), 70, 10, cx));
+        });
+        cx.simulate_resize(size(px(620.), px(725.)));
+        app.update(cx, |_, cx| cx.notify());
+        let editor = cx.debug_bounds("workspace-editor-column").unwrap();
+        let terminal = cx.debug_bounds("workspace-terminal").unwrap();
+        let agent = cx.debug_bounds("agent-panel-root").unwrap();
+        assert!(editor.size.width >= px(280.) && agent.top() >= terminal.bottom() - px(1.),
+            "editor {editor:?}, terminal {terminal:?}, agent {agent:?}");
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        crisp_drag(&app, cx, "crisp-tab-0", "terminal-grid");
+        app.read_with(cx, |app, _| {
+            assert!(!app.tray.open);
+            assert_eq!(app.terminals.active().unwrap().id, "shell");
+            assert_eq!(app.editor_group_document(0, "workspace"), Some(second));
+            assert_eq!(app.editor_group_document(1, "workspace"), Some(first));
+        });
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn crisp_project_drag_keeps_folders_closed_and_inbox_errors_out_of_files(cx: &mut gpui::TestAppContext) {
+        let _guard = AuroraThemeGuard;
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        app.update(cx, |app, cx| {
+            app.settings.workspaces = ["one", "two", "three"].map(|name|
+                vela_engine::migration::WorkspaceBookmark {
+                    directory: format!("/{name}"), name: name.into(),
+                }).into();
+            app.set_shell(UiShell::Crisp, cx);
+            app.sidebar_open = true;
+            app.sidebar_tab = SidebarTab::Sessions;
+            app.on_update(EngineUpdate::Inbox {
+                session_id: "session".into(), items: Default::default(), error: Some("offline".into()),
+            }, cx);
+            assert!(app.file_error.is_none());
+        });
+        crisp_drag(&app, cx, "workspace-0", "workspace-2");
+        app.update(cx, |app, cx| {
+            app.session_context_menu = Some(("ses_copy".into(), point(px(100.), px(200.))));
+            cx.notify();
+        });
+        draw_group_app(&app, cx);
+        let item = cx.debug_bounds("session-menu-copy-id").unwrap();
+        cx.simulate_click(item.center(), gpui::Modifiers::default());
+        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("ses_copy"));
+        app.read_with(cx, |app, _| {
+            assert!(app.expanded_session_projects.is_empty());
+            assert_eq!(app.settings.workspaces.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+                ["two", "three", "one"]);
+        });
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn crisp_files_and_pages_remember_selections(cx: &mut gpui::TestAppContext) {
+        let _guard = AuroraThemeGuard;
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        app.update(cx, |app,cx| app.set_shell(UiShell::Crisp,cx));
+        let first = seed_group_document(&app,cx,1,"index.html","<main/>");
+        let second = seed_group_document(&app,cx,2,"styles.css","main{}");
+        let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            draw_group_app(&app,cx);
+            draw_group_app(&app,cx);
+            let bounds = cx.debug_bounds(id).unwrap_or_else(|| panic!("missing {id}"));
+            cx.simulate_click(bounds.center(),gpui::Modifiers::default());
+        };
+        click(cx,"crisp-tab-0");
+        assert!(cx.debug_bounds("crisp-pages").is_none());
+        click(cx,"rail-eb01");
+        click(cx,"rail-eb01");
+        click(cx,"crisp-tab-0");
+        cx.simulate_keystrokes("ctrl-=");
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.browser_tabs[0].zoom, 1.1);
+            assert_eq!(app.browser_tabs[1].zoom, 1.);
+        });
+        cx.simulate_keystrokes("ctrl-0");
+        assert_eq!(app.read_with(cx, |app, _| app.browser_tabs[0].zoom), 1.);
+        click(cx,"crisp-files");
+        app.read_with(cx, |app,_| {
+            assert!(!app.browser_open);
+            assert_eq!(app.active_document_key(),Some(first.clone()));
+            assert_eq!(app.crisp_tab_counts(),(2,2));
+        });
+        click(cx,"crisp-tab-1");
+        click(cx,"crisp-pages");
+        app.read_with(cx, |app,_| {
+            assert!(app.browser_open);
+            assert_eq!(app.browser_active,0);
+        });
+        click(cx,"crisp-tab-close-1");
+        click(cx,"crisp-files");
+        click(cx,"crisp-tab-close-0");
+        app.read_with(cx, |app,_| {
+            assert_eq!(app.active_document_key(),Some(second));
+            assert_eq!(app.crisp_tab_counts(),(1,1));
+        });
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn crisp_breadcrumb_can_close_the_first_split(cx: &mut gpui::TestAppContext) {
+        let _guard = AuroraThemeGuard;
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let key = seed_group_document(&app, cx, 1, "index.html", "<html>");
+        app.update(cx, |app, cx| app.set_shell(UiShell::Crisp, cx));
+        draw_group_app(&app,cx);
+        draw_group_app(&app,cx);
+        let split = cx.debug_bounds("editor-group-split").unwrap();
+        cx.simulate_click(split.center(), gpui::Modifiers::default());
+        draw_group_app(&app,cx);
+        assert!(cx.debug_bounds("breadcrumb-close-1").is_some());
+        let rule = cx.debug_bounds("crisp-column-rule").unwrap();
+        let header = cx.debug_bounds("editor-group-header-1").unwrap();
+        assert!(rule.top() >= header.bottom() - px(1.), "{rule:?}, {header:?}");
+        let close = cx.debug_bounds("breadcrumb-close-0").unwrap();
+        cx.simulate_click(close.center(), gpui::Modifiers::default());
+        draw_group_app(&app,cx);
+        app.read_with(cx, |app, _| {
+            assert!(app.editor_group_layout("workspace").is_empty());
+            assert_eq!(app.editor_group_document(0,"workspace"), Some(key));
+        });
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn crisp_keeps_the_header_and_composer_in_the_workspace(cx: &mut gpui::TestAppContext) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (app, cx, engine) = tangent_test_app(cx, &runtime);
+        app.update(cx, |app, cx| {
+            seed_tangent_conversation(app, cx);
+            app.connection = ConnectionState::Ready;
+            app.runtime_capabilities = RuntimeCapabilities::opencode(true);
+            app.selected_model = Some(combined_picker_model("local","long","DeepSeek V4.1 Extended Model",None,vec!["high".into()]));
+            app.sidebar_open = true;
+            app.agent_panel_open = true;
+            app.set_shell(UiShell::Crisp, cx);
+            assert_eq!(shell_for_preference(&app.settings.shell), UiShell::Crisp);
+            assert!(Theme::default().is_crisp());
+        });
+        let draw = |cx: &mut gpui::VisualTestContext, width| {
+            let viewport = size(px(width), px(725.));
+            cx.simulate_resize(viewport);
+            cx.draw(point(px(0.), px(0.)), viewport, |_, _| app.clone().into_any_element());
+        };
+        for width in [1040., 1440., 680., 480., 320.] {
+            draw(cx, width);
+            let header = cx.debug_bounds("crisp-header").unwrap();
+            let send = cx.debug_bounds("composer-send").unwrap();
+            assert_eq!(header.origin.x, px(if width < 566. { 0. } else { 226. }));
+            assert_eq!(header.size.height, px(if width < 651. { 72. } else { 40. }));
+            let model = cx.debug_bounds("model-picker").unwrap();
+            let effort = cx.debug_bounds("effort-picker").unwrap();
+            assert!(model.right() <= effort.left() && effort.right() <= send.left(), "{width}: {model:?} {effort:?} {send:?}");
+            let first = cx.debug_bounds("conversation-row:ses_tan:user:u1").unwrap();
+            assert!(first.top() >= header.bottom(), "{first:?} {header:?}");
+            assert!(send.right() <= px(width) && send.left() > header.left(), "{width}: {send:?}");
+            assert!(cx.debug_bounds("new-session").is_some());
+        }
+        draw(cx, 1040.);
+        cx.simulate_keystrokes("escape");
+        draw(cx, 1040.);
+        app.update(cx, |app,cx| {
+            app.composer_input.update(cx, |input,cx| input.set_text("test line\n".repeat(15),cx));
+        });
+        draw(cx,1040.);
+        let field = cx.debug_bounds("composer-field").unwrap();
+        assert!(field.size.height > px(120.) && field.size.height <= px(182.), "{field:?}");
+        let title = cx.debug_bounds("crisp-conversation").unwrap();
+        cx.simulate_click(title.center(), gpui::Modifiers::default());
+        draw(cx, 1040.);
+        assert!(cx.debug_bounds("session-context-menu").is_some());
+        cx.simulate_keystrokes("escape");
+        app.update(cx, |app,cx| {
+            app.set_shell(UiShell::Default,cx);
+            assert_eq!(app.sidebar_width, SIDEBAR_DEFAULT_WIDTH);
+            assert!(!Theme::default().is_crisp());
+        });
+        draw(cx, 1040.);
+        assert!(cx.debug_bounds("crisp-header").is_none());
+        engine.shutdown();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "opt-in synthetic Metal preview, requires VELA_CRISP_PREVIEW"]
+    fn crisp_metal_preview() {
+        let _guard = AuroraThemeGuard;
+        let output = std::path::PathBuf::from(std::env::var_os("VELA_CRISP_PREVIEW").unwrap());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
+        let mut settings = engine.settings();
+        settings.shell = "crisp".into();
+        settings.appearance = "midnight".into();
+        settings.workspaces = vec![vela_engine::migration::WorkspaceBookmark {
+            directory: "/workspace".into(), name: "vela".into(),
+        }];
+        theme::set_shell(theme_shell(UiShell::Crisp));
+        theme::set_appearance("midnight");
+        let mut headless = gpui::HeadlessAppContext::with_platform(
+            gpui_platform::current_platform(true).text_system(),
+            Arc::new(IconAssets), gpui_platform::current_headless_renderer,
+        );
+        headless.text_system().add_fonts(bundled_fonts()).unwrap();
+        // Render the same shell without polling a live connection each frame.
+        struct Preview(gpui::Entity<VelaApp>);
+        impl gpui::Render for Preview {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.0.update(cx, |app,cx| div().size_full().relative().flex().flex_col()
+                    .font(theme::ui_font()).text_color(Theme::default().text)
+                    .child(if app.settings_open {
+                        div().flex().size_full().child(app.render_settings_nav(window, cx))
+                            .child(app.render_settings(window, cx)).into_any_element()
+                    } else { app.render_crisp_shell(window,cx) })
+                    .child(app.render_picker(cx))
+                    .child(app.render_session_context_menu(window,cx)))
+            }
+        }
+        let width = std::env::var("VELA_CRISP_WIDTH").ok()
+            .and_then(|value| value.parse::<f32>().ok()).unwrap_or(1040.);
+        let handle = headless.open_window(size(px(width), px(725.)), |_, cx| {
+            theme::initialize_source_font(cx);
+            let app = cx.new(|cx| {
+                let mut app = VelaApp::new(engine.clone(), settings, None, Default::default(), cx);
+                seed_tangent_conversation(&mut app, cx);
+                app.connection = ConnectionState::Ready;
+                app.sidebar_open = width >= 566.;
+                app.runtime_capabilities = RuntimeCapabilities::opencode(true);
+                app.agents = ["Plan", "Build"].into_iter().map(|name| AgentInfo {
+                    id: name.to_lowercase(), name: name.to_owned(),
+                }).collect();
+                app.models = ["DeepSeek V4.1 Extended", "DeepSeek V4", "DeepSeek V3.2", "DeepSeek R1"]
+                    .into_iter().map(|name| combined_picker_model("deepseek",name,name,None,vec!["high".into()])).collect();
+                app.selected_model = app.models.first().cloned();
+                if let Ok(view) = std::env::var("VELA_CRISP_VIEW") {
+                    match view.as_str() {
+                        "files" => { install_explorer_fixture(&mut app); app.sidebar_tab = SidebarTab::Files; }
+                        "empty" => {
+                            app.test_workspace_directory = Some(String::new());
+                            app.sidebar_tab = SidebarTab::Files;
+                        }
+                        "changes" | "focused" => {
+                            use vela_engine::observation::{Baseline, ObservedFile};
+                            app.changes_open = true;
+                            app.sidebar_open = false;
+                            app.test_workspace_directory = Some("/workspace".into());
+                            app.document_scopes.insert("ses_tan".into(), "/workspace".into());
+                            let files = [
+                                ("index.html", "<main>\n  <h1>Home</h1>\n</main>\n", "<main>\n  <h1>Welcome</h1>\n</main>\n"),
+                                ("src/styles.css", ".container {\n  display: grid;\n  gap: 8px;\n}\n", ".container {\n  display: grid;\n  gap: 16px;\n  padding: 24px;\n}\n"),
+                                ("src/view.js", "export function view() {\n  return false;\n}\n", "export function view() {\n  return true;\n}\n"),
+                            ].map(|(rel, before, after)| ObservedFile {
+                                rel: rel.into(), baseline: Baseline::Known { content: before.into(), existed: true },
+                                content: Some(after.into()), deleted: false, moved_from: None, write_id: None,
+                            });
+                            let review = cx.new(|cx| crate::changes_view::ChangesView::new("/workspace".into(), &files, cx));
+                            if view == "focused" {
+                                review.update(cx, |view, cx| view.reveal("src/styles.css".into(), cx));
+                            }
+                            app.change_reviews.insert(app.document_workspace(), review);
+                        }
+                        "split" | "terminal" | "pages" => {
+                            app.browser_tabs = ["Local preview", "Web docs"].into_iter()
+                                .map(|name| BrowserTab { title: name.to_owned(), ..Default::default() }).collect();
+                            app.browser_open = view == "pages";
+                            if view == "terminal" {
+                                app.tray.show();
+                                let mut term = TerminalView::new("shell".into(), if width < 900. { 23 } else { 70 }, 10, cx);
+                                term.name = Some("zsh".into());
+                                term.emulator.feed(b"\x1b[36m~/workspace\x1b[0m  % cargo check\r\n    \x1b[32mChecking\x1b[0m workspace v0.1.0\r\n    \x1b[32mFinished\x1b[0m dev profile in 0.48s\r\n\x1b[36m~/workspace\x1b[0m  % ");
+                                app.terminals.insert(term);
+                            }
+                            install_explorer_fixture(&mut app);
+                            app.sidebar_tab = SidebarTab::Files;
+                            app.document_scopes.insert("ses_tan".into(), "/workspace".into());
+                            for (request, rel, text) in [
+                                (1, "src/index.html", "<main>\n  <h1>Workspace</h1>\n</main>"),
+                                (2, "src/styles.css", "main {\n  display: grid;\n  gap: 12px;\n}"),
+                            ] {
+                                let key = DocumentKey::in_workspace("/workspace".into(), "/workspace".into(), rel.into());
+                                app.documents.borrow_mut().open(request, key.clone(), true);
+                                app.documents.borrow_mut().finish_load(request, rel, Some(text.into()));
+                                if request == 1 {
+                                    app.set_editor_group_main("/workspace", Some(key));
+                                } else if view == "split" {
+                                    app.editor_group_layout_mut("/workspace").push(Some(key));
+                                }
+                            }
+                        }
+                        "picker" => app.toggle_root_picker(PickerKind::Model,cx),
+                        _ => {
+                            app.settings_open = true;
+                            app.settings_section = match view.as_str() {
+                                "harnesses" => SettingsSection::Harnesses,
+                                "model" => SettingsSection::Model,
+                                "providers" => SettingsSection::Providers,
+                                "servers" => SettingsSection::Servers,
+                                "about" => SettingsSection::About,
+                                _ => SettingsSection::Appearance,
+                            };
+                        }
+                    }
+                }
+                if std::env::var_os("VELA_CRISP_LONG").is_some() {
+                    app.composer = (1..=12).map(|line| format!("Line {line} of a multiline prompt."))
+                        .collect::<Vec<_>>().join("\n");
+                    app.composer_input.update(cx, |input, cx| input.set_text(app.composer.clone(), cx));
+                }
+                if std::env::var_os("VELA_CRISP_MENU").is_some() {
+                    app.session_context_menu = Some(("ses_tan".into(),point(px(294.),px(35.))));
+                }
+                app.agent_panel_open = true;
+                app.sessions = Arc::new(["Improve agent panel layout", "Review typography", "Diagnose renderer exit", "Improve smooth scrolling", "Plan the new interface", "Update workspace settings", "Explore design ideas"]
+                    .iter().enumerate().map(|(i, name)| vela_core::session::SessionSummary {
+                        id: if i == 0 { "ses_tan".into() } else { format!("demo_{i}") },
+                        title: name.to_string(), directory: if i > 5 { "/other".into() } else { "/workspace".into() }, updated_at: 20-i as i64,
+                        parent_id: None, agent: None, runtime: vela_core::runtime::RuntimeId::OpenCode,
+                    }).collect());
+                app.refresh_session_filter();
+                app.blocks = Arc::new(vec![
+                    tangent_test_block("u1","u1",BlockKind::User,"Please check the session history and make sure the latest messages stay visible when I return to the conversation.",false),
+                    tangent_test_block("a1","m1",BlockKind::Assistant,"The latest prompt and response now stay together. Opening a tangent shows an empty sheet, and closing it leaves the conversation intact.",false),
+                    tangent_test_block("u2","u2",BlockKind::User,"Does that also work after a restart?",false),
+                    tangent_test_block("a2","m2",BlockKind::Assistant,"The engine now checks the runtime’s message history before a revert. It matches the side prompts in order and targets the first side prompt. If it can’t verify ownership, it leaves history intact.",false),
+                ]);
+                app.rebuild_conversation_rows("ses_tan",cx);
+                app
+            });
+            cx.new(|_| Preview(app))
+        }).unwrap();
+        for _ in 0..3 {
+            headless.update_window(handle.into(), |_,window,cx| window.draw(cx).clear()).unwrap();
+            headless.run_until_parked();
+        }
+        headless.capture_screenshot(handle.into()).unwrap().save(output).unwrap();
+        engine.shutdown();
+    }
+
     fn seed_open_tangent(app: &mut VelaApp, cx: &mut Context<VelaApp>) {
         seed_tangent_conversation(app, cx);
         app.blocks = Arc::new(vec![
@@ -31638,6 +31399,7 @@ mod tests {
             vela_engine::TangentBoundary {
                 session_id: "ses_tan".into(),
                 boundary_message_id: "m1".into(),
+                prompt_hashes: vec!["test".into()],
                 started_at: 1,
                 files: false,
             },
@@ -31695,7 +31457,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn tangent_branch_uses_the_last_completed_assistant_boundary(
+    fn empty_tangent_preserves_every_main_message_and_sends_no_commands(
         cx: &mut gpui::TestAppContext,
     ) {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -31710,18 +31472,10 @@ mod tests {
         };
         app.update(cx, |app, cx| {
             seed_tangent_conversation(app, cx);
-            app.blocks = Arc::new(vec![
-                tangent_test_block("u1", "u1", BlockKind::User, "First prompt", false),
-                tangent_test_block("a1", "m1", BlockKind::Assistant, "First answer", false),
-                tangent_test_block("u2", "u2", BlockKind::User, "Second prompt", false),
-                tangent_test_block("a2", "m2", BlockKind::Assistant, "Second answer", false),
-                tangent_test_block("u3", "u3", BlockKind::User, "Detour from here", false),
-            ]);
-            app.rebuild_conversation_rows("ses_tan", cx);
         });
         draw(cx);
         let actions = cx
-            .debug_bounds("message-actions:ses_tan:u3")
+            .debug_bounds("message-actions:ses_tan:u2")
             .expect("user message actions");
         cx.simulate_click(actions.center(), gpui::Modifiers::default());
         draw(cx);
@@ -31731,13 +31485,30 @@ mod tests {
         cx.simulate_click(tangent.center(), gpui::Modifiers::default());
         draw(cx);
         app.read_with(cx, |app, _| {
-            assert_eq!(
-                app.tangent_begin_requests.values().next(),
-                Some(&("ses_tan".to_owned(), "m2".to_owned())),
-                "the boundary is the last completed assistant message"
-            );
             assert!(app.tangent_open);
+            assert!(app.tangent_begin_requests.is_empty());
+            assert!(app.tangent_rows.is_empty());
+            assert_eq!(app.blocks.len(), 4);
         });
+        let back = cx.debug_bounds("tangent-back").unwrap();
+        cx.simulate_click(back.center(), gpui::Modifiers::default());
+        draw(cx);
+        app.read_with(cx, |app, _| {
+            assert!(!app.tangent_open);
+            assert!(app.tangent_end_calls.is_empty());
+            assert!(app.transcript_rows.iter().any(|row| row.id == "user:u2"));
+            assert!(app.transcript_rows.iter().any(|row| row.id == "text:a2"));
+        });
+        cx.update(|window, cx| app.update(cx, |app, cx| {
+            app.begin_tangent_at("ses_tan", "m1", window, cx);
+            app.end_tangent("ses_tan", window, cx);
+            assert!(app.tangent_end_calls.is_empty());
+            assert_eq!(app.blocks.len(), 4);
+            app.begin_tangent_at("ses_tan", "m1", window, cx);
+            app.tangent_composer = "A new question".into();
+            app.send_tangent(window, cx);
+            assert_eq!(app.active_tangent_boundary_id("ses_tan").as_deref(), Some("m2"));
+        }));
         runtime.block_on(engine.shutdown_and_wait());
     }
 
@@ -31868,6 +31639,7 @@ mod tests {
                 vela_engine::TangentBoundary {
                     session_id: "ses_tan".into(),
                     boundary_message_id: "m1".into(),
+                    prompt_hashes: vec!["test".into()],
                     started_at: 1,
                     files: false,
                 },
@@ -32157,7 +31929,7 @@ mod tests {
         let codex_sidebar = cx.debug_bounds("sidebar-root").expect("Codex sidebar");
         assert_near(f32::from(codex_titlebar.size.height), 44.0, "Codex titlebar");
         assert_near(f32::from(codex_rail.size.width), 50.0, "Codex rail");
-        assert_near(f32::from(codex_sidebar.size.width), 233.0, "Codex sidebar");
+        assert_near(f32::from(codex_sidebar.size.width), 225.0, "Codex sidebar");
         assert!(cx.debug_bounds("aurora-panel").is_none());
 
         // Switching interface does not touch the color theme.
@@ -32256,6 +32028,11 @@ mod tests {
         let aurora_selector: &'static str = "theme-15";
         assert!(cx.debug_bounds(aurora_selector).is_none());
 
+        let crisp = cx.debug_bounds("shell-crisp").expect("fourth interface");
+        cx.simulate_click(crisp.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(app.read_with(cx, |app, _| app.ui_shell), UiShell::Crisp);
+        assert_eq!(app.read_with(cx, |app, _| app.settings.appearance.clone()), "daybreak");
         let aurora = cx.debug_bounds("shell-aurora").expect("aurora interface");
         cx.simulate_click(aurora.center(), gpui::Modifiers::default());
         draw(cx);
@@ -32901,7 +32678,12 @@ mod tests {
         draw(cx);
         assert_eq!(app.read_with(cx, |app, _| app.ui_shell), UiShell::Aurora);
 
+        // The selector can be outside the viewport after visiting the last
+        // palette. Scroll back before dispatching real pointer events.
+        handle.set_offset(point(px(0.), px(0.)));
+        draw(cx);
         let default = cx.debug_bounds("shell-default").expect("default interface");
+        assert!(scroll_bounds.contains(&default.center()), "{default:?} / {scroll_bounds:?}");
         cx.simulate_click(default.center(), gpui::Modifiers::default());
         draw(cx);
         assert_eq!(app.read_with(cx, |app, _| app.ui_shell), UiShell::Default);
@@ -33313,6 +33095,309 @@ mod tests {
         assert_eq!(
             first_entity, second_entity,
             "changing the active prompt must not rebuild the cached rail entity"
+        );
+        runtime.block_on(
+            app.read_with(cx, |app, _| app.engine.clone())
+                .shutdown_and_wait(),
+        );
+    }
+
+    /// Seed alternating prompt/answer turns in the aurora shell so the prompt
+    /// rail has a known ladder to render.
+    fn seed_prompt_rail_transcript(app: &mut VelaApp, session: &str, turns: usize) {
+        enter_aurora(app);
+        app.active_id = Some(session.into());
+        app.panels
+            .open(crate::panels::PanelState::new(session, "Rail"))
+            .unwrap();
+        app.panels.activate(session);
+        app.test_workspace_directory = Some("/workspace".into());
+        let mut blocks = Vec::new();
+        for index in 0..turns {
+            blocks.push(aurora_block(
+                &format!("rail-user-{session}-{index}"),
+                BlockKind::User,
+                &format!("Prompt number {index}"),
+            ));
+            blocks.push(aurora_block(
+                &format!("rail-answer-{session}-{index}"),
+                BlockKind::Assistant,
+                &format!("Answer number {index}"),
+            ));
+        }
+        app.blocks = Arc::new(blocks);
+        let rows = transcript_view::project(&app.blocks, false, session, &app.transcript_ui);
+        app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
+        app.transcript_rows = Arc::new(rows);
+        app.revision = 91;
+        app.loading = false;
+    }
+
+    #[gpui::test]
+    fn prompt_rail_hover_preview_shows_turn_heading_and_excerpts(cx: &mut gpui::TestAppContext) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        app.update(cx, |app, _| {
+            seed_prompt_rail_transcript(app, "ses_rail_preview", 3)
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |app, _| app.connection = ConnectionState::Ready);
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        cx.run_until_parked();
+        draw(cx);
+        assert!(
+            cx.debug_bounds("prompt-rail-preview").is_none(),
+            "no preview before the pointer reaches a tick"
+        );
+
+        let tick = cx.debug_bounds("prompt-tick-0").expect("first tick");
+        cx.simulate_mouse_move(tick.center(), None, gpui::Modifiers::default());
+        draw(cx);
+        let preview = cx
+            .debug_bounds("prompt-rail-preview")
+            .expect("hovering a tick opens its preview");
+        let conversation = cx.debug_bounds("aurora-conversation").expect("conversation");
+        assert!(
+            preview.left() >= conversation.left() && preview.right() <= conversation.right(),
+            "the preview stays inside the conversation: {preview:?} / {conversation:?}"
+        );
+        assert!(
+            preview.right() <= tick.left(),
+            "the preview sits inward, left of the right-edge rail: {preview:?} / {tick:?}"
+        );
+        assert!(cx.debug_bounds("prompt-preview-title").is_some());
+        let (index, title, prompt, response) = app
+            .read_with(cx, |app, cx| app.transcript_ui.prompt_rail_preview(cx))
+            .expect("preview state");
+        assert_eq!(index, 0);
+        assert_eq!(title, "Turn 1");
+        assert_eq!(prompt, "Prompt number 0");
+        assert_eq!(response, "Answer number 0");
+
+        let second = cx.debug_bounds("prompt-tick-1").expect("second tick");
+        cx.simulate_mouse_move(second.center(), None, gpui::Modifiers::default());
+        draw(cx);
+        let (index, title, prompt, response) = app
+            .read_with(cx, |app, cx| app.transcript_ui.prompt_rail_preview(cx))
+            .expect("second tick preview");
+        assert_eq!(index, 1);
+        assert_eq!(title, "Turn 2");
+        assert_eq!(prompt, "Prompt number 1");
+        assert_eq!(response, "Answer number 1");
+
+        cx.simulate_mouse_move(point(px(20.), px(20.)), None, gpui::Modifiers::default());
+        draw(cx);
+        assert!(
+            cx.debug_bounds("prompt-rail-preview").is_none(),
+            "leaving the tick closes the preview"
+        );
+        assert!(
+            app.read_with(cx, |app, cx| app.transcript_ui.prompt_rail_preview(cx))
+                .is_none()
+        );
+        runtime.block_on(
+            app.read_with(cx, |app, _| app.engine.clone())
+                .shutdown_and_wait(),
+        );
+    }
+
+    #[gpui::test]
+    fn prompt_rail_wheel_scrolls_the_ladder_without_moving_the_transcript(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        app.update(cx, |app, _| {
+            seed_prompt_rail_transcript(app, "ses_rail_scroll", 60)
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |app, _| app.connection = ConnectionState::Ready);
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        cx.run_until_parked();
+        draw(cx);
+        assert!(app.read_with(cx, |app, _| app.transcript_ui.prompt_rail_scrollable()));
+
+        let scroller = cx.debug_bounds("prompt-rail-scroll").expect("rail scroller");
+        let first_before = cx.debug_bounds("prompt-tick-0").expect("first tick");
+        let transcript_before = app.read_with(cx, |app, _| {
+            (
+                app.transcript_list.logical_scroll_top().item_ix,
+                f32::from(app.transcript_list.logical_scroll_top().offset_in_item),
+            )
+        });
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: scroller.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-120.))),
+            ..Default::default()
+        });
+        draw(cx);
+        let offset = app.read_with(cx, |app, _| app.transcript_ui.prompt_rail_scroll_offset());
+        assert!(offset < -100., "the rail scrolled on its own wheel: {offset}");
+        assert_eq!(
+            app.read_with(cx, |app, _| {
+                (
+                    app.transcript_list.logical_scroll_top().item_ix,
+                    f32::from(app.transcript_list.logical_scroll_top().offset_in_item),
+                )
+            }),
+            transcript_before,
+            "wheel over the rail must not scroll the transcript"
+        );
+        let first_after = cx.debug_bounds("prompt-tick-0").expect("first tick");
+        assert!(
+            first_after.top() < first_before.top() - px(50.),
+            "the ticks moved up with the rail wheel: {first_before:?} -> {first_after:?}"
+        );
+        let second_after = cx.debug_bounds("prompt-tick-1").expect("second tick");
+        assert!(
+            ((second_after.top() - first_after.top()) - px(10.)).abs() <= px(0.5),
+            "the ladder keeps its fixed 10px pitch"
+        );
+
+        let mut visible = None;
+        for index in 0..60 {
+            let selector: &'static str =
+                Box::leak(format!("prompt-tick-{index}").into_boxed_str());
+            if let Some(bounds) = cx.debug_bounds(selector)
+                && bounds.top() >= scroller.top() + px(20.)
+                && bounds.bottom() <= scroller.bottom() - px(20.)
+            {
+                visible = Some((index, bounds));
+                break;
+            }
+        }
+        let (index, bounds) = visible.expect("a tick is visible inside the scrolled rail");
+        let prompt_rows = app.update(cx, |app, _| {
+            let rows = app.transcript_rows.clone();
+            app.transcript_ui.prompt_positions(&rows).to_vec()
+        });
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        draw(cx);
+        cx.run_until_parked();
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.transcript_list.logical_scroll_top().item_ix),
+            prompt_rows[index],
+            "clicking a scrolled rail tick still jumps to its prompt"
+        );
+        assert_eq!(
+            app.read_with(cx, |app, _| app.transcript_ui.prompt_rail_active()),
+            Some(index)
+        );
+        runtime.block_on(
+            app.read_with(cx, |app, _| app.engine.clone())
+                .shutdown_and_wait(),
+        );
+    }
+
+    #[gpui::test]
+    fn prompt_rail_follows_the_active_tick_unless_the_pointer_is_in_the_rail(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        app.update(cx, |app, _| {
+            seed_prompt_rail_transcript(app, "ses_rail_follow", 60)
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |app, _| app.connection = ConnectionState::Ready);
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        cx.run_until_parked();
+        draw(cx);
+        let prompt_rows = app.update(cx, |app, _| {
+            let rows = app.transcript_rows.clone();
+            app.transcript_ui.prompt_positions(&rows).to_vec()
+        });
+        assert_eq!(
+            app.read_with(cx, |app, _| app.transcript_ui.prompt_rail_active()),
+            Some(0)
+        );
+
+        let scroll_transcript_to = |cx: &mut gpui::VisualTestContext, index: usize| {
+            app.update(cx, |app, _| {
+                app.transcript_list.scroll_to(ListOffset {
+                    item_ix: prompt_rows[index],
+                    offset_in_item: px(0.),
+                });
+            });
+            draw(cx);
+            cx.run_until_parked();
+            draw(cx);
+        };
+
+        let active_after_scroll = |cx: &mut gpui::VisualTestContext| {
+            let top = app.read_with(cx, |app, _| app.transcript_list.logical_scroll_top().item_ix);
+            let expected = prompt_rows.iter().rposition(|row| *row <= top).unwrap_or(0);
+            assert_eq!(
+                app.read_with(cx, |app, _| app.transcript_ui.prompt_rail_active()),
+                Some(expected),
+                "the active tick follows the transcript's prompt"
+            );
+            expected
+        };
+        scroll_transcript_to(cx, 55);
+        let active = active_after_scroll(cx);
+        assert!(active >= 50, "the transcript landed on a late prompt: {active}");
+        let followed = app.read_with(cx, |app, _| app.transcript_ui.prompt_rail_scroll_offset());
+        assert!(followed < -100., "active follow centered the tick: {followed}");
+        let scroller = cx.debug_bounds("prompt-rail-scroll").expect("rail scroller");
+        let active_selector: &'static str =
+            Box::leak(format!("prompt-tick-{active}").into_boxed_str());
+        let active_tick = cx.debug_bounds(active_selector).expect("active tick");
+        assert!(
+            active_tick.top() >= scroller.top() && active_tick.bottom() <= scroller.bottom(),
+            "the followed active tick is inside the rail viewport: {active_tick:?} / {scroller:?}"
+        );
+
+        // A pointer working the rail must not have active follow move marks
+        // under it.
+        cx.simulate_mouse_move(active_tick.center(), None, gpui::Modifiers::default());
+        draw(cx);
+        scroll_transcript_to(cx, 5);
+        let frozen = active_after_scroll(cx);
+        assert_ne!(frozen, active, "the transcript moved to a different prompt");
+        assert_eq!(
+            app.read_with(cx, |app, _| app.transcript_ui.prompt_rail_scroll_offset()),
+            followed,
+            "active follow is skipped while the pointer is in the rail"
+        );
+
+        cx.simulate_mouse_move(point(px(20.), px(20.)), None, gpui::Modifiers::default());
+        draw(cx);
+        scroll_transcript_to(cx, 10);
+        let after_leave = active_after_scroll(cx);
+        assert_ne!(after_leave, frozen);
+        let offset = app.read_with(cx, |app, _| app.transcript_ui.prompt_rail_scroll_offset());
+        assert!(
+            offset > followed + 50.,
+            "after the pointer leaves, active follow scrolls again: {followed} -> {offset}"
         );
         runtime.block_on(
             app.read_with(cx, |app, _| app.engine.clone())
@@ -33904,7 +33989,7 @@ mod tests {
         // never reaches the drag handler beneath it. The test platform's window
         // does not implement `start_window_move` (it panics), so the move
         // itself is not exercised; this proves the control owns the press.
-        let drags_before = app.read_with(cx, |app, _| app.aurora_drag_begins.get());
+        let drags_before = app.read_with(cx, |app, _| app.window_drag_begins.get());
         let files = cx.debug_bounds("aurora-files").expect("files button");
         cx.simulate_click(files.center(), gpui::Modifiers::default());
         draw(cx);
@@ -33913,10 +33998,361 @@ mod tests {
             "the Files control wins over the drag layer"
         );
         assert_eq!(
-            app.read_with(cx, |app, _| app.aurora_drag_begins.get()),
+            app.read_with(cx, |app, _| app.window_drag_begins.get()),
             drags_before,
             "a header control consumes the press before the drag layer"
         );
+    }
+
+    #[gpui::test]
+    fn crisp_settings_drag_region_covers_every_section(cx: &mut gpui::TestAppContext) {
+        let _guard = AuroraThemeGuard;
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        app.update(cx, |app, cx| {
+            app.set_shell(UiShell::Crisp, cx);
+            app.settings_open = true;
+            app.settings_section = SettingsSection::Appearance;
+        });
+        for section in [
+            SettingsSection::Appearance,
+            SettingsSection::Providers,
+            SettingsSection::Model,
+            SettingsSection::Harnesses,
+            SettingsSection::Usage,
+            SettingsSection::Servers,
+            SettingsSection::About,
+        ] {
+            app.update(cx, |app, _| app.settings_section = section);
+            draw_group_app(&app, cx);
+            draw_group_app(&app, cx);
+            let region = cx
+                .debug_bounds("crisp-settings-drag-region")
+                .unwrap_or_else(|| panic!("missing settings drag region for {section:?}"));
+            assert_eq!(region.origin.x, px(0.), "{section:?}: {region:?}");
+            assert_eq!(region.size.width, px(1200.), "{section:?}: {region:?}");
+            assert_eq!(region.size.height, px(46.), "{section:?}: {region:?}");
+            let before = app.read_with(cx, |app, _| app.window_drag_begins.get());
+            let press = region.center();
+            cx.simulate_mouse_down(press, MouseButton::Left, gpui::Modifiers::default());
+            assert_eq!(
+                app.read_with(cx, |app, _| app.window_drag_begins.get()),
+                before + 1,
+                "the empty top strip must begin a window drag in {section:?}"
+            );
+            cx.simulate_mouse_up(press, MouseButton::Left, gpui::Modifiers::default());
+        }
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn crisp_settings_top_strip_leaves_controls_clickable_and_closed_drag_works(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = AuroraThemeGuard;
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        app.update(cx, |app, cx| {
+            app.set_shell(UiShell::Crisp, cx);
+            app.settings_open = true;
+            app.settings_section = SettingsSection::Usage;
+            app.sidebar_open = false;
+        });
+        cx.simulate_resize(size(px(600.), px(725.)));
+        cx.run_until_parked();
+        let viewport = size(px(600.), px(725.));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), viewport, |_, _| app.clone().into_any_element());
+        };
+        draw(cx);
+        cx.run_until_parked();
+        draw(cx);
+        let region = cx
+            .debug_bounds("crisp-settings-drag-region")
+            .expect("crisp settings drag region");
+        let back = cx.debug_bounds("settings-back").expect("usage back control");
+        let overlap = region.intersect(&back);
+        assert!(
+            overlap.size.width > px(0.) && overlap.size.height > px(0.),
+            "the usage back control overlaps the drag strip at this width: {back:?} / {region:?}"
+        );
+        let drags = app.read_with(cx, |app, _| app.window_drag_begins.get());
+        // The settings page overflows horizontally at this width, so clamp the
+        // press to the visible part of the control inside the viewport.
+        let press = point(overlap.left() + px(4.), overlap.center().y);
+        assert!(press.x < px(600.), "the press stays inside the window: {press:?}");
+        cx.simulate_mouse_down(press, MouseButton::Left, gpui::Modifiers::default());
+        assert!(
+            !app.read_with(cx, |app, _| app.settings_open),
+            "the back control still wins a press inside the drag strip"
+        );
+        assert_eq!(
+            app.read_with(cx, |app, _| app.window_drag_begins.get()),
+            drags,
+            "a control overlapping the drag strip consumes the press"
+        );
+        cx.simulate_mouse_up(press, MouseButton::Left, gpui::Modifiers::default());
+        // With Settings closed, Crisp's header is the drag surface again.
+        draw(cx);
+        draw(cx);
+        let header = cx.debug_bounds("crisp-header").expect("crisp header");
+        let press = point(header.left() + px(40.), header.top() + px(20.));
+        let drags = app.read_with(cx, |app, _| app.window_drag_begins.get());
+        cx.simulate_mouse_down(press, MouseButton::Left, gpui::Modifiers::default());
+        assert_eq!(
+            app.read_with(cx, |app, _| app.window_drag_begins.get()),
+            drags + 1,
+            "the crisp header still begins a window drag with settings closed"
+        );
+        cx.simulate_mouse_up(press, MouseButton::Left, gpui::Modifiers::default());
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn aurora_settings_keep_the_drag_strip_and_normal_drag_works(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        app.update(cx, |app, _| {
+            enter_aurora(app);
+            app.settings_open = true;
+            app.settings_section = SettingsSection::Appearance;
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        draw(cx);
+        let drags = app.read_with(cx, |app, _| app.window_drag_begins.get());
+        cx.simulate_mouse_down(
+            point(px(600.), px(20.)),
+            MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        assert_eq!(
+            app.read_with(cx, |app, _| app.window_drag_begins.get()),
+            drags + 1,
+            "Aurora settings keeps its top drag strip"
+        );
+        cx.simulate_mouse_up(point(px(600.), px(20.)), MouseButton::Left, gpui::Modifiers::default());
+        app.update(cx, |app, _| app.settings_open = false);
+        draw(cx);
+        draw(cx);
+        let drags = app.read_with(cx, |app, _| app.window_drag_begins.get());
+        cx.simulate_mouse_down(
+            point(px(50.), px(20.)),
+            MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        assert_eq!(
+            app.read_with(cx, |app, _| app.window_drag_begins.get()),
+            drags + 1,
+            "Aurora still drags with settings closed"
+        );
+        cx.simulate_mouse_up(point(px(50.), px(20.)), MouseButton::Left, gpui::Modifiers::default());
+        runtime.block_on(app.read_with(cx, |app, _| app.engine.clone()).shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn default_settings_keep_the_titlebar_drag_and_normal_drag_works(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = AuroraThemeGuard;
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        app.update(cx, |app, cx| {
+            app.set_shell(UiShell::Default, cx);
+            app.settings_open = true;
+            app.settings_section = SettingsSection::Appearance;
+            app.sidebar_open = false;
+        });
+        draw_group_app(&app, cx);
+        draw_group_app(&app, cx);
+        let drags = app.read_with(cx, |app, _| app.window_drag_begins.get());
+        cx.simulate_mouse_down(point(px(40.), px(22.)), MouseButton::Left, gpui::Modifiers::default());
+        assert_eq!(
+            app.read_with(cx, |app, _| app.window_drag_begins.get()),
+            drags + 1,
+            "the default titlebar still drags while settings are open"
+        );
+        cx.simulate_mouse_up(point(px(40.), px(22.)), MouseButton::Left, gpui::Modifiers::default());
+        app.update(cx, |app, _| app.settings_open = false);
+        draw_group_app(&app, cx);
+        draw_group_app(&app, cx);
+        let drags = app.read_with(cx, |app, _| app.window_drag_begins.get());
+        cx.simulate_mouse_down(point(px(40.), px(22.)), MouseButton::Left, gpui::Modifiers::default());
+        assert_eq!(
+            app.read_with(cx, |app, _| app.window_drag_begins.get()),
+            drags + 1,
+            "the default titlebar still drags with settings closed"
+        );
+        cx.simulate_mouse_up(point(px(40.), px(22.)), MouseButton::Left, gpui::Modifiers::default());
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    fn write_test_image(path: &Path) {
+        let image = image::RgbaImage::from_pixel(320, 180, image::Rgba([180, 60, 60, 255]));
+        image.save(path).unwrap();
+    }
+
+    #[gpui::test]
+    fn opening_a_real_png_uses_the_image_viewer_and_text_tabs_still_work(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let directory = tempfile::tempdir().unwrap();
+        write_test_image(&directory.path().join("pixel.png"));
+        let root = directory.path().to_string_lossy().into_owned();
+        app.update(cx, |app, _| {
+            app.test_workspace_directory = Some(root.clone());
+        });
+        app.update_in(cx, |app, window, cx| {
+            app.open_file_tab("pixel.png".into(), true, window, cx);
+        });
+        let image_key = app
+            .read_with(cx, |app, _| app.active_document_key())
+            .expect("opening a PNG makes it the active document");
+        assert_eq!(image_key.rel, "pixel.png");
+        assert_eq!(image_key.directory, root);
+        assert!(app.read_with(cx, |app, _| app
+            .documents
+            .borrow()
+            .tabs("workspace")
+            .iter()
+            .any(|tab| tab.key == image_key)));
+        assert!(
+            app.read_with(cx, |app, _| app.documents.borrow().get(&image_key).is_none()),
+            "an image tab must not fabricate a text buffer"
+        );
+        assert!(
+            !app.read_with(cx, |app, _| app
+                .documents
+                .borrow()
+                .workspace_busy("workspace")),
+            "an image tab must not hold a pending text load"
+        );
+        assert!(app.read_with(cx, |app, _| app.file_error.is_none()));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        runtime.block_on(async {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        });
+        for _ in 0..8 {
+            cx.run_until_parked();
+            draw(cx);
+        }
+        assert!(cx.debug_bounds("image-viewer").is_some());
+        assert!(cx.debug_bounds("image-viewer-image").is_some());
+        assert!(cx.debug_bounds("image-viewer-error").is_none());
+        assert!(app.read_with(cx, |app, _| app.file_error.is_none()));
+
+        app.update_in(cx, |app, window, cx| {
+            app.close_document(image_key.clone(), 0, window, cx);
+        });
+        assert!(app.read_with(cx, |app, _| app
+            .documents
+            .borrow()
+            .tabs("workspace")
+            .iter()
+            .all(|tab| tab.key != image_key)));
+
+        let text_key = seed_group_document(&app, cx, 901, "notes.txt", "hello");
+        draw(cx);
+        assert!(cx.debug_bounds("image-viewer").is_none());
+        assert!(!app.read_with(cx, |app, _| app.editor_views.is_empty()));
+        assert_eq!(
+            app.read_with(cx, |app, _| app
+                .documents
+                .borrow()
+                .get(&text_key)
+                .unwrap()
+                .buffer
+                .text()
+                .to_owned()),
+            "hello"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn clicking_a_relative_markdown_image_opens_it_in_the_editor_area(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx, runtime, engine) = editor_group_test_app(cx);
+        let directory = tempfile::tempdir().unwrap();
+        write_test_image(&directory.path().join("pixel.png"));
+        let root = directory.path().to_string_lossy().into_owned();
+        app.update(cx, |app, _| {
+            app.test_workspace_directory = Some(root.clone());
+        });
+        app.update(cx, |app, _| {
+            app.blocks = Arc::new(vec![Block {
+                id: "img-click".into(),
+                message_id: "img-msg".into(),
+                part_id: "img-click".into(),
+                kind: BlockKind::User,
+                text: "![pixel](pixel.png)".into(),
+                detail: String::new().into(),
+                output: String::new().into(),
+                status: ToolStatus::None,
+                streaming: false,
+                agent: None,
+                model: None,
+                created_at: 1,
+                completed_at: None,
+                child_session_id: None,
+                files: Vec::new(),
+                sub_calls: Vec::new(),
+                attachments: Vec::new(),
+                progress: Arc::from(""),
+                interrupted: false,
+            }]);
+            let rows =
+                transcript_view::project(&app.blocks, false, "session", &app.transcript_ui);
+            app.transcript_list = ListState::new(rows.len(), ListAlignment::Top, px(420.));
+            app.transcript_rows = Arc::new(rows);
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        for _ in 0..8 {
+            cx.run_until_parked();
+            draw(cx);
+        }
+        let image = cx
+            .debug_bounds("image-container:user:img-click:0:0")
+            .expect("workspace-relative markdown image renders");
+        assert!(
+            image.size.height > px(60.),
+            "the relative image resolved against the session workspace instead of the process cwd: {image:?}"
+        );
+        cx.simulate_click(image.center(), gpui::Modifiers::default());
+        draw(cx);
+        let image_key = app
+            .read_with(cx, |app, _| app.active_document_key())
+            .expect("clicking the markdown image opens its document tab");
+        assert_eq!(image_key.rel, "pixel.png");
+        assert_eq!(image_key.directory, root);
+        assert!(app.read_with(cx, |app, _| app.file_error.is_none()));
+        for _ in 0..8 {
+            cx.run_until_parked();
+            draw(cx);
+        }
+        assert!(cx.debug_bounds("image-viewer").is_some());
+        assert!(cx.debug_bounds("image-viewer-image").is_some());
+        runtime.block_on(engine.shutdown_and_wait());
     }
 
 }

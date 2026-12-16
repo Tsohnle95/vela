@@ -16,6 +16,7 @@ local providers and deliberately does not embed Monaco or an external LSP.
 | Document buffer, tabs, dirty/conflict state | `vela-core::document::Documents` | text, baseline, requested save, relocation/removal transactions |
 | Text editing primitives | `vela-core::text::TextBuffer` | UTF-8 text, UTF-16 platform ranges, grapheme selection, undo/redo |
 | Editor view | `vela-ui::editor::CodeEditor` | focus, caret/selection geometry, scroll, folds, completion/menu UI |
+| Image documents | `image_view.rs`, `markdown_images.rs` | read-only file-backed image tabs, workspace-relative Markdown image resolution |
 | Pane layout | `editor_groups.rs`, `tabs.rs` | which document is active in each group; preview/pinned presentation |
 | File tree | `explorer*.rs` | expanded/selected rows, lazy directory loads, create/rename/remove/drop requests |
 | Filesystem | `vela-engine::files`, `observation`, `recovery`, `imports`, `detach`, `trash` | confinement, watches, atomic writes, recovery, external changes |
@@ -39,6 +40,9 @@ documents from its own scope.
 - Multi-cursor, occurrence selection, add-cursor-above/below, line-end cursors,
   selection growth, and simultaneous typing/deletion are supported with
   Monaco-derived tests.
+- Crisp pins files on open. Its Files strip includes secondary groups and
+  focuses an existing pane when possible. Breadcrumb close collapses a split
+  while retaining its open buffers. Tab close uses the document coordinator.
 - Preview tabs become pinned on a text edit, including undo back to the
   original text. Selection movement alone does not pin.
 - Closing a dirty document requires the close/save coordinator; closing a tab
@@ -51,6 +55,35 @@ documents from its own scope.
   and exposes reload/merge/overwrite controls until the user resolves it.
 - Editor groups support up to four panes, source-shaped 2-column/2×2 layouts,
   draggable dividers, tab moves, and next-unassigned-tab targeting.
+- `emmet.rs` suggestions join the normal completion popup while an eligible HTML
+  or CSS/SCSS/Less abbreviation is typed (including `!` in HTML). The Emmet item
+  ranks first, acceptance replaces the whole abbreviation with the same
+  flattened text/caret as Tab/Enter expansion, and the provider stays out of
+  start tags, script bodies, comments, CSS values, selectors and plaintext.
+  Tab/Enter expansion still applies when no completion popup is open.
+
+## Image documents
+
+`image_view.rs` owns the read-only image document in the editor area. Image tabs
+use the normal `Documents` key/preview/pin/split lifecycle, but hold no text
+buffer: `open_document_tab` skips `engine.read_document` for the image
+extensions GPUI's loader decodes (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`,
+`.bmp`, `.ico`, `.tif`, `.tiff`, `.svg`, `.pnm`). The composer thumbnail
+classifier shares this list. The viewer loads through GPUI's asynchronous
+`ImageAssetLoader` (the same loader as inline Markdown images), fits the image
+inside the pane without upscaling, and ends in an explicit loading or error
+state. It has no editing, save, undo, or conflict semantics; focus goes to the
+viewer instead of a `CodeEditor`. The rename unloaded-tab reload skips image
+tabs.
+
+Markdown local image URLs resolve against the session workspace root
+(`MarkdownUi.workspace_root`, attached by the transcript row's session), in
+addition to absolute paths and `file:` URLs; `http(s)` images remain blocked by
+the Source CSP. Clicking a non-link local image opens the same image document;
+link-wrapped images retain the credential-free HTTPS external-link policy.
+Data-URI enlargement, tool-file thumbnails and image diffs are not in this
+slice. SVG opens as an image by default, so editing its source is not available
+from this path.
 
 ## Language tooling modules
 
@@ -89,20 +122,38 @@ parity matrix records unsupported diagnostics/completion/folding cases.
 
 ## Changes and Git
 
-`changes_view.rs` is an observed-file review surface. It is **not** a Git
-staging/commit UI. It shows context-scoped changes against the observation
-baseline, can open file diffs, and keeps sibling contexts independent.
+Changes opens on the full review. Selecting a file isolates its diff, expands
+it and scrolls to the start. All files returns to the overview. Crisp uses
+a horizontal tab row with a Files tree for long or ambiguous paths. Above
+32 files the virtual tree handles navigation and only the selected tab stays
+mounted. In a narrow panel the tree replaces the diff until selection.
 
-`vela-engine::git` provides read-only status and unified diffs. Branch mutation,
-staging, commit, and non-Git baseline tracking are out of scope until they can
-reuse Vela's document/recovery guarantees. Audit the archived Source controls
-before adding any VCS UI.
+The workspace prepares up to four sections in the background before the
+panel opens. Reopening resets navigation and wrap while retaining text and
+pending jobs. Git refresh keeps matching rows visible during revalidation
+and invalidates them on a new baseline. The virtual list requests remaining
+diffs during prepaint. Only requested lines need syntax spans, and full-file
+width measurement runs only for unwrapped sections.
+
+For Git workspaces the review compares the saved working tree with the last
+commit, including staged and unstaged edits, deletions and nonignored new
+files. An unborn repository starts from an empty tree. Renames are presented
+as deletion and addition. The review does not stage, commit or discard edits.
+Plain folders use the first opened contents or the pre-write snapshot when
+available. Subsequent saves keep that baseline while the workspace is attached.
+A watcher event with no earlier snapshot cannot reconstruct the old text.
+
+Crisp split dividers start below each 40px breadcrumb. The full resize target
+and keyboard splitter remain available.
 
 ## Invariants
 
 - UI renders from `Documents`; async reads/writes carry request/document
   identity and stale responses are rejected.
 - No filesystem I/O on the GPUI thread.
+- Image tabs have no text buffer: never pass them through the UTF-8 document
+  reader, autosave, validation, or reload loops; image loads stay on GPUI's
+  asynchronous asset loader.
 - Clean external changes may reload; dirty external changes must preserve local
   text and expose conflict controls.
 - Rename/removal/workspace close must not resurrect stale paths through
@@ -118,6 +169,7 @@ before adding any VCS UI.
 cargo test -p vela-ui editor
 cargo test -p vela-ui explorer
 cargo test -p vela-ui changes
+cargo test -p vela-ui image
 cargo test -p vela-core document
 cargo test -p vela-engine files
 cargo test -p vela-engine observation

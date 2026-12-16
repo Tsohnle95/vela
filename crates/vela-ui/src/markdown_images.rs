@@ -1,9 +1,50 @@
 //! Browser-compatible image URI conversion, without a Referer header.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{Image, ImageFormat, ImageSource};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
 
 pub(super) fn source(uri: &str) -> Result<ImageSource, ()> {
+    source_in(uri, None)
+}
+
+/// Resolve a URI from a rendered transcript. Relative paths belong to the
+/// session workspace, not the process cwd; absolute paths and `file:` URLs
+/// stay direct. This is also the local path a click hands to the image
+/// document viewer.
+pub(super) fn local_path(uri: &str, workspace_root: Option<&Path>) -> Option<PathBuf> {
+    if uri.starts_with("data:") {
+        return None;
+    }
+    if let Ok(url) = url::Url::parse(uri) {
+        return (url.scheme() == "file")
+            .then(|| url.to_file_path().ok())
+            .flatten();
+    }
+    let decoded = percent_encoding::percent_decode_str(uri)
+        .decode_utf8()
+        .ok()?
+        .into_owned();
+    let path = PathBuf::from(decoded);
+    if path.is_absolute() {
+        return Some(path);
+    }
+    let root = workspace_root?;
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return None;
+    }
+    Some(root.join(path))
+}
+
+pub(super) fn source_in(
+    uri: &str,
+    workspace_root: Option<&Path>,
+) -> Result<ImageSource, ()> {
     if let Some(data) = uri.strip_prefix("data:") {
         let (metadata, payload) = data.split_once(',').ok_or(())?;
         let mime = metadata.split(';').next().unwrap_or_default();
@@ -35,6 +76,10 @@ pub(super) fn source(uri: &str) -> Result<ImageSource, ()> {
                 .decode_utf8_lossy()
                 .into_owned(),
         )))
+    } else if workspace_root.is_some() {
+        local_path(uri, workspace_root)
+            .map(ImageSource::from)
+            .ok_or(())
     } else {
         Ok(ImageSource::from(uri.to_owned()))
     }
@@ -206,5 +251,40 @@ mod tests {
 
         assert!(clipboard_image("https://example.com/a.png").is_none());
         assert!(clipboard_image("data:image/png;base64,not-base64").is_none());
+    }
+
+    #[test]
+    fn local_image_paths_resolve_from_the_workspace_and_keep_remote_schemes_out() {
+        let root = Path::new("/work/project");
+        assert_eq!(
+            local_path("shots/a b.png", Some(root)),
+            Some(root.join("shots/a b.png"))
+        );
+        assert_eq!(
+            local_path("shots%2Fa%20b.png", Some(root)),
+            Some(root.join("shots/a b.png")),
+            "path percent-encoding is decoded before joining the workspace"
+        );
+        assert_eq!(
+            local_path("/tmp/diagram.svg", None),
+            Some(PathBuf::from("/tmp/diagram.svg"))
+        );
+        assert_eq!(
+            local_path("file:///tmp/diagram%20one.png", None),
+            Some(PathBuf::from("/tmp/diagram one.png"))
+        );
+        assert_eq!(local_path("diagram.png", None), None);
+        assert_eq!(local_path("../shared.png", Some(root)), None);
+        assert_eq!(local_path("https://example.com/a.png", Some(root)), None);
+        assert_eq!(local_path("data:image/png;base64,AAAA", Some(root)), None);
+
+        let ImageSource::Resource(gpui::Resource::Path(path)) =
+            source_in("diagram.png", Some(root)).unwrap()
+        else {
+            panic!("a workspace-relative image is a file-backed resource");
+        };
+        assert_eq!(path.as_ref(), Path::new("/work/project/diagram.png"));
+        assert!(source_in("https://example.com/a.png", Some(root)).is_err());
+        assert!(source_in("../escape.png", Some(root)).is_err());
     }
 }

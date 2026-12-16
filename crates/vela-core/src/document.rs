@@ -537,6 +537,29 @@ impl Documents {
         pinned: bool,
         protect: &[DocumentKey],
     ) -> bool {
+        self.open_protecting_with_request(Some(request), key, pinned, protect)
+    }
+
+    /// Open a document whose content is not a text buffer (for example a
+    /// UI-owned image view). It shares tab/preview/pin behavior with text
+    /// documents but never registers a pending text read, so workspace busy
+    /// and relocation state cannot wait for a response that will not arrive.
+    pub fn open_media_protecting(
+        &mut self,
+        key: DocumentKey,
+        pinned: bool,
+        protect: &[DocumentKey],
+    ) {
+        self.open_protecting_with_request(None, key, pinned, protect);
+    }
+
+    fn open_protecting_with_request(
+        &mut self,
+        request: Option<u64>,
+        key: DocumentKey,
+        pinned: bool,
+        protect: &[DocumentKey],
+    ) -> bool {
         if !self.workspaces.contains_key(&key.workspace) {
             self.workspace_order.push(key.workspace.clone());
         }
@@ -571,7 +594,7 @@ impl Documents {
             });
         }
         workspace.active = Some(key.clone());
-        self.load_if_missing(request, key)
+        request.is_some_and(|request| self.load_if_missing(request, key))
     }
     pub fn pin(&mut self, key: &DocumentKey) {
         if let Some(workspace) = self.workspaces.get_mut(&key.workspace)
@@ -1179,6 +1202,38 @@ mod tests {
     }
     fn key(workspace: &str, rel: &str) -> DocumentKey {
         DocumentKey::new(workspace.into(), rel.into())
+    }
+    #[test]
+    fn media_tabs_share_tab_lifecycle_without_a_pending_text_read() {
+        let mut documents = Documents::default();
+        let image = key("/workspace", "shot.png");
+        let notes = key("/workspace", "notes.txt");
+        documents.open_media_protecting(image.clone(), false, &[]);
+        assert_eq!(documents.active_key("/workspace"), Some(&image));
+        assert_eq!(documents.tabs("/workspace").len(), 1);
+        assert!(documents.get(&image).is_none(), "no text buffer is fabricated");
+        assert!(
+            !documents.workspace_busy("/workspace"),
+            "an image tab must not leave a pending text read behind"
+        );
+        assert!(!documents.pending_io_in_prefix(&image));
+
+        load(&mut documents, 7, &notes, "notes", false);
+        assert!(documents.get(&image).is_none(), "a preview image is replaceable");
+        assert_eq!(
+            documents
+                .tabs("/workspace")
+                .iter()
+                .map(|tab| tab.key.rel.clone())
+                .collect::<Vec<_>>(),
+            vec!["notes.txt"]
+        );
+
+        let mut pinned = Documents::default();
+        pinned.open_media_protecting(image.clone(), true, &[]);
+        load(&mut pinned, 8, &notes, "notes", false);
+        assert_eq!(pinned.tabs("/workspace").len(), 2);
+        assert!(pinned.tabs("/workspace").iter().any(|tab| tab.key == image));
     }
     fn load(d: &mut Documents, id: u64, key: &DocumentKey, text: &str, pin: bool) {
         assert!(d.open(id, key.clone(), pin));

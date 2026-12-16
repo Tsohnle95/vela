@@ -15,9 +15,8 @@ const COMPOSER_INPUT_DEBUG_ID: &str = "composer-input";
 /// Menu rows are transient; their owning toolbar controls survive view changes.
 pub(super) struct PickerAnchors {
     pub(super) keyboard: crate::focus::KeyboardMode,
-    attach: gpui::FocusHandle,
+    pub(super) attach: gpui::FocusHandle,
     send: gpui::FocusHandle,
-    agent: gpui::FocusHandle,
     model: gpui::FocusHandle,
     strength: gpui::FocusHandle,
     root: gpui::FocusHandle,
@@ -30,7 +29,6 @@ impl PickerAnchors {
             keyboard: crate::focus::KeyboardMode::default(),
             attach: cx.focus_handle().tab_stop(true),
             send: cx.focus_handle(),
-            agent: cx.focus_handle().tab_stop(true),
             model: cx.focus_handle().tab_stop(true),
             strength: cx.focus_handle().tab_stop(true),
             root: cx.focus_handle().tab_stop(true),
@@ -41,7 +39,6 @@ impl PickerAnchors {
     pub(super) fn handle(&self, kind: PickerKind) -> gpui::FocusHandle {
         match kind {
             PickerKind::Root => self.root.clone(),
-            PickerKind::Agent => self.agent.clone(),
             PickerKind::Model => self.model.clone(),
             PickerKind::Strength => self.strength.clone(),
         }
@@ -89,11 +86,8 @@ impl VelaApp {
     /// measured (the first frame after launch and before a session opens).
     pub(super) fn picker_placement(&self, width: Pixels) -> Option<PickerPlacement> {
         let composer = self.composer_bounds?;
-        Some(PickerPlacement::new(
-            composer,
-            self.composer_slot_bounds,
-            width,
-        ))
+        let placement = PickerPlacement::new(composer, self.composer_slot_bounds, width);
+        Some(placement)
     }
 
     /// Mount a picker page. Measured composer bounds anchor it to the card and
@@ -247,116 +241,6 @@ impl VelaApp {
         self.mount_picker(menu, width)
     }
 
-    pub(super) fn render_agent_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::default();
-        let width = self
-            .composer_bounds
-            .map(|b| (b.size.width - px(24.)).clamp(px(0.), px(310.)))
-            .unwrap_or(px(310.));
-        let mut menu = div()
-            .id("agent-picker-menu")
-            .debug_selector(|| "agent-picker-menu".into())
-            .track_focus(&self.picker_anchors.handle(PickerKind::Agent))
-            .role(gpui::Role::Menu)
-            .aria_label("Agent selection")
-            .w(width)
-            .max_h(px(340.))
-            .p(px(6.))
-            .rounded(px(14.))
-            .border_1()
-            .border_color(theme.border_strong)
-            .bg(theme.elevated)
-            .shadow(theme.medium_shadow())
-            .flex()
-            .flex_col()
-            .overflow_y_scroll()
-            .on_key_down(cx.listener(|app, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    app.picker = None;
-                    app.picker_anchors.pending = Some(PickerKind::Agent);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }))
-            .on_mouse_down_out(
-                cx.listener(|app, event: &gpui::MouseDownEvent, window, cx| {
-                    if !app
-                        .composer_bounds
-                        .is_some_and(|b| b.contains(&event.position))
-                    {
-                        if app.picker_anchors.scope.contains_focused(window, cx) {
-                            window.focus(&app.picker_anchors.handle(PickerKind::Agent), cx);
-                        }
-                        app.picker = None;
-                        cx.notify();
-                    }
-                }),
-            );
-        for agent in &self.agents {
-            let selected = self.selected_agent.as_deref() == Some(agent.id.as_str());
-            let choice = agent.clone();
-            menu = menu.child(crate::scroll::focus_control(
-                SharedString::from(format!("agent-focus-{}", agent.id)),
-                self.agent_picker_scroll.clone(),
-                true,
-                div()
-                    .id(SharedString::from(format!("agent-{}", agent.id)))
-                    .role(gpui::Role::MenuItem)
-                    .aria_label(SharedString::from(agent.name.clone()))
-                    .aria_selected(selected)
-                    .h(px(25.))
-                    .flex_shrink_0()
-                    .px(px(8.))
-                    .rounded(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(12.5))
-                    .line_height(px(15.))
-                    .text_color(if selected { theme.text } else { theme.dim })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.selected).text_color(theme.text))
-                    .on_click(
-                        cx.listener(move |app, _, _, cx| app.choose_agent(choice.clone(), cx)),
-                    )
-                    .child(
-                        div()
-                            .w(px(16.))
-                            .flex_shrink_0()
-                            .font_family("codicon")
-                            .text_size(px(16.))
-                            .text_color(theme.accent)
-                            .child(if selected {
-                                icon("eab2")
-                            } else {
-                                SharedString::default()
-                            }),
-                    )
-                    .child(SharedString::from(agent.name.clone())),
-            ));
-        }
-        if self.agents.is_empty() {
-            menu = menu.child(
-                div()
-                    .py(px(10.))
-                    .px(px(8.))
-                    .text_center()
-                    .text_size(px(12.))
-                    .text_color(theme.faint)
-                    .child("No agents available."),
-            );
-        }
-        let scroll = crate::scroll::AutoScroll::new(
-            self.agent_picker_scroll.clone(),
-            move |scroll, gutter| {
-                menu.track_scroll(&scroll)
-                    .scrollbar_width(gutter)
-                    .into_any_element()
-            },
-        )
-        .into_any_element();
-        self.mount_picker(scroll, width)
-    }
     pub(super) fn render_strength_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(model) = self
             .selected_model
@@ -688,10 +572,14 @@ impl VelaApp {
 
     pub(super) fn render_composer(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::default();
+        let crisp = theme.is_crisp();
+        let input_limit = if crisp {
+            (f32::from(window.viewport_size().height) * 0.25).clamp(60., 180.)
+        } else { 120. };
         let has_local_queue = self.active_id.as_ref().is_some_and(|session| {
             !self
                 .engine
@@ -699,13 +587,6 @@ impl VelaApp {
                 .is_empty()
         });
         let model_label = self.model_display_label();
-        let agent_label = self.selected_agent.as_ref().map(|id| {
-            self.agents
-                .iter()
-                .find(|agent| &agent.id == id)
-                .map(|agent| agent.name.clone())
-                .unwrap_or_else(|| id.clone())
-        });
         let can_send = self.can_send();
         let busy = self.phase.is_active();
         let can_stop = busy;
@@ -719,6 +600,7 @@ impl VelaApp {
         self.composer_input.update(cx, |input, _| {
             input.set_placeholder(COMPOSER_PLACEHOLDER);
             input.use_line_height(px(COMPOSER_LINE_HEIGHT));
+            input.use_multiline_limit(input_limit);
             input.use_debug_id(COMPOSER_INPUT_DEBUG_ID);
         });
         let input = div()
@@ -729,10 +611,10 @@ impl VelaApp {
             .w_full()
             .min_w_0()
             .min_h(px(36.))
-            .max_h(px(120.))
+            .max_h(px(if crisp { input_limit + 2. } else { input_limit }))
             .px(px(3.))
             .pt(px(2.))
-            .text_size(px(16.))
+            .text_size(px(theme::CHAT_SIZE))
             .line_height(px(COMPOSER_LINE_HEIGHT))
             .text_color(theme.text)
             .child(self.composer_input.clone());
@@ -762,10 +644,10 @@ impl VelaApp {
         let slash_argument_menu = self.render_slash_argument_menu(cx);
         div()
             .relative()
-            .pl(px(6.))
-            .pr(px(12.))
+            .pl(px(if crisp { 16. } else { 6. }))
+            .pr(px(if crisp { 16. } else { 12. }))
             .pt(px(4.))
-            .pb(px(6.))
+            .pb(px(if crisp { 16. } else { 6. }))
             .flex()
             .flex_col()
             .gap(px(4.0))
@@ -796,13 +678,14 @@ impl VelaApp {
                         div()
                             .relative()
                             .w_full()
-                            .min_h(px(106.))
-                            .rounded(px(16.0))
+                            .min_h(px(if crisp { 98. } else { 106. }))
+                            .rounded(px(if crisp { 20. } else { 16. }))
                             .border_1()
-                            .border_color(theme.border_strong)
+                            .border_color(if crisp { theme.text.opacity(0.05) } else { theme.border_strong })
                             .bg(theme.compose)
-                            .px(px(14.0))
-                            .py(px(12.0))
+                            .px(px(if crisp { 9. } else { 14. }))
+                            .pt(px(12.))
+                            .pb(px(if crisp { 7. } else { 12. }))
                             .flex()
                             .flex_col()
                             .justify_between()
@@ -852,62 +735,6 @@ impl VelaApp {
                                                 .child(icon("ea60")),
                                         )
                                     })
-                                    .when(self.runtime_capabilities.agents, |toolbar| {
-                                        toolbar.child(
-                                            div()
-                                                .id("agent-picker")
-                                                .debug_selector(|| "agent-picker".into())
-                                                .role(gpui::Role::Button)
-                                                .aria_label(SharedString::from(
-                                                    agent_label
-                                                        .map(|name| format!("Change agent: {name}"))
-                                                        .unwrap_or_else(|| "Change agent".into()),
-                                                ))
-                                                .track_focus(
-                                                    &self.picker_anchors.handle(PickerKind::Agent),
-                                                )
-                                                .map(|button| {
-                                                    crate::focus::outline(
-                                                        button,
-                                                        &self
-                                                            .picker_anchors
-                                                            .handle(PickerKind::Agent),
-                                                        8.,
-                                                        1.,
-                                                        0.,
-                                                        theme.accent.into(),
-                                                        &self.picker_anchors.keyboard,
-                                                    )
-                                                })
-                                                .h(px(28.0))
-                                                .w(px(24.))
-                                                .flex_shrink_0()
-                                                .justify_center()
-                                                .rounded(px(8.0))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .cursor_pointer()
-                                                .text_size(px(11.))
-                                                .text_color(
-                                                    if self.picker == Some(PickerKind::Agent) {
-                                                        theme.accent
-                                                    } else {
-                                                        theme.dim
-                                                    },
-                                                )
-                                                .hover(|style| style.bg(theme.inset))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.toggle_agent_picker(cx);
-                                                    this.picker_anchors.pending =
-                                                        Some(PickerKind::Agent);
-                                                }))
-                                                .font_family("codicon")
-                                                .text_size(px(16.))
-                                                .line_height(px(16.))
-                                                .child(icon("ec6f")),
-                                        )
-                                    })
                                     .child(div().flex_1())
                                     .child(
                                         div()
@@ -941,13 +768,13 @@ impl VelaApp {
                                             .flex()
                                             .items_center()
                                             .cursor_pointer()
-                                            .text_size(px(13.5))
+                                            .text_size(px(13.))
                                             .text_color(theme.text)
                                             .hover(|style| style.bg(theme.selected))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.toggle_root_picker(PickerKind::Model, cx);
                                             }))
-                                            .child(SharedString::from(model_label)),
+                                            .child(div().min_w_0().truncate().child(SharedString::from(model_label))),
                                     )
                                     .when_some(strength_label.as_ref(), |row, label| {
                                         let label = label.clone();
@@ -979,7 +806,8 @@ impl VelaApp {
                                                 })
                                                 .h(px(28.0))
                                                 .min_w_0()
-                                                .flex_shrink_1()
+                                                .flex_shrink_0()
+                                                .max_w(gpui::relative(0.34))
                                                 .overflow_hidden()
                                                 .whitespace_nowrap()
                                                 .text_ellipsis()
@@ -988,7 +816,7 @@ impl VelaApp {
                                                 .flex()
                                                 .items_center()
                                                 .cursor_pointer()
-                                                .text_size(px(13.5))
+                                                .text_size(px(13.))
                                                 .text_color(theme.dim)
                                                 .hover(|style| {
                                                     style.bg(theme.selected).text_color(theme.text)
@@ -999,7 +827,7 @@ impl VelaApp {
                                                         cx,
                                                     );
                                                 }))
-                                                .child(SharedString::from(label)),
+                                                .child(div().min_w_0().truncate().child(SharedString::from(label))),
                                         )
                                     })
                                     .child(
@@ -1015,13 +843,13 @@ impl VelaApp {
                                             .size(px(28.0))
                                             .flex_shrink_0()
                                             .rounded(px(999.0))
-                                            .bg(if can_stop { theme.red } else { theme.accent })
+                                            .bg(if can_stop { theme.red } else if crisp { gpui::rgb(0x2c67c5) } else { theme.accent })
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .cursor_pointer()
                                             .text_size(px(if can_stop { 10.0 } else { 14.0 }))
-                                            .text_color(if can_stop {
+                                            .text_color(if can_stop || crisp {
                                                 gpui::rgb(0xffffff)
                                             } else {
                                                 theme.send_ink
@@ -1087,6 +915,7 @@ impl VelaApp {
         self.composer_input.update(cx, |input, _| {
             input.set_placeholder("Type / for commands");
             input.use_line_height(px(18.));
+            input.use_multiline_limit(120.);
             input.use_debug_id(COMPOSER_INPUT_DEBUG_ID);
         });
         let measured = cx.weak_entity();
@@ -1112,7 +941,7 @@ impl VelaApp {
             .min_w_0()
             .h(px(18.))
             .overflow_hidden()
-            .text_size(px(12.5))
+            .text_size(px(theme::CHAT_SIZE))
             .line_height(px(18.))
             .text_color(theme.text)
             .child(self.composer_input.clone());
@@ -1206,15 +1035,15 @@ impl VelaApp {
         let pill = div()
             .debug_selector(|| "aurora-auto-accept".into())
             .h(px(crate::theme::AURORA_COMPOSER_FOOTER_HEIGHT))
-            .flex_shrink_0()
+            .min_w_0().overflow_hidden().whitespace_nowrap()
             .rounded(px(6.))
             .bg(theme.aurora.auto_accept)
             .px(px(7.))
             .flex()
             .items_center()
-            .text_size(px(10.5))
+            .text_size(px(13.))
             .text_color(theme.text)
-            .child("Auto-accept edits");
+            .child(div().min_w_0().truncate().child("Auto-accept edits"));
         let model = div()
             .id("aurora-model")
             .debug_selector(|| "aurora-model".into())
@@ -1224,14 +1053,14 @@ impl VelaApp {
             )))
             .track_focus(&self.picker_anchors.handle(PickerKind::Model))
             .h(px(crate::theme::AURORA_COMPOSER_FOOTER_HEIGHT))
-            .flex_shrink_0()
+            .min_w_0().overflow_hidden().whitespace_nowrap()
             .px(px(4.))
             .rounded(px(4.))
             .flex()
             .items_center()
             .gap(px(4.))
             .cursor_pointer()
-            .text_size(px(10.5))
+            .text_size(px(13.))
             .text_color(theme.text)
             .hover(|style| style.bg(theme.aurora.hover))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -1244,7 +1073,7 @@ impl VelaApp {
                     .text_color(theme.faint)
                     .child(icon("eab7")),
             )
-            .child(SharedString::from(model_label));
+            .child(div().min_w_0().truncate().child(SharedString::from(model_label)));
         let effort = div()
             .id("aurora-effort")
             .debug_selector(|| "aurora-effort".into())
@@ -1254,20 +1083,20 @@ impl VelaApp {
             )))
             .track_focus(&self.picker_anchors.handle(PickerKind::Strength))
             .h(px(crate::theme::AURORA_COMPOSER_FOOTER_HEIGHT))
-            .flex_shrink_0()
+            .min_w_0().overflow_hidden().whitespace_nowrap()
             .px(px(4.))
             .rounded(px(4.))
             .flex()
             .items_center()
             .gap(px(5.))
             .cursor_pointer()
-            .text_size(px(10.5))
+            .text_size(px(13.))
             .hover(|style| style.bg(theme.aurora.hover))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_root_picker(PickerKind::Strength, cx);
             }))
-            .child(div().text_color(theme.faint).child("Effort"))
-            .child(div().text_color(theme.text).child(SharedString::from(effort_label)));
+            .child(div().min_w_0().truncate().text_color(theme.faint).child("Effort"))
+            .child(div().min_w_0().truncate().text_color(theme.text).child(SharedString::from(effort_label)));
         let footer = div()
             .debug_selector(|| "aurora-composer-footer".into())
             .mt(px(11.))
@@ -1476,7 +1305,7 @@ mod tests {
         }
     }
 
-    /// The default shell and Classic shell share Source's single composer
+    /// The default shell and Crisp shell share Source's single composer
     /// placeholder; it does not depend on draft/session or plan mode.
     fn chrome_test_app<'a>(
         cx: &'a mut gpui::TestAppContext,
@@ -1511,7 +1340,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn composer_placeholder_matches_source_in_default_and_classic_shells(
+    fn composer_placeholder_matches_source_in_default_and_crisp_shells(
         cx: &mut gpui::TestAppContext,
     ) {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1535,7 +1364,7 @@ mod tests {
         );
         assert_eq!(placeholder, COMPOSER_PLACEHOLDER);
 
-        app.update(cx, |app, _| app.ui_shell = UiShell::Classic);
+        app.update(cx, |app, _| app.ui_shell = UiShell::Crisp);
         draw(cx);
         cx.run_until_parked();
         assert_eq!(

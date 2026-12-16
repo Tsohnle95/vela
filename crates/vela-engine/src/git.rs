@@ -229,6 +229,88 @@ pub fn diff(root: &Path, rel: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// The paths and revision belong to one refresh. Read blobs only for
+/// visible files and pin their base even if HEAD moves during a diff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+pub struct ReviewIndex {
+    pub head: Option<String>,
+    pub paths: std::collections::BTreeMap<String, ChangeKind>,
+}
+
+pub fn review_index(root: &Path) -> Result<Option<ReviewIndex>> {
+    if !is_worktree(root) {
+        return Ok(None);
+    }
+    let head = baseline_git(root, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .and_then(|data| String::from_utf8(data).ok())
+        .map(|hash| hash.trim().to_owned());
+    let mut paths = std::collections::BTreeMap::new();
+    let read = |args: &[&str]| {
+        baseline_git(root, args).ok_or_else(|| GitError::Command("Cannot list workspace changes".into()))
+    };
+    if let Some(base) = head.as_deref() {
+        let records = read(&["diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+            "--relative", "--name-status", "-z", base, "--", "."])?;
+        let mut parts = records.split(|b| *b == 0);
+        while let (Some(code), Some(raw)) = (parts.next(), parts.next()) {
+            let Ok(path) = std::str::from_utf8(raw) else { continue; };
+            if path.is_empty() || !files::is_safe_rel(path) { continue; }
+            let kind = match code {
+                b"A" => ChangeKind::Added,
+                b"D" => ChangeKind::Deleted,
+                _ => ChangeKind::Modified,
+            };
+            paths.insert(path.to_owned(), kind);
+        }
+    }
+    let mut args = vec!["ls-files", "-z", "--others", "--exclude-standard"];
+    if head.is_none() {
+        args.push("--cached");
+    }
+    args.extend(["--", "."]);
+    for raw in read(&args)?.split(|b| *b == 0) {
+        let Ok(path) = std::str::from_utf8(raw) else { continue; };
+        if path.is_empty() || !files::is_safe_rel(path) || (head.is_none() && !root.join(path).exists()) {
+            continue;
+        }
+        // A staged deletion can be followed by recreating the same path.
+        paths.entry(path.to_owned()).and_modify(|kind| *kind = ChangeKind::Modified)
+            .or_insert(ChangeKind::Added);
+    }
+    Ok(Some(ReviewIndex { head, paths }))
+}
+
+pub fn review_text(root: &Path, head: Option<&str>, rel: &str, kind: ChangeKind) -> Option<(String, String)> {
+    if !files::is_safe_rel(rel) || rel.is_empty() { return None; }
+    let before = if kind == ChangeKind::Added {
+        String::new()
+    } else {
+        let hash = head?;
+        if hash.is_empty() || !hash.bytes().all(|c| c.is_ascii_hexdigit()) { return None; }
+        let data = baseline_git(root, &["cat-file", "blob", &format!("{hash}:./{rel}")])?;
+        if data.len() > MAX_GIT_OUTPUT || data.contains(&0) { return None; }
+        String::from_utf8(data).ok()?
+    };
+    let after = if kind == ChangeKind::Deleted {
+        String::new()
+    } else {
+        use std::io::Read;
+        let path = files::confine(root, rel).ok()?;
+        if !path.is_file() { return None; }
+        let mut data = Vec::new();
+        std::fs::File::open(path).ok()?.take(MAX_GIT_OUTPUT as u64 + 1).read_to_end(&mut data).ok()?;
+        if data.len() > MAX_GIT_OUTPUT || data.contains(&0) { return None; }
+        String::from_utf8(data).ok()?
+    };
+    Some((before, after))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,6 +335,34 @@ mod tests {
         std::fs::write(temp.path().join("a.txt"), "one\ntwo\n").unwrap();
         std::fs::write(temp.path().join("new.txt"), "hello\n").unwrap();
         temp
+    }
+
+    #[test]
+    fn review_includes_existing_staged_unstaged_and_nested_changes() {
+        let temp = repo();
+        let root = temp.path();
+        let run = |args: &[&str]| assert!(Command::new("git").current_dir(root).args(args).status().unwrap().success());
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/file name"), "initial").unwrap();
+        run(&["add", "src"]);
+        run(&["commit", "-qm", "nested"]);
+        std::fs::write(root.join("src/file name"), "next").unwrap();
+        run(&["add", "src"]);
+        std::fs::write(root.join("src/file name"), "final").unwrap();
+        let nested = root.join("src");
+        let index = review_index(&nested).unwrap().unwrap();
+        assert_eq!(index.paths.len(), 1);
+        assert_eq!(review_text(&nested, index.head.as_deref(), "file name", index.paths["file name"]),
+            Some(("initial".into(), "final".into())));
+        std::fs::remove_file(root.join("a.txt")).unwrap();
+        let index = review_index(root).unwrap().unwrap();
+        assert_eq!(index.paths["a.txt"], ChangeKind::Deleted);
+        assert_eq!(index.paths["new.txt"], ChangeKind::Added);
+        assert_eq!(review_text(root, index.head.as_deref(), "a.txt", ChangeKind::Deleted),
+            Some(("one\n".into(), String::new())));
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "clean"]);
+        assert!(review_index(root).unwrap().unwrap().paths.is_empty());
     }
 
     #[test]

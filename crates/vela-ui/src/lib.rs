@@ -1,4 +1,4 @@
-//! Vela Native's GPUI presentation layer.
+//! Vela's GPUI presentation layer.
 
 mod app;
 mod auto_import;

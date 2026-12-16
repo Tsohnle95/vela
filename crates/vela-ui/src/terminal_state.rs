@@ -3,7 +3,9 @@ use gpui::{AppContext, Context, FocusHandle};
 use std::{cell::Cell, rc::Rc, time::Duration};
 use vela_terminal::emulator::Emulator;
 
-pub(super) type Geometry = (gpui::Bounds<gpui::Pixels>, f32);
+pub(super) const TRAY_METRICS: (f32, f32) = (13., 19.);
+/// Bounds, cell advance, font size and line height of the painted grid.
+pub(super) type Geometry = (gpui::Bounds<gpui::Pixels>, f32, f32, f32);
 
 pub(super) const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 
@@ -273,26 +275,31 @@ impl super::VelaApp {
                 reveal_on_focus(
                     div()
                         .id(SharedString::from(format!("terminal-tab-{id}")))
+                        .group("terminal-tab")
                         .role(Role::Tab)
                         .aria_label(name.clone())
                         .aria_selected(selected)
                         .track_focus(&view.tab_focus)
-                        .h(px(34.))
+                        .h(px(27.))
                         .px(px(9.))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .border_b_1()
-                        .border_color(if selected { theme.accent } else { theme.editor })
-                        .text_size(px(10.))
-                        .text_color(if selected { theme.accent } else { theme.dim })
+                        .rounded(px(7.))
+                        .bg(if selected { theme.selected } else { theme.editor })
+                        .font_family(crate::theme::FONT_UI)
+                        .text_size(px(13.))
+                        .text_color(if selected { theme.text } else { theme.dim })
                         .cursor_pointer()
                         .hover(|style| style.bg(theme.inset))
                         .on_click(cx.listener(move |app, _, window, cx| {
                             app.select_terminal(&id, window, cx)
                         }))
-                        .child(name.clone())
+                        .when(self.is_crisp(), |tab| tab.child(
+                            crate::icons::glyph("trace-terminal", 15., if selected { theme.text } else { theme.dim })
+                        ))
+                        .child(div().max_w(px(160.)).truncate().child(name.clone()))
                         .child(
                             div()
                                 .id(SharedString::from(format!("terminal-tab-close-{close_id}")))
@@ -307,7 +314,10 @@ impl super::VelaApp {
                                     cx.stop_propagation();
                                     app.close_terminal_tab(&close_id, cx);
                                 }))
-                                .child("×"),
+                                .when(self.is_crisp(), |close| close
+                                    .opacity(0.).group_hover("terminal-tab", |s| s.opacity(1.))
+                                    .focus(|s| s.opacity(1.)))
+                                .child(crate::icons::inherited_glyph("close", 12.)),
                         ),
                     vec![view.tab_focus.clone(), view.close_focus.clone()],
                     self.terminals.scroll.clone(),

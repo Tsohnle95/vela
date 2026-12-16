@@ -471,7 +471,8 @@ mod width_reflow_tests {
         app.bootstrapped = true;
         app.loading = false;
         app.workspace_closed = false;
-        app.ui_shell = UiShell::Classic;
+        app.ui_shell = UiShell::Default;
+        app.changes_open = true;
         app.settings_open = false;
         app.sidebar_open = false;
         app.agent_panel_open = true;
@@ -834,7 +835,8 @@ mod width_reflow_tests {
         app.bootstrapped = true;
         app.loading = false;
         app.workspace_closed = false;
-        app.ui_shell = UiShell::Classic;
+        app.ui_shell = UiShell::Default;
+        app.changes_open = true;
         app.settings_open = false;
         app.sidebar_open = false;
         app.agent_panel_open = true;
@@ -958,7 +960,7 @@ mod width_reflow_tests {
             app.bootstrapped = true;
             app.loading = false;
             app.workspace_closed = false;
-            app.ui_shell = UiShell::Classic;
+            app.ui_shell = UiShell::Default;
             app.settings_open = false;
             app.sidebar_open = false;
             app.agent_panel_open = true;

@@ -229,9 +229,6 @@ pub struct Store {
     pub active_session: Option<String>,
     pub last_error: Option<String>,
     pub endpoint: Option<String>,
-    /// Basic credentials for the desktop OpenCode service, shared with the
-    /// mobile companion so both attach to the same daemon.
-    pub opencode_auth: Option<(String, String)>,
     pub protocol_drift: HashMap<String, u64>,
     pub preview_servers: Vec<crate::preview::PreviewServer>,
 }
@@ -250,7 +247,6 @@ impl Store {
             active_session: None,
             last_error: None,
             endpoint: None,
-            opencode_auth: None,
             protocol_drift: HashMap::new(),
             preview_servers: Vec::new(),
         }

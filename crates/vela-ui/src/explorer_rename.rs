@@ -243,6 +243,11 @@ impl VelaApp {
                     .borrow()
                     .unloaded_keys_in_directory(&request.workspace);
                 for key in missing {
+                    // Image tabs have no text buffer by design; reopening them
+                    // through the UTF-8 reader would recreate the loading error.
+                    if crate::app::image_view::is_image_path(&key.rel) {
+                        continue;
+                    }
                     self.file_request += 1;
                     if self
                         .documents

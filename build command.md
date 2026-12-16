@@ -49,11 +49,11 @@ cd "$HOME/code-repositories/vela"
 bash scripts/release-app.sh
 ```
 
-It builds the optimized release app, creates `Vela Native.app`, and reveals it
+It builds the optimized release app, creates `Vela.app`, and reveals it
 in Finder. The first release build can take several minutes; later builds reuse
 the cache. Then:
 
-1. Drag **Vela Native.app** into **Applications** (or `~/Applications`).
+1. Drag **Vela.app** into **Applications** (or `~/Applications`).
 2. Open it once from **Applications**, then drag it from **Applications** onto
    the Dock.
 3. From then on, launch it from the Dock, Launchpad, or Finder like any app.
@@ -79,7 +79,7 @@ bash scripts/release-app.sh --verify
 | Message | What to do |
 |---|---|
 | `Vela Dev is already running` | Quit it with **Cmd+Q**, then rerun `bash scripts/dev-app.sh`. |
-| `Close the running Vela app (Vela Native or Vela Dev)` | Quit every Vela window before rebuilding. |
+| `Close the running Vela app (Vela or Vela Dev)` | Quit every Vela window before rebuilding. |
 | `Preview tools are missing` | Run `bash scripts/setup-preview-toolchain.sh`, then retry. |
 | `OpenCode V2 was not found` | Install OpenCode V2, put it on `PATH`, or set `VELA_OPENCODE_BINARY=/path/to/opencode`. |
 | `Cargo was not found` | Install Rust with rustup. The scripts check `~/.cargo/bin` automatically. |

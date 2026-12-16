@@ -9,7 +9,8 @@ for window in windows {
     let layer = window[kCGWindowLayer as String] as? Int ?? -1
     if (layer == 0 || CommandLine.arguments.contains("--all-layers")) && (owner == "Vela Native" || owner == "Vela Native QA" || owner == "Vela Reference QA" || owner == "Vela" || (owner == "Electron" && title == "Vela")) {
         let pid = window[kCGWindowOwnerPID as String] as? Int ?? 0
-        let item:[String:Any] = ["id":window[kCGWindowNumber as String] ?? 0,"pid":pid,"owner":owner,"title":title,"layer":layer,"active":activePID == pid,"bounds":window[kCGWindowBounds as String] ?? [:]]
+        let bundleId = NSRunningApplication(processIdentifier: pid_t(pid))?.bundleIdentifier ?? ""
+        let item:[String:Any] = ["id":window[kCGWindowNumber as String] ?? 0,"pid":pid,"owner":owner,"title":title,"layer":layer,"active":activePID == pid,"bundle_id":bundleId,"bounds":window[kCGWindowBounds as String] ?? [:]]
         print(String(data:try! JSONSerialization.data(withJSONObject:item,options:[.sortedKeys]),encoding:.utf8)!)
     }
 }

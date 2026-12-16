@@ -19,7 +19,9 @@ pub(crate) const EXPLORER_ROW_GAP: f32 = 7.;
 pub(crate) const EXPLORER_GUIDE_X: f32 = 16.;
 /// The resting row paints no fill; hover and selection tint the whole row.
 pub(crate) fn row_fill(theme: &Theme, selected: bool, active: bool) -> gpui::Rgba {
-    if selected {
+    if theme.is_crisp() && (selected || active) {
+        theme.selected
+    } else if selected {
         mix(theme.accent, theme.panel, 0.22)
     } else if active {
         theme.selected
@@ -378,6 +380,8 @@ impl VelaApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::default();
+        let crisp = theme.is_crisp();
+        let row_height = if crisp { 30. } else { EXPLORER_ROW_HEIGHT };
         let name = rel.rsplit('/').next().unwrap_or(&rel).to_owned();
         let title = format!("{directory}/{rel}");
         let unsaved = self
@@ -420,7 +424,7 @@ impl VelaApp {
                             .min_w_0()
                             .truncate()
                             .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(if crisp { FontWeight::NORMAL } else { FontWeight::MEDIUM })
                             .text_color(theme.text)
                             .child(crate::typography::TrackedText::new(
                                 name.clone(),
@@ -444,9 +448,9 @@ impl VelaApp {
                     .id("single-file-entry")
                     .role(Role::Button)
                     .aria_label(SharedString::from(title))
-                    .h(px(EXPLORER_ROW_HEIGHT))
+                    .h(px(row_height))
                     .mx(px(6.))
-                    .pl(px(EXPLORER_ROW_PADDING_LEFT))
+                    .pl(px(if crisp { 12. } else { EXPLORER_ROW_PADDING_LEFT }))
                     .pr(px(EXPLORER_ROW_PADDING_RIGHT))
                     .flex()
                     .items_center()
@@ -479,9 +483,9 @@ impl VelaApp {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(EXPLORER_LABEL_SIZE))
+                            .text_size(px(if crisp { 14. } else { EXPLORER_LABEL_SIZE }))
                             .line_height(px(20.))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(if crisp { FontWeight::NORMAL } else { FontWeight::MEDIUM })
                             .text_color(theme.text)
                             .child(crate::typography::TrackedText::new(
                                 name.clone(),
@@ -507,6 +511,8 @@ impl VelaApp {
 
     pub(super) fn render_files_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::default();
+        let crisp = theme.is_crisp();
+        let row_height = if crisp { 30. } else { EXPLORER_ROW_HEIGHT };
         let directory = self.workspace_directory();
         if directory.is_empty() {
             return div()
@@ -608,7 +614,7 @@ impl VelaApp {
         let empty = rows.is_empty();
         let heights = rows
             .iter()
-            .map(|_| px(EXPLORER_ROW_HEIGHT))
+            .map(|_| px(row_height))
             .collect();
         let list = known_height_rows(state, heights, move |index, _, _| {
             let Some((entry, depth)) = rows.get(index) else {
@@ -641,13 +647,13 @@ impl VelaApp {
             let disclosure_debug = format!("explorer-disclosure:{}", entry.rel);
             let icon_debug = format!("explorer-icon:{}", entry.rel);
             let label_debug = format!("explorer-label:{}", entry.rel);
-            // Every shell shares this row box; only the fill differs by state.
+            // Keep the virtual list estimate and actual hit area identical.
             let mut row = div()
                 .relative()
-                .h(px(EXPLORER_ROW_HEIGHT))
+                .h(px(row_height))
                 .w_full()
                 .flex_shrink_0();
-            for ancestor in 0..*depth {
+            for ancestor in 0..if crisp { 0 } else { *depth } {
                 row = row.child(
                     div()
                         .absolute()
@@ -734,9 +740,10 @@ impl VelaApp {
                             )
                         });
                     })
-                    .ml(px(*depth as f32 * EXPLORER_INDENT))
-                    .h(px(EXPLORER_ROW_HEIGHT))
-                    .pl(px(EXPLORER_ROW_PADDING_LEFT))
+                    .when(crisp, |row| row.mx(px(6.)).rounded(px(8.)))
+                    .when(!crisp, |row| row.ml(px(*depth as f32 * EXPLORER_INDENT)))
+                    .h(px(row_height))
+                    .pl(px(if crisp { 6. + *depth as f32 * 16. } else { EXPLORER_ROW_PADDING_LEFT }))
                     .pr(px(EXPLORER_ROW_PADDING_RIGHT))
                     .flex()
                     .items_center()
@@ -744,7 +751,7 @@ impl VelaApp {
                     .cursor_pointer()
                     .bg(row_fill(&theme, selected, active))
                     .hover(move |style| {
-                        style.bg(if selected {
+                        style.bg(if selected && !crisp {
                             mix(theme.accent, theme.panel, 0.28)
                         } else {
                             theme.selected
@@ -820,9 +827,9 @@ impl VelaApp {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(EXPLORER_LABEL_SIZE))
+                            .text_size(px(if crisp { 14. } else { EXPLORER_LABEL_SIZE }))
                             .line_height(px(20.))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(if crisp { FontWeight::NORMAL } else { FontWeight::MEDIUM })
                             .text_color(theme.text)
                             .child(crate::typography::TrackedText::new(
                                 entry.name.clone(),
@@ -916,10 +923,10 @@ impl VelaApp {
                             );
                         }),
                     )
-                    .h(px(30.))
+                    .h(px(if crisp { 36. } else { 30. }))
                     .flex_shrink_0()
                     .pt(px(4.))
-                    .px(px(6.))
+                    .px(px(if crisp { 10. } else { 6. }))
                     .flex()
                     .items_center()
                     .gap(px(2.))
@@ -945,7 +952,7 @@ impl VelaApp {
                             .min_w_0()
                             .truncate()
                             .px(px(3.))
-                            .text_size(px(EXPLORER_LABEL_SIZE))
+                            .text_size(px(if crisp { 14. } else { EXPLORER_LABEL_SIZE }))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text)
                             .child(SharedString::from(root_name)),

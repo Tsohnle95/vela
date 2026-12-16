@@ -48,26 +48,6 @@ struct FoldRange {
     end: usize,
 }
 
-fn emmet_language_for(rel: &str) -> &'static str {
-    let lower = rel.to_ascii_lowercase();
-    match lower.rsplit('.').next().unwrap_or_default() {
-        "html" | "htm" => "html",
-        "css" => "css",
-        "scss" => "scss",
-        "sass" => "sass",
-        "less" => "less",
-        _ => "plaintext",
-    }
-}
-
-fn inside_script_tag(text: &str, caret: usize) -> bool {
-    let before = &text[..caret.min(text.len())];
-    let Some(open) = before.rfind("<script") else {
-        return false;
-    };
-    before.rfind("</script>").is_none_or(|close| close < open)
-}
-
 fn line_indent_width(line: &str) -> usize {
     let mut width = 0;
     for ch in line.chars() {
@@ -1301,7 +1281,7 @@ fn quick_suggestion_trigger(rel: &str, typed: char, text: &str, caret: usize) ->
         return true;
     }
     let extension = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    match extension.as_str() {
+    let triggered = match extension.as_str() {
         "css" | "scss" | "less" => typed == '-',
         "html" | "htm" | "xml" => {
             // `<` starts a tag wherever it appears; the attribute/value
@@ -1312,7 +1292,11 @@ fn quick_suggestion_trigger(rel: &str, typed: char, text: &str, caret: usize) ->
                     && crate::completion::html_caret_inside_tag(text, caret))
         }
         _ => false,
-    }
+    };
+    // An Emmet abbreviation can end in punctuation no semantic trigger knows
+    // ('!', '}', '%', ...). Ask the competitor the popup uses about the exact
+    // caret context instead of enabling every punctuation keystroke.
+    triggered || crate::completion::emmet_suggestion_at(text, caret, rel)
 }
 
 fn quick_suggestion_in_comment(text: &str, caret: usize) -> bool {
@@ -3649,6 +3633,17 @@ impl CodeEditor {
             self.documents
                 .borrow_mut()
                 .edit(&self.key, |buffer| buffer.select(range.start, range.end));
+            self.store_view_selection();
+            self.reveal_caret = true;
+        }
+        cx.notify();
+    }
+    fn apply_find_range(&mut self, range: Option<Range<usize>>, cx: &mut Context<Self>) {
+        if let Some(range) = range {
+            self.documents
+                .borrow_mut()
+                .edit(&self.key, |buffer| buffer.select(range.start, range.end));
+            self.store_view_selection();
             self.reveal_caret = true;
         }
         cx.notify();
@@ -4372,8 +4367,14 @@ impl CodeEditor {
             .into_any_element()
     }
     fn next_find(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let from = self.read(|buffer| buffer.selection().end).unwrap_or(0);
-        self.select_find(from, false, cx);
+        let range = self
+            .read(|buffer| {
+                self.find_pattern
+                    .as_ref()
+                    .and_then(|pattern| pattern.next_after(buffer.text(), &buffer.selection()))
+            })
+            .flatten();
+        self.apply_find_range(range, cx);
     }
     fn previous_find(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let from = self.read(|buffer| buffer.selection().start).unwrap_or(0);
@@ -4530,6 +4531,7 @@ impl CodeEditor {
                     theme.text.opacity(0.)
                 })
                 .hover(|style| style.bg(theme.text.opacity(0.08)))
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
                 .child(text)
                 .into_any_element()
@@ -5715,6 +5717,7 @@ impl CodeEditor {
             self.documents
                 .borrow_mut()
                 .edit(&self.key, |buffer| buffer.select(start, end));
+            self.store_view_selection();
             cx.notify();
             return;
         }
@@ -5758,6 +5761,7 @@ impl CodeEditor {
             self.documents
                 .borrow_mut()
                 .edit(&self.key, |buffer| buffer.select(start, end));
+            self.store_view_selection();
             cx.notify();
             return;
         }
@@ -5802,6 +5806,7 @@ impl CodeEditor {
             self.documents
                 .borrow_mut()
                 .edit(&self.key, |buffer| buffer.select(start, end));
+            self.store_view_selection();
             cx.notify();
             return;
         }
@@ -5864,6 +5869,7 @@ impl CodeEditor {
             self.documents
                 .borrow_mut()
                 .edit(&self.key, |buffer| buffer.select(start, end));
+            self.store_view_selection();
             cx.notify();
             return;
         }
@@ -6099,6 +6105,14 @@ impl CodeEditor {
     /// at the row's text origin, while `gutter` records whether the point was
     /// left of it, i.e. over the line-number lane rather than the code.
     fn line_hit(&self, position: Point<Pixels>) -> Option<LineHit> {
+        self.line_hit_within_bands(position, true)
+    }
+    /// The same hit test, optionally restricted to the painted line bands.
+    /// A point past the last painted line otherwise clamps to the nearest
+    /// line, which is right for clicks in the padding below the document but
+    /// wrong for arrow navigation: there it must mean "that row is not
+    /// painted yet", not "the caret is still on the last visible line".
+    fn line_hit_within_bands(&self, position: Point<Pixels>, clamp: bool) -> Option<LineHit> {
         let painted = self.painted.borrow();
         // Paint bounds and mouse positions are both window-space in GPUI, but
         // anchor both to the editor's own origin before comparing so a pane
@@ -6136,11 +6150,13 @@ impl CodeEditor {
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .or_else(|| {
-                painted.iter().min_by(|(_, left), (_, right)| {
-                    distance(left)
-                        .partial_cmp(&distance(right))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
+                clamp.then(|| {
+                    painted.iter().min_by(|(_, left), (_, right)| {
+                        distance(left)
+                            .partial_cmp(&distance(right))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                })?
             })?;
         let text_x = line.origin.x - origin.x;
         let line_height = height(line);
@@ -6163,6 +6179,15 @@ impl CodeEditor {
         };
         let display = line.display_at(hit.x, hit.y);
         Self::line_source_index(line, display)
+    }
+    /// Resolves a window point only when it lies inside a painted line band.
+    /// Arrow navigation uses this instead of `index_at` so a target row just
+    /// below the viewport is not silently clamped back onto the caret's line.
+    fn index_at_painted(&self, position: Point<Pixels>) -> Option<usize> {
+        let hit = self.line_hit_within_bands(position, false)?;
+        let painted = self.painted.borrow();
+        let line = painted.get(&hit.line)?;
+        Some(Self::line_source_index(line, line.display_at(hit.x, hit.y)))
     }
     /// Shared left-click behavior: caret placement plus the focus/menu state
     /// resets that used to live only on the editor root. Row handlers and the
@@ -6194,9 +6219,12 @@ impl CodeEditor {
                     b.line_edge(false, false, false);
                     b.line_edge(true, false, true);
                 } else if click_count == 2 {
-                    b.move_to(index, false);
-                    b.horizontal(false, false, true);
-                    b.horizontal(true, true, true);
+                    // Monaco expands the run under the pointer: a word, a
+                    // whitespace run, or a punctuation run. Jumping to the
+                    // previous word start made a double-click beside a word
+                    // highlight that word instead of the run under the cursor.
+                    let range = double_click_range(b.text(), index);
+                    b.select(range.start, range.end);
                 } else {
                     b.move_to(index, shift);
                 }
@@ -6578,6 +6606,17 @@ impl CodeEditor {
         let usable = (f32::from(bounds.size.height) - 10. + f32::from(scroll.offset_in_item))
             .max(LINE_HEIGHT);
         let rows = ((usable / LINE_HEIGHT).ceil() as usize).max(1);
+        // A wrapped logical line is several visual rows tall while still
+        // counting as one list item; take the extra rows already painted in
+        // this window out of the estimate so it does not claim lines below
+        // the actual viewport are visible. Unpainted (new) lines have no
+        // entry here and keep the old estimate.
+        let painted = self.painted.borrow();
+        let extra: usize = (scroll.item_ix..scroll.item_ix + rows)
+            .filter_map(|line| painted.get(&line))
+            .map(|line| line.rows.len().saturating_sub(1))
+            .sum();
+        let rows = rows.saturating_sub(extra).max(1);
         Some(scroll.item_ix..scroll.item_ix + rows)
     }
     fn menu_key(&mut self, key: &str, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -6648,7 +6687,9 @@ impl CodeEditor {
         if prefix == current
             && !crate::completion::in_html_name_context(&text, caret, &self.key.rel)
         {
-            items.retain(|item| item.label != current);
+            // Emmet's label is the abbreviation being typed; accepting it
+            // expands that same text instead of echoing the label.
+            items.retain(|item| item.emmet || item.label != current);
         }
         if items.is_empty() {
             self.close_completion(cx);
@@ -6740,7 +6781,9 @@ impl CodeEditor {
         if prefix == current
             && !crate::completion::in_html_name_context(&text, caret, &self.key.rel)
         {
-            items.retain(|item| item.label != current);
+            // Emmet's label is the abbreviation being typed; accepting it
+            // expands that same text instead of echoing the label.
+            items.retain(|item| item.emmet || item.label != current);
         }
         if items.is_empty() {
             self.close_completion(cx);
@@ -7727,11 +7770,11 @@ impl CodeEditor {
         if marked || !selection.is_empty() {
             return false;
         }
-        let language = emmet_language_for(&self.key.rel);
+        let language = crate::emmet::language_for_path(&self.key.rel);
         if language == "plaintext" {
             return false;
         }
-        if language == "html" && inside_script_tag(&text, selection.start) {
+        if language == "html" && crate::completion::inside_script_tag(&text, selection.start) {
             return false;
         }
         let line_start = text[..selection.start]
@@ -8356,8 +8399,14 @@ impl CodeEditor {
                                     -LINE_HEIGHT * 0.5
                                 }),
                         );
-                        let target = self.index_at(point);
-                        self.edit(|b| b.move_to(target, shift), cx);
+                        if let Some(target) = self.index_at_painted(point) {
+                            self.edit(|b| b.move_to(target, shift), cx);
+                        } else {
+                            // The target row is not painted (it is just below
+                            // the viewport); a logical-line move and the
+                            // reveal pass will bring it into view.
+                            self.edit(|b| b.vertical(down, shift), cx);
+                        }
                     } else {
                         self.edit(|b| b.vertical(down, shift), cx);
                     }
@@ -9543,6 +9592,62 @@ fn bracket_display_runs(
         segments.push((cursor, text_len - cursor, None));
     }
     segments
+}
+
+/// Character class a double-click that starts on `c` expands over. Newlines
+/// never join a run, so no double-click selection crosses a line break.
+fn double_click_class(c: char) -> u8 {
+    if c == '\n' || c == '\r' {
+        0
+    } else if c.is_whitespace() {
+        1
+    } else if c.is_alphanumeric() || c == '_' {
+        2
+    } else {
+        3
+    }
+}
+
+/// The range a double-click at `index` selects: the word, the contiguous
+/// whitespace run, or the punctuation run under the pointer, matching
+/// Monaco's word helper. Runs never cross a newline, and every offset is
+/// snapped to a char boundary so non-ASCII text cannot split a character.
+fn double_click_range(text: &str, index: usize) -> Range<usize> {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    // At the end of a line (or on its newline) measure from the line's last
+    // character, so a double-click past the final glyph still selects text.
+    let mut anchor = index;
+    if anchor == text.len() || matches!(text[anchor..].chars().next(), Some('\n' | '\r')) {
+        let Some(prev) = text[..anchor].chars().next_back() else {
+            return index..index;
+        };
+        if prev == '\n' || prev == '\r' {
+            return index..index;
+        }
+        anchor -= prev.len_utf8();
+    }
+    let ch = text[anchor..].chars().next().expect("anchored on a char");
+    let class = double_click_class(ch);
+    let same = |c: char| double_click_class(c) == class;
+    let mut start = anchor;
+    for (offset, c) in text[..anchor].char_indices().rev() {
+        if !same(c) {
+            break;
+        }
+        start = offset;
+    }
+    let tail = anchor + ch.len_utf8();
+    let mut end = tail;
+    for (offset, c) in text[tail..].char_indices() {
+        if !same(c) {
+            break;
+        }
+        end = tail + offset + c.len_utf8();
+    }
+    start..end
 }
 
 /// Display text for one logical line and its display→source map.
@@ -18657,6 +18762,16 @@ mod tests {
         assert!(quick_suggestion_trigger("x.html", '<', "alpha beta", 10));
         assert!(!quick_suggestion_trigger("x.html", '>', "<link >", 8));
 
+        // Valid Emmet abbreviations that end in punctuation still schedule the
+        // popup, but only in the same eligible contexts as the provider.
+        assert!(quick_suggestion_trigger("x.html", '!', "!", 1));
+        assert!(quick_suggestion_trigger("x.html", '}', "div{Hi}", 7));
+        assert!(quick_suggestion_trigger("x.css", '%', ".x { w50%", 9));
+        assert!(!quick_suggestion_trigger("x.html", '>', "ul>", 3));
+        assert!(!quick_suggestion_trigger("x.css", '%', "w50%", 4));
+        assert!(!quick_suggestion_trigger("x.html", '!', "<script>\n!", 10));
+        assert!(!quick_suggestion_trigger("x.html", '!', "<!-- !", 6));
+
         assert!(quick_suggestion_in_comment("// value", 4));
         assert!(!quick_suggestion_in_comment("value // note", 3));
         assert!(!quick_suggestion_in_comment("\"value\"", 2));
@@ -19579,6 +19694,192 @@ mod tests {
             retained.borrow().get(&key).unwrap().buffer.selection(),
             text.rfind("<li>").unwrap() + 4..text.rfind("<li>").unwrap() + 4
         );
+    }
+
+
+    #[gpui::test]
+    fn typing_emmet_doctype_opens_completion_and_accepting_expands_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (editor, cx, documents, key) = html_typing_editor(cx, "doctype.html", "");
+        draw_html_editor(&editor, cx);
+        html_keystrokes(cx, "!");
+        assert_eq!(html_text(&documents, &key), "!", "typing must not auto-expand");
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.completion_open, "typing ! opens the completion popup");
+            assert_eq!(editor.completion_selected, 0);
+            assert_eq!(
+                editor.completion_items.first().map(|item| item.label.as_str()),
+                Some("!")
+            );
+            assert!(editor.completion_items[0].emmet);
+            assert_eq!(editor.completion_range, 0..1);
+        });
+        assert!(cx.debug_bounds("editor-completion-0").is_some());
+
+        let expansion = crate::emmet::emmet_expansion_at("!", "html").unwrap();
+        let insertion = crate::emmet::emmet_insertion(&expansion.snippet);
+        cx.simulate_keystrokes("enter");
+        draw_html_editor(&editor, cx);
+        assert_eq!(html_text(&documents, &key), insertion.text);
+        assert_eq!(html_caret(&documents, &key), insertion.caret);
+        assert!(insertion.text.contains("<title>Document</title>"));
+        assert!(!editor.read_with(cx, |editor, _| editor.completion_open));
+    }
+
+    #[gpui::test]
+    fn emmet_doctype_is_available_from_manual_completion_and_accepts_with_tab(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let expansion = crate::emmet::emmet_expansion_at("!", "html").unwrap();
+        let insertion = crate::emmet::emmet_insertion(&expansion.snippet);
+        let (text, caret, open) = accept_quick_completion(cx, "doctype-tab.html", "!", "tab");
+        assert_eq!(text, insertion.text);
+        assert_eq!(caret, insertion.caret);
+        assert!(!open);
+    }
+
+    #[gpui::test]
+    fn emmet_doctype_completion_accepts_with_a_mouse_click(cx: &mut gpui::TestAppContext) {
+        let (editor, cx, documents, key) = html_typing_editor(cx, "doctype-click.html", "!");
+        draw_html_editor(&editor, cx);
+        cx.simulate_keystrokes("ctrl-space");
+        draw_html_editor(&editor, cx);
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.completion_open);
+            assert_eq!(
+                editor.completion_items.first().map(|item| item.label.as_str()),
+                Some("!")
+            );
+            assert!(editor.completion_items[0].emmet);
+        });
+        let row = cx
+            .debug_bounds("editor-completion-0")
+            .expect("Emmet completion row");
+        cx.simulate_click(row.center(), Modifiers::default());
+        draw_html_editor(&editor, cx);
+        let expansion = crate::emmet::emmet_expansion_at("!", "html").unwrap();
+        let insertion = crate::emmet::emmet_insertion(&expansion.snippet);
+        assert_eq!(html_text(&documents, &key), insertion.text);
+        assert_eq!(html_caret(&documents, &key), insertion.caret);
+    }
+
+    #[gpui::test]
+    fn typing_emmet_abbreviation_keeps_the_expanding_suggestion_selected(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (editor, cx, documents, key) = html_typing_editor(cx, "list.html", "");
+        draw_html_editor(&editor, cx);
+        html_keystrokes(cx, "ul>li*3");
+        assert_eq!(html_text(&documents, &key), "ul>li*3");
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.completion_open, "popup survives the abbreviation");
+            assert_eq!(editor.completion_selected, 0);
+            assert_eq!(
+                editor.completion_items.first().map(|item| item.label.as_str()),
+                Some("ul>li*3")
+            );
+            assert!(editor.completion_items[0].emmet);
+            assert_eq!(editor.completion_range, 0..7);
+        });
+        cx.simulate_keystrokes("enter");
+        draw_html_editor(&editor, cx);
+        let expected = "<ul>\n\t<li></li>\n\t<li></li>\n\t<li></li>\n</ul>";
+        assert_eq!(html_text(&documents, &key), expected);
+        assert_eq!(
+            html_caret(&documents, &key),
+            expected.rfind("<li>").unwrap() + 4
+        );
+    }
+
+    #[gpui::test]
+    fn typing_css_emmet_shorthand_opens_completion_and_expands_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (editor, cx, documents, key) = html_typing_editor(cx, "shorthand.css", "");
+        draw_html_editor(&editor, cx);
+        html_keystrokes(cx, ".x { m10");
+        assert_eq!(html_text(&documents, &key), ".x { m10}");
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.completion_open);
+            assert_eq!(editor.completion_selected, 0);
+            assert_eq!(
+                editor.completion_items.first().map(|item| item.label.as_str()),
+                Some("m10")
+            );
+            assert!(editor.completion_items[0].emmet);
+            assert_eq!(editor.completion_items[0].insert, "margin: 10px;");
+            assert_eq!(editor.completion_range, 5..8);
+        });
+        cx.simulate_keystrokes("enter");
+        draw_html_editor(&editor, cx);
+        assert_eq!(html_text(&documents, &key), ".x { margin: 10px;}");
+        assert_eq!(html_caret(&documents, &key), ".x { margin: 10px;".len());
+    }
+
+    #[gpui::test]
+    fn emmet_suggestions_keep_tag_completion_and_stay_out_of_other_contexts(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // Existing HTML tag completion still owns the start-tag context: no
+        // Emmet duplicate and no doubled '<div'.
+        let (editor, cx, documents, key) = html_typing_editor(cx, "snippet.html", "");
+        draw_html_editor(&editor, cx);
+        html_keystrokes(cx, "<di");
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.completion_open);
+            assert_eq!(
+                editor.completion_items.first().map(|item| item.label.as_str()),
+                Some("div")
+            );
+            assert!(editor.completion_items.iter().all(|item| !item.emmet));
+        });
+        cx.simulate_keystrokes("enter");
+        draw_html_editor(&editor, cx);
+        assert_eq!(html_text(&documents, &key), "<div></div>");
+        assert_eq!(html_caret(&documents, &key), 5);
+
+        // Typing after a completed tag suggests the new abbreviation only, not
+        // the already-open tag as an Emmet chain.
+        let (editor, cx, documents, key) = html_typing_editor(cx, "after-tag.html", "<div>");
+        draw_html_editor(&editor, cx);
+        html_keystrokes(cx, "p");
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.completion_open);
+            assert_eq!(
+                editor.completion_items.first().map(|item| item.label.as_str()),
+                Some("p")
+            );
+            assert!(editor.completion_items[0].emmet);
+        });
+        cx.simulate_keystrokes("enter");
+        draw_html_editor(&editor, cx);
+        assert_eq!(html_text(&documents, &key), "<div><p></p>");
+        assert_eq!(html_caret(&documents, &key), 8);
+
+        for (rel, source) in [
+            ("script.html", "<script>\n"),
+            ("comment.html", "<!-- "),
+            ("plain.txt", ""),
+        ] {
+            let (editor, cx, documents, key) = html_typing_editor(cx, rel, source);
+            draw_html_editor(&editor, cx);
+            html_keystrokes(cx, "!");
+            assert_eq!(html_text(&documents, &key), format!("{source}!"));
+            assert!(
+                !editor.read_with(cx, |editor, _| editor.completion_open),
+                "no Emmet popup in {rel}"
+            );
+        }
+
+        let (editor, cx, documents, key) =
+            html_typing_editor(cx, "value.css", ".x { display: ");
+        draw_html_editor(&editor, cx);
+        html_keystrokes(cx, "m10");
+        assert_eq!(html_text(&documents, &key), ".x { display: m10");
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.completion_items.iter().all(|item| !item.emmet));
+        });
     }
 
     #[gpui::test]
@@ -21813,4 +22114,394 @@ mod tests {
         );
     }
 
+    /// The CSS layout from the report: line 40 is empty between a closing
+    /// declaration at 38 and `h1 {` at 41. Arrow-down from line 40 must land
+    /// on 41, not be swallowed by the viewport edge or skip further down.
+    #[gpui::test]
+    fn arrow_down_from_blank_line_40_advances_to_the_next_css_line(
+        cx: &mut TestAppContext,
+    ) {
+        use super::*;
+        let mut lines: Vec<String> = (0..36)
+            .map(|i| format!("/* filler {i} */"))
+            .collect();
+        lines.push("}".into()); // line 37
+        lines.push("  margin-bottom: 22px;".into()); // line 38
+        lines.push(String::new()); // line 39
+        lines.push(String::new()); // line 40
+        lines.push("h1 {".into()); // line 41
+        lines.push("  font-size: 18px;".into()); // line 42
+        lines.push("  font-weight: 400;".into()); // line 43
+        lines.push("}".into()); // line 44
+        lines.push("}".into()); // line 45
+        assert_eq!(lines[39], "", "fixture line 40 must be the blank line");
+        assert_eq!(lines[40], "h1 {");
+        let source = lines.join("\n");
+        let window_size = size(px(675.), px(500.));
+        let (editor, cx) = click_test_editor(cx, "site.css", &source, window_size);
+        draw_click_test_editor(&editor, cx, window_size);
+        let starts = editor.read_with(cx, |e, _| e.starts.clone());
+        editor.update(cx, |e, cx| e.edit(|b| b.select(starts[39], starts[39]), cx));
+        draw_click_test_editor(&editor, cx, window_size);
+        editor.read_with(cx, |e, _| {
+            assert_eq!(e.line_of_offset(e.read(|b| b.caret()).unwrap()), 39);
+            assert!(
+                !e.painted.borrow().contains_key(&40),
+                "precondition: the h1 row is below the painted viewport"
+            );
+        });
+        cx.simulate_keystrokes("down");
+        draw_click_test_editor(&editor, cx, window_size);
+        editor.read_with(cx, |e, _| {
+            let caret = e.read(|b| b.caret()).unwrap();
+            assert_eq!(
+                e.line_of_offset(caret),
+                40,
+                "down from blank line 40 must land on `h1 {{` (line 41), not stay or skip"
+            );
+            assert_eq!(caret, e.starts[40]);
+            let position = e.position_at(caret).expect("the h1 line is painted after reveal");
+            let bounds = e.bounds.expect("paint records bounds");
+            assert!(
+                position.y >= bounds.top()
+                    && position.y + px(LINE_HEIGHT) <= bounds.bottom() + px(0.5),
+                "the revealed line sits in the viewport: {position:?} in {bounds:?}"
+            );
+        });
+        for expected in [41usize, 42, 43, 44] {
+            cx.simulate_keystrokes("down");
+            draw_click_test_editor(&editor, cx, window_size);
+            editor.read_with(cx, |e, _| {
+                assert_eq!(
+                    e.line_of_offset(e.read(|b| b.caret()).unwrap()),
+                    expected,
+                    "down must walk one line at a time without skipping"
+                );
+            });
+        }
+    }
+
+    /// Wrapped rows are taller than the uniform LINE_HEIGHT stride, so the
+    /// viewport's logical-line range has to subtract the extra rows that were
+    /// actually painted. Otherwise a reveal decides a below-viewport caret
+    /// line is visible and never scrolls it in.
+    #[gpui::test]
+    fn revealing_a_line_after_a_wrapped_row_actually_scrolls_it_into_view(
+        cx: &mut TestAppContext,
+    ) {
+        use super::*;
+        let mut lines: Vec<String> = (0..37).map(|i| format!("/* filler {i} */")).collect();
+        lines[20] = format!("    /* {} */", "wrapped-word ".repeat(70));
+        lines.push("  margin-bottom: 22px;".into());
+        lines.push(String::new());
+        lines.push(String::new());
+        lines.push("h1 {".into());
+        lines.push("  font-size: 18px;".into());
+        lines.push("  font-weight: 400;".into());
+        lines.push("}".into());
+        lines.push("}".into());
+        let source = lines.join("\n");
+        let window_size = size(px(675.), px(500.));
+        let (editor, cx) = click_test_editor(cx, "wrapped.css", &source, window_size);
+        draw_click_test_editor(&editor, cx, window_size);
+        editor.update(cx, |e, _| {
+            e.list.scroll_to(ListOffset {
+                item_ix: 14,
+                offset_in_item: px(0.),
+            });
+        });
+        draw_click_test_editor(&editor, cx, window_size);
+        editor.read_with(cx, |e, _| {
+            let painted = e.painted.borrow();
+            assert!(
+                painted.get(&20).is_some_and(|line| line.rows.len() > 1),
+                "the fixture line must wrap"
+            );
+            assert!(
+                !painted.contains_key(&38),
+                "line 39 starts below the real viewport"
+            );
+        });
+        let off = editor.read_with(cx, |e, _| e.starts[38]);
+        editor.update(cx, |e, cx| e.edit(|b| b.select(off, off), cx));
+        draw_click_test_editor(&editor, cx, window_size);
+        editor.read_with(cx, |e, _| {
+            let caret = e.read(|b| b.caret()).unwrap();
+            assert_eq!(e.line_of_offset(caret), 38);
+            assert!(
+                e.painted.borrow().contains_key(&38),
+                "the revealed line is painted after the scroll"
+            );
+            let position = e.position_at(caret).expect("the revealed caret has a painted position");
+            let bounds = e.bounds.expect("paint records bounds");
+            assert!(
+                position.y >= bounds.top() && position.y + px(LINE_HEIGHT) <= bounds.bottom(),
+                "the caret row is inside the viewport: {position:?} in {bounds:?}"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn find_selection_and_cycling_work_in_per_view_editor(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let key = DocumentKey::new("/fixture".into(), "find-per-view.txt".into());
+        let documents = Rc::new(RefCell::new(Documents::default()));
+        let source = "alpha needle beta\nneedle again\nend needle";
+        documents.borrow_mut().open(1, key.clone(), true);
+        documents
+            .borrow_mut()
+            .finish_load(1, &key.rel, Some(source.into()));
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let editor = CodeEditor::new(key.clone(), documents, cx);
+            window.focus(&editor.focus, cx);
+            editor
+        });
+        editor.update(cx, |editor, _| editor.set_per_view_selection(true));
+        cx.simulate_resize(size(px(675.), px(500.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..3 {
+                cx.draw(point(px(0.), px(0.)), size(px(675.), px(500.)), |_, _| {
+                    editor.clone().into_any_element()
+                });
+            }
+        };
+        draw(cx);
+        cx.simulate_keystrokes("cmd-f");
+        draw(cx);
+        let query = editor.read_with(cx, |editor, _| editor.find_query.clone());
+        cx.update(|window, cx| {
+            query.update(cx, |input, cx| {
+                input.replace_text_in_range(None, "needle", window, cx)
+            })
+        });
+        draw(cx);
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(editor.find_matches.ranges, vec![6..12, 18..24, 35..41]);
+            assert_eq!(
+                editor.view_selection(),
+                6..12,
+                "typing the query must select the first match in a per-view editor"
+            );
+        });
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(editor.view_selection(), 18..24, "Enter must advance to the next match");
+        });
+        cx.simulate_keystrokes("shift-enter");
+        draw(cx);
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(editor.view_selection(), 6..12, "Shift-Enter must go back");
+        });
+        for expected in [18..24, 35..41, 6..12] {
+            cx.simulate_keystrokes("enter");
+            draw(cx);
+            editor.read_with(cx, |editor, _| assert_eq!(editor.view_selection(), expected));
+        }
+    }
+
+    #[gpui::test]
+    fn find_option_click_keeps_query_focus_and_typing(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let key = DocumentKey::new("/fixture".into(), "find-focus.txt".into());
+        let documents = Rc::new(RefCell::new(Documents::default()));
+        documents.borrow_mut().open(1, key.clone(), true);
+        documents
+            .borrow_mut()
+            .finish_load(1, &key.rel, Some("needle needle".into()));
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let editor = CodeEditor::new(key.clone(), documents, cx);
+            window.focus(&editor.focus, cx);
+            editor
+        });
+        cx.simulate_resize(size(px(675.), px(500.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..3 {
+                cx.draw(point(px(0.), px(0.)), size(px(675.), px(500.)), |_, _| {
+                    editor.clone().into_any_element()
+                });
+            }
+        };
+        draw(cx);
+        cx.simulate_keystrokes("cmd-f");
+        draw(cx);
+        let query = editor.read_with(cx, |editor, _| editor.find_query.clone());
+        cx.update(|window, cx| {
+            query.update(cx, |input, cx| {
+                input.replace_text_in_range(None, "needle", window, cx)
+            })
+        });
+        draw(cx);
+        let click = cx.debug_bounds("find-case").unwrap().center();
+        cx.simulate_click(click, Modifiers::default());
+        draw(cx);
+        assert!(editor.read_with(cx, |editor, _| editor.find_options.match_case));
+        let focused = cx.update(|window, cx| query.focus_handle(cx).is_focused(window));
+        assert!(focused, "clicking a find option must not move keyboard focus off the query input");
+        let before = query.read_with(cx, |input, _| input.buffer.text().to_owned());
+        cx.simulate_keystrokes("x");
+        draw(cx);
+        let after = query.read_with(cx, |input, _| input.buffer.text().to_owned());
+        assert_eq!(after, format!("{before}x"), "typing after clicking a find option must still reach the Find query");
+    }
+
+    #[gpui::test]
+    fn zero_width_regex_find_cycles_through_boundaries(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let key = DocumentKey::new("/fixture".into(), "find-zero-width.txt".into());
+        let documents = Rc::new(RefCell::new(Documents::default()));
+        documents.borrow_mut().open(1, key.clone(), true);
+        documents.borrow_mut().finish_load(1, &key.rel, Some("one two".into()));
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let editor = CodeEditor::new(key.clone(), documents, cx);
+            window.focus(&editor.focus, cx);
+            editor
+        });
+        editor.update(cx, |editor, _| editor.set_per_view_selection(true));
+        cx.simulate_resize(size(px(675.), px(500.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..3 {
+                cx.draw(point(px(0.), px(0.)), size(px(675.), px(500.)), |_, _| {
+                    editor.clone().into_any_element()
+                });
+            }
+        };
+        draw(cx);
+        cx.simulate_keystrokes("cmd-f");
+        draw(cx);
+        let regex = cx.debug_bounds("find-regex").unwrap().center();
+        cx.simulate_click(regex, Modifiers::default());
+        draw(cx);
+        let query = editor.read_with(cx, |editor, _| editor.find_query.clone());
+        cx.update(|window, cx| {
+            query.update(cx, |input, cx| {
+                input.replace_text_in_range(None, r"\b", window, cx)
+            })
+        });
+        draw(cx);
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.find_options.regex);
+            assert_eq!(editor.view_selection(), 0..0);
+            assert_eq!(editor.find_matches.ranges.len(), 4);
+        });
+        for expected in [3..3, 4..4, 7..7, 0..0] {
+            cx.simulate_keystrokes("enter");
+            draw(cx);
+            editor.read_with(cx, |editor, _| assert_eq!(editor.view_selection(), expected));
+        }
+        cx.simulate_keystrokes("shift-enter");
+        draw(cx);
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(editor.view_selection(), 7..7, "Shift-Enter wraps to the last zero-width boundary");
+        });
+    }
+
+    #[gpui::test]
+    fn find_match_selection_commands_keep_per_view_selection(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let key = DocumentKey::new("/fixture".into(), "occurrence-per-view.txt".into());
+        let documents = Rc::new(RefCell::new(Documents::default()));
+        documents.borrow_mut().open(1, key.clone(), true);
+        documents.borrow_mut().finish_load(1, &key.rel, Some("one two one one".into()));
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let editor = CodeEditor::new(key.clone(), documents, cx);
+            window.focus(&editor.focus, cx);
+            editor
+        });
+        editor.update(cx, |editor, _| editor.set_per_view_selection(true));
+        cx.simulate_resize(size(px(675.), px(500.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..3 {
+                cx.draw(point(px(0.), px(0.)), size(px(675.), px(500.)), |_, _| {
+                    editor.clone().into_any_element()
+                });
+            }
+        };
+        draw(cx);
+        for (name, call) in [
+            ("add_next_occurrence", CodeEditor::add_next_occurrence as fn(&mut CodeEditor, &mut Context<CodeEditor>)),
+            ("add_previous_occurrence", CodeEditor::add_previous_occurrence),
+            ("move_selection_to_next_find_match", CodeEditor::move_selection_to_next_find_match),
+            ("move_selection_to_previous_find_match", CodeEditor::move_selection_to_previous_find_match),
+        ] {
+            editor.update(cx, |e, cx| e.edit(|b| b.select(0, 0), cx));
+            draw(cx);
+            editor.update(cx, call);
+            draw(cx);
+            assert_eq!(
+                editor.read_with(cx, |e, _| e.view_selection()),
+                0..3,
+                "{name} must keep the word selection in a per-view editor"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn double_click_selects_the_whitespace_and_punctuation_runs(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::*;
+        let window_size = size(px(675.), px(400.));
+        let source = "alpha   ===== beta;\n    \nend";
+        let (editor, cx) = click_test_editor(cx, "double-runs.txt", source, window_size);
+        draw_click_test_editor(&editor, cx, window_size);
+        let row = cx.debug_bounds("editor-row-0").expect("first row");
+        let xs = [6usize, 10, 16].map(|index| {
+            point(
+                editor.read_with(&*cx, |editor, _| {
+                    let painted = editor.painted.borrow();
+                    let line = painted.get(&0).expect("first line");
+                    line.origin.x + line.layout.unwrapped_layout.x_for_index(index)
+                }),
+                row.center().y,
+            )
+        });
+        for (click, expected, label) in [
+            (xs[0], 5..8, "whitespace run"),
+            (xs[1], 8..13, "punctuation run"),
+            (xs[2], 14..18, "word"),
+        ] {
+            cx.simulate_event(gpui::MouseDownEvent {
+                button: MouseButton::Left,
+                position: click,
+                modifiers: Modifiers::default(),
+                click_count: 2,
+                first_mouse: false,
+            });
+            cx.simulate_mouse_up(click, MouseButton::Left, Modifiers::default());
+            draw_click_test_editor(&editor, cx, window_size);
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(
+                    editor.read(|b| b.selection()),
+                    Some(expected.clone()),
+                    "double-click {label} must select its own run"
+                );
+            });
+        }
+        // A whitespace-only line selects its own run without spilling across
+        // the surrounding newlines.
+        let blank_row = cx.debug_bounds("editor-row-1").expect("whitespace line");
+        let blank_x = editor.read_with(&*cx, |editor, _| {
+            let painted = editor.painted.borrow();
+            let line = painted.get(&1).expect("whitespace line");
+            line.origin.x + line.layout.unwrapped_layout.x_for_index(2)
+        });
+        let click = point(blank_x, blank_row.center().y);
+        cx.simulate_event(gpui::MouseDownEvent {
+            button: MouseButton::Left,
+            position: click,
+            modifiers: Modifiers::default(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_mouse_up(click, MouseButton::Left, Modifiers::default());
+        draw_click_test_editor(&editor, cx, window_size);
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(
+                editor.read(|b| b.selection()),
+                Some(20..24),
+                "a whitespace run stops at the line's newline"
+            );
+        });
+    }
 }

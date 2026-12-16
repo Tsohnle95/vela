@@ -133,6 +133,7 @@ pub struct BrowserHost {
 #[derive(Clone, Debug)]
 pub enum BrowserEvent {
     Title(String),
+    ZoomKey(&'static str),
     Loading { url: String, loading: bool },
     Failed(String),
     External(String),
@@ -143,10 +144,20 @@ pub enum BrowserEvent {
     },
 }
 
+pub fn shortcut_zoom(current: f64, key: &str) -> Option<f64> {
+    Some(match key {
+        "+" | "=" => (current + 0.1).min(3.0),
+        "-" | "_" => (current - 0.1).max(0.5),
+        "0" => 1.0,
+        _ => return None,
+    })
+}
+
 impl BrowserHost {
     pub fn new(window: &gpui::Window, url: &str, profile: &BrowserProfile) -> anyhow::Result<Self> {
         let (sender, events) = mpsc::channel();
         let title_sender = sender.clone();
+        let zoom_sender = sender.clone();
         let external_sender = sender.clone();
         let download_sender = sender.clone();
         #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -161,6 +172,26 @@ impl BrowserHost {
             .with_devtools(cfg!(debug_assertions))
             .with_navigation_handler(|url| allowed_url(&url))
             .with_initialization_script_for_main_only(PERMISSION_ISOLATION_SCRIPT, false)
+            // WKWebView owns keyboard events while a page has focus. Accept
+            // only fixed zoom operations, never arbitrary application input.
+            .with_initialization_script_for_main_only(r#"
+                window.addEventListener('keydown', event => {
+                    if (!event.isTrusted || !(event.ctrlKey || event.metaKey) || event.altKey ||
+                        !['+', '=', '-', '_', '0'].includes(event.key)) return;
+                    event.preventDefault();
+                    event.stopImmediatePropagation();
+                    window.ipc.postMessage('vela-zoom:' + event.key);
+                }, true);
+            "#, false)
+            .with_ipc_handler(move |request| {
+                let key = match request.body().as_str() {
+                    "vela-zoom:+" | "vela-zoom:=" => "+",
+                    "vela-zoom:-" | "vela-zoom:_" => "-",
+                    "vela-zoom:0" => "0",
+                    _ => return,
+                };
+                let _ = zoom_sender.send(BrowserEvent::ZoomKey(key));
+            })
             .with_permission_handler(|_| wry::PermissionResponse::Deny)
             .with_download_started_handler(|url, path| {
                 if !download_allowed(&url) {
@@ -584,6 +615,16 @@ mod tests {
         popup_action, safe_external_url, unique_download_path,
     };
     use std::path::Path;
+
+    #[test]
+    fn zoom_keys_are_bounded_and_reset_per_page() {
+        use super::shortcut_zoom;
+        assert_eq!(shortcut_zoom(1., "="), Some(1.1));
+        assert_eq!(shortcut_zoom(3., "+"), Some(3.));
+        assert_eq!(shortcut_zoom(0.5, "-"), Some(0.5));
+        assert_eq!(shortcut_zoom(1.7, "0"), Some(1.));
+        assert_eq!(shortcut_zoom(1., "a"), None);
+    }
 
     #[test]
     fn address_field_matches_original_search_host_and_policy_behavior() {

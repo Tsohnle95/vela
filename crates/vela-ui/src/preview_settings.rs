@@ -102,13 +102,9 @@ impl VelaApp {
         let mut list = div().w_full().min_w_0().flex().flex_col();
         if count == 0 {
             list = list.child(
-                div()
-                    .px(px(20.))
-                    .py(px(32.))
-                    .text_size(px(12.))
-                    .text_color(theme.faint)
-                    .text_center()
-                    .child("Start a preview from the server button in the terminal tray."),
+                setting_row("No previews running",
+                    "Start a preview with the server button in the terminal tray.",
+                    glyph("server", 16., theme.dim)),
             );
         }
         for (index, server) in self.preview_servers.iter().enumerate() {
@@ -159,9 +155,7 @@ impl VelaApp {
             );
         }
         let body=div().w_full().min_w_0().flex().flex_col()
-            .child(crate::settings::callout(if count==0 {"No servers running".to_owned()} else {
-                format!("{count} server{} running",if count==1 {""}else{"s"})
-            },"Vite previews run on loopback ports while Vela is open and stop when you quit. Stop one here to release its port immediately."))
+            .when(count > 0, |body| body.child(settings_group_title("Running previews")))
             .child(settings_list(list))
             .when(count>1,|body|body.child(
                 div().id("preview-stop-all").role(gpui::Role::Button).aria_label("Stop all servers").focusable().tab_stop(!busy).self_start()
@@ -173,7 +167,7 @@ impl VelaApp {
             ));
         self.render_settings_body(
             "Servers",
-            "See and stop the Vite preview servers running in this app.",
+            "Vite previews stop automatically when Vela quits.",
             body.into_any_element(),
             window,
             cx,

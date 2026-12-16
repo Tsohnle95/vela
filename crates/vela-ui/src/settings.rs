@@ -70,7 +70,7 @@ pub(crate) fn appearance_page(
         .h_full()
         .role(gpui::Role::Region)
         .aria_label("Appearance settings")
-        .bg(Theme::default().bg)
+        .bg(Theme::default().agent)
         .child(crate::scroll::AutoScroll::new(
             scroll,
             move |handle, gutter| {
@@ -99,7 +99,6 @@ pub(crate) fn shell(
     rail: AnyElement,
     nav: AnyElement,
     content: AnyElement,
-    default_shell: bool,
 ) -> AnyElement {
     let row = div()
         .flex_1()
@@ -110,24 +109,17 @@ pub(crate) fn shell(
         .flex()
         .line_height(relative(1.2))
         .child(rail);
-    if default_shell {
-        row.bg(Theme::default().top)
-            .child(shell_card(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .child(nav)
-                    .child(content),
-            ))
-            .into_any_element()
-    } else {
-        row.gap(px(10.))
-            .child(nav)
-            .child(content)
-            .into_any_element()
-    }
+    row.bg(Theme::default().top)
+        .child(shell_card(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .child(nav)
+                .child(content),
+        ))
+        .into_any_element()
 }
 
 pub(crate) fn page(
@@ -136,8 +128,10 @@ pub(crate) fn page(
     padding: f32,
     scroll: crate::scroll::AutoScrollHandle,
     default_shell: bool,
+    plain: bool,
 ) -> AnyElement {
     let theme = Theme::default();
+    let surface = if plain { theme.agent } else { theme.inset };
     let content = div()
         .relative()
         .flex_1()
@@ -146,7 +140,7 @@ pub(crate) fn page(
         .h_full()
         .flex()
         .flex_col()
-        .child(settings_background(theme))
+        .when(!plain, |page| page.child(settings_background(theme)))
         .child(crate::scroll::AutoScroll::new(
             scroll,
             move |handle, gutter| {
@@ -159,7 +153,7 @@ pub(crate) fn page(
                     .overflow_y_scroll()
                     .track_scroll(&handle)
                     .scrollbar_width(gutter)
-                    .p(px(padding))
+                    .px(px(padding)).py(px(if plain { 32. } else { padding }))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -177,7 +171,7 @@ pub(crate) fn page(
                             .max_w(px(920.))
                             .min_w_0()
                             .flex_shrink_0()
-                            .py(px(35.))
+                            .py(px(if plain { 18. } else { 35. }))
                             .child(body),
                     )
                     .into_any_element()
@@ -185,9 +179,9 @@ pub(crate) fn page(
         ));
     // Default already clips the navigation and content inside one outer card.
     // An additional rounded, bordered page creates a notch and double seam at
-    // their join. Keep that join flat; Classic owns separate floating cards.
+    // their join. Keep that join flat.
     if default_shell {
-        return content.bg(theme.inset).overflow_hidden().into_any_element();
+        return content.bg(surface).overflow_hidden().into_any_element();
     }
     div()
         .flex_1()
@@ -196,7 +190,7 @@ pub(crate) fn page(
         .rounded(px(PANEL_RADIUS))
         .border_1()
         .border_color(theme.border)
-        .bg(theme.inset)
+        .bg(surface)
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -229,14 +223,9 @@ pub(crate) fn tracked_label(
 }
 
 pub(crate) fn settings_list(content: impl IntoElement) -> AnyElement {
-    let theme = Theme::default();
     div()
         .w_full()
         .min_w_0()
-        .rounded(px(12.))
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.panel)
         .overflow_hidden()
         .child(content)
         .into_any_element()
@@ -252,14 +241,14 @@ pub(crate) fn settings_group_title(text: &'static str) -> AnyElement {
         .mb(px(8.))
         .text_size(px(12.))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(theme.faint)
-        .child(crate::typography::TrackedText::new(text, px(0.48)))
+        .text_color(theme.dim)
+        .child(crate::typography::TrackedText::new(text, px(0.)))
         .into_any_element()
 }
 
 pub(crate) fn badge(text: &str) -> AnyElement {
     let theme = Theme::default();
-    let text = text.to_uppercase();
+    let text = text.to_owned();
     div()
         .id(SharedString::from(format!("settings-badge-{text}")))
         .role(Role::Label)
@@ -271,10 +260,10 @@ pub(crate) fn badge(text: &str) -> AnyElement {
         .border_color(theme.border)
         .bg(theme.inset)
         .rounded(px(999.))
-        .text_size(px(9.))
-        .font_weight(FontWeight::BOLD)
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(theme.dim)
-        .child(crate::typography::TrackedText::new(text, px(0.54)))
+        .child(crate::typography::TrackedText::new(text, px(0.)))
         .into_any_element()
 }
 
@@ -287,12 +276,12 @@ pub(crate) fn setting_row(
     div()
         .w_full()
         .min_w_0()
-        .min_h(px(72.))
-        .px(px(18.))
-        .py(px(15.))
+        .min_h(px(62.))
+        .border_b_1().border_color(theme.border)
+        .py(px(12.))
         .flex()
         .items_center()
-        .gap(px(24.))
+        .gap(px(12.))
         .child(
             div()
                 .flex_1()
@@ -302,16 +291,16 @@ pub(crate) fn setting_row(
                 .child(
                     div()
                         .whitespace_normal()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
                         .child(title.into()),
                 )
                 .child(
                     div()
                         .mt(px(3.))
                         .whitespace_normal()
-                        .text_size(px(10.5))
-                        .text_color(theme.faint)
+                        .text_size(px(13.))
+                        .text_color(theme.dim)
                         .child(detail.into()),
                 ),
         )
@@ -566,8 +555,8 @@ mod tests {
                             padding,
                             self.scroll.clone(),
                             true,
+                            true,
                         ),
-                        true,
                     )),
                 )
                 .into_any_element()

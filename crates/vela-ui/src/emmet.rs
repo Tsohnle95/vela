@@ -175,16 +175,37 @@ fn language_kind(language: &str) -> Option<bool> {
     }
 }
 
-pub(super) fn emmet_expansion_at(before_caret: &str, language: &str) -> Option<EmmetExpansion> {
-    let stylesheet = language_kind(language)?;
+/// Editor language for an Emmet-capable path; everything else is plaintext.
+pub(super) fn language_for_path(rel: &str) -> &'static str {
+    match rel.to_ascii_lowercase().rsplit('.').next().unwrap_or_default() {
+        "html" | "htm" => "html",
+        "css" => "css",
+        "scss" => "scss",
+        "sass" => "sass",
+        "less" => "less",
+        _ => "plaintext",
+    }
+}
+
+/// Byte offset where the Emmet character run ending at the end of
+/// `before_caret` starts.
+pub(super) fn emmet_abbreviation_start(before_caret: &str) -> usize {
     let mut start = before_caret.len();
     while start > 0 {
-        let ch = before_caret[..start].chars().next_back()?;
+        let Some(ch) = before_caret[..start].chars().next_back() else {
+            break;
+        };
         if !is_abbr_char(ch) {
             break;
         }
         start -= ch.len_utf8();
     }
+    start
+}
+
+pub(super) fn emmet_expansion_at(before_caret: &str, language: &str) -> Option<EmmetExpansion> {
+    let stylesheet = language_kind(language)?;
+    let start = emmet_abbreviation_start(before_caret);
     let abbr = &before_caret[start..];
     if abbr.is_empty() {
         return None;

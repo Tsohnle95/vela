@@ -16,8 +16,8 @@ for argument in "$@"; do
       cat <<'EOF'
 Usage: bash scripts/release-app.sh [--verify]
 
-Builds the release binary, packages "Vela Native.app", and reveals it in
-Finder. Quit every running Vela window first (Vela Native or Vela Dev), then
+Builds the release binary, packages "Vela.app", and reveals it in
+Finder. Quit every running Vela window first (Vela or Vela Dev), then
 drag the app into /Applications (or ~/Applications) and drag it onto the Dock.
 
 --verify runs the full release gate (documentation, Clippy, and tests) before
@@ -64,11 +64,11 @@ else
   "$cargo_bin" build --locked --release -p vela
 fi
 
-echo "Packaging Vela Native.app…"
+echo "Packaging Vela.app…"
 bash scripts/package-macos.sh release
 
-app="$VELA_TARGET_DIR/release/Vela Native.app"
-if [[ ! -x "$app/Contents/MacOS/Vela Native" ]]; then
+app="$VELA_TARGET_DIR/release/Vela.app"
+if [[ ! -x "$app/Contents/MacOS/Vela" ]]; then
   echo "The packaged app was not found at $app" >&2
   exit 1
 fi

@@ -65,12 +65,9 @@ pub fn install_key_bindings(cx: &mut App) {
     ]);
 }
 
-/// Install the AppKit menu bar. On macOS the first `setMainMenu` lazily loads
-/// Writing Tools, which can cost hundreds of milliseconds on a cold launch;
-/// the launch path defers this call until after the first frame.
-pub fn install_menus(cx: &mut App) {
-    cx.set_menus([
-        Menu::new("Vela Native").items([
+fn application_menus() -> [Menu; 4] {
+    [
+        Menu::new("Vela").items([
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
             MenuItem::action("Hide Vela", HideApp),
@@ -100,7 +97,14 @@ pub fn install_menus(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("Bring All to Front", BringWindowsToFront),
         ]),
-    ]);
+    ]
+}
+
+/// Install the AppKit menu bar. On macOS the first `setMainMenu` lazily loads
+/// Writing Tools, which can cost hundreds of milliseconds on a cold launch;
+/// the launch path defers this call until after the first frame.
+pub fn install_menus(cx: &mut App) {
+    cx.set_menus(application_menus());
 }
 
 /// Install key bindings and menus together (used by tests and reinitialization).
@@ -153,6 +157,7 @@ pub struct TextInput {
     lines: Vec<PaintedLine>,
     bounds: Option<Bounds<Pixels>>,
     line_height: Pixels,
+    multiline_limit: f32,
     scroll_y: Pixels,
     scroll_x: Pixels,
     /// While set, the input keeps the caret inside its bounded surface. A
@@ -232,6 +237,7 @@ impl TextInput {
             lines: vec![],
             bounds: None,
             line_height: px(17.),
+            multiline_limit: 120.,
             scroll_y: px(0.),
             scroll_x: px(0.),
             scroll_pinned: true,
@@ -373,6 +379,11 @@ impl TextInput {
     pub fn set_placeholder(&mut self, text: &'static str) {
         self.placeholder = text.into();
     }
+    /// Let the composer grow before enabling internal scrolling.
+    pub fn use_multiline_limit(&mut self, limit: f32) {
+        self.multiline_limit = limit.max(28.);
+    }
+
     /// Adopt the line height declared by the containing surface. The input
     /// measures, paints and spaces its placeholder lines with this value, so a
     /// wrapper that declares a taller line box must pass it down; otherwise the
@@ -705,6 +716,7 @@ impl Element for InputElement {
         let font_size = style.font_size.to_pixels(window.rem_size());
         let run = style.to_run(text.len());
         let multiline = input.multiline;
+        let limit = input.multiline_limit;
         let line_height = input.line_height;
         let layout =
             window.request_measured_layout(Style::default(), move |known, available, window, _| {
@@ -732,7 +744,7 @@ impl Element for InputElement {
                 size(
                     width,
                     px(if multiline {
-                        height.clamp(28., 120.)
+                        height.clamp(28., limit)
                     } else {
                         f32::from(line_height)
                     }),
@@ -1175,6 +1187,11 @@ mod tests {
     use super::{CARET_BLINK_INTERVAL, TextInput, input_selection_fill, navigate_focus};
     use crate::theme::Theme;
     use gpui::{ClipboardItem, EntityInputHandler, TestAppContext, point, prelude::*, px, size};
+
+    #[test]
+    fn application_menu_uses_the_short_app_name() {
+        assert_eq!(super::application_menus()[0].name.to_string(), "Vela");
+    }
 
     #[test]
     fn text_selection_uses_profile_accent_at_source_alpha() {

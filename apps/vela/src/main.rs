@@ -220,7 +220,7 @@ mod tests {
 
     #[test]
     fn ordinary_app_does_not_require_comparison_configuration() {
-        for name in ["vela", "Vela Native"] {
+        for name in ["vela", "Vela"] {
             assert!(
                 ensure_comparison_isolation(Path::new(name), |_| panic!(
                     "ordinary launch must not inspect QA configuration"

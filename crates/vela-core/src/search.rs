@@ -96,6 +96,29 @@ impl Pattern {
             .or_else(|| self.matches(text).last())
     }
 
+    /// The next match when cycling from the currently selected range.
+    ///
+    /// `next` treats `from` as inclusive. Following a zero-width match with
+    /// `next(text, selection.end)` would return that same match forever, so
+    /// match navigation advances past the selected match.
+    pub fn next_after(&self, text: &str, selection: &Range<usize>) -> Option<Range<usize>> {
+        if selection.is_empty() {
+            let mut after = false;
+            for range in self.matches(text) {
+                if after {
+                    return Some(range);
+                }
+                if range == *selection {
+                    after = true;
+                }
+            }
+            if after {
+                return self.matches(text).next();
+            }
+        }
+        self.next(text, selection.end)
+    }
+
     /// Expand one matched range using regular-expression captures, or return
     /// the replacement unchanged in literal mode. Preserve-case adjusts the
     /// expansion using the casing pattern of the matched text.
@@ -368,4 +391,25 @@ mod tests {
         .unwrap();
         assert_eq!(literal.replace_all("Price price", "<$1>").0, "<$1> <$1>");
     }
+
+    #[test]
+    fn zero_width_regex_cycling_advances_through_boundaries() {
+        let text = "one two";
+        let pattern = Pattern::new(
+            r"\b",
+            Options { regex: true, ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(pattern.next(text, 0), Some(0..0));
+        assert_eq!(pattern.next_after(text, &(0..0)), Some(3..3));
+        assert_eq!(pattern.next_after(text, &(3..3)), Some(4..4));
+        assert_eq!(pattern.next_after(text, &(4..4)), Some(7..7));
+        assert_eq!(pattern.next_after(text, &(7..7)), Some(0..0));
+        assert_eq!(pattern.previous(text, 4), Some(3..3));
+        let literal = Pattern::new("nee", Options::default()).unwrap();
+        assert_eq!(literal.next_after("nee nee", &(0..3)), Some(4..7));
+        assert_eq!(literal.next_after("nee nee", &(4..7)), Some(0..3));
+        assert_eq!(literal.next_after("nee nee", &(0..0)), Some(0..3));
+    }
+
 }

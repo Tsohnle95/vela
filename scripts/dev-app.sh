@@ -26,9 +26,9 @@ state_root="$dev_root/opencode-state"
 profile_root="$dev_root/profile"
 mkdir -p "$config_root" "$data_root" "$state_root" "$profile_root"
 
-app="$VELA_TARGET_DIR/debug/Vela Native.app"
-binary="$app/Contents/MacOS/Vela Native"
-installed_dev="$HOME/Applications/Vela Dev.app/Contents/MacOS/Vela Native"
+app="$VELA_TARGET_DIR/debug/Vela.app"
+binary="$app/Contents/MacOS/Vela"
+installed_dev="$HOME/Applications/Vela Dev.app/Contents/MacOS/Vela"
 running=""
 for candidate in "$binary" "$installed_dev"; do
   if pgrep -f "$candidate" >/dev/null 2>&1; then

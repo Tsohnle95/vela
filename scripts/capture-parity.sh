@@ -22,7 +22,11 @@ else
 fi
 selected="$(python3 -c 'import json,sys
 rows=[json.loads(line) for line in sys.argv[2].splitlines() if line]
-rows=[row for row in rows if (row["owner"] in ("Vela Native", "Vela Native QA")) == (sys.argv[1]=="native")]
+native_ids={"dev.vela.native","dev.vela.native.dev","dev.vela.native.parity"}
+def is_native(row):
+ bundle=row.get("bundle_id")
+ return bundle in native_ids if bundle else row["owner"] in ("Vela Native","Vela Native QA")
+rows=[row for row in rows if is_native(row)==(sys.argv[1]=="native")]
 if sys.argv[3]: rows=[row for row in rows if str(row["id"])==sys.argv[3]]
 else:
  preferred="Vela Native QA" if sys.argv[1]=="native" else "Vela Reference QA"

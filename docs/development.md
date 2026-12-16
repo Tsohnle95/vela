@@ -62,7 +62,7 @@ bash scripts/release-app.sh
 ```
 
 The script builds the release binary, packages
-`build-junk/vela-target/release/Vela Native.app`, installs the app icon, writes
+`build-junk/vela-target/release/Vela.app`, installs the app icon, writes
 the resolved OpenCode path into the bundle's `LSEnvironment` so a Dock launch
 can find it, ad hoc signs the bundle, and reveals it in Finder. Drag the app into
 `/Applications` (or `~/Applications`) and then onto the Dock. `--verify` runs the
@@ -451,7 +451,6 @@ below are operational or acceptance constraints, not a second feature matrix.
 - Packaging, signing, notarization, install, and update paths require release
   access; the checked-in package scripts are development helpers, not a shipped
   release pipeline.
-- Mobile companion and shared-session work is deferred/planned.
 - Git is read-only: status and unified diffs, no staging, commit, branch
   switching, or non-Git baseline tracking.
 - Agent-driven browser automation is not implemented; the browser remains a

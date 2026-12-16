@@ -29,7 +29,29 @@ pub(crate) struct SessionBulkDeleteProgress {
     pub(crate) errors: Vec<String>,
 }
 
+#[derive(Clone)]
+struct DragProject(String);
+
+impl Render for DragProject {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::default();
+        div().px(px(10.)).py(px(6.)).rounded(px(7.)).bg(theme.elevated)
+            .text_color(theme.text).text_size(px(13.)).child(self.0.clone())
+    }
+}
+
 impl VelaApp {
+    fn reorder_project(&mut self, source: &str, target: &str, cx: &mut Context<Self>) {
+        let projects = &mut self.settings.workspaces;
+        let index = |path: &str| projects.iter().position(|p| p.directory == path);
+        let (Some(from), Some(to)) = (index(source), index(target)) else { return; };
+        if from == to { return; }
+        let project = projects.remove(from);
+        projects.insert(to, project);
+        self.persist_preferences(cx);
+        cx.notify();
+    }
+
     pub(super) fn finish_session_deletion(
         &mut self,
         request_id: u64,
@@ -201,7 +223,17 @@ impl VelaApp {
                     .iter()
                     .position(|focus| focus.is_focused(window))
                     .unwrap_or(0);
-                window.focus(&self.session_context_focus[1 - current], cx);
+                let open = self.session_context_menu.as_ref().is_some_and(|(id, _)| self.panels.contains(id));
+                let order: &[usize] = match (self.is_crisp(), open) {
+                    (true, true) => &[0, 4, 5, 1, 2, 3],
+                    (true, false) => &[0, 4, 5, 1, 3],
+                    (false, true) => &[0, 5, 1, 2, 3],
+                    (false, false) => &[0, 5, 1, 3],
+                };
+                let pos = order.iter().position(|i| *i == current).unwrap_or(0);
+                let reverse = event.keystroke.key == "up" || event.keystroke.modifiers.shift;
+                let step = if reverse { order.len() - 1 } else { 1 };
+                window.focus(&self.session_context_focus[order[(pos + step) % order.len()]], cx);
             }
             _ => return false,
         }
@@ -220,6 +252,11 @@ impl VelaApp {
         };
         let theme = Theme::default();
         let size = window.viewport_size();
+        let crisp = theme.is_crisp();
+        let width = px(270.).min(size.width - px(8.));
+        let height = if self.panels.contains(id) { 190. } else { 160. } + if crisp { 30. } else { 0. };
+        let copy_id = id.clone();
+        let title = self.panel_title(id);
         let pinned = self.settings.pinned_sessions.contains(id);
         let pin_id = id.clone();
         let archive_id = id.clone();
@@ -240,17 +277,17 @@ impl VelaApp {
                 position
                     .x
                     .max(px(4.))
-                    .min((size.width - px(194.)).max(px(4.))),
+                    .min((size.width - width - px(4.)).max(px(4.))),
             )
             .top(
                 position
                     .y
                     .max(px(4.))
-                    .min((size.height - px(78.)).max(px(4.))),
+                    .min((size.height - px(height)).max(px(4.))),
             )
-            .w(px(190.))
+            .w(width)
             .p(px(4.))
-            .rounded(px(6.))
+            .rounded(px(if crisp { 14. } else { 6. }))
             .border_1()
             .border_color(theme.border_strong)
             .bg(theme.elevated)
@@ -261,6 +298,8 @@ impl VelaApp {
                 window.focus(&app.session_filter_focus, cx);
                 cx.notify();
             }))
+            .child(div().h(px(24.)).px(px(8.)).truncate().text_size(px(11.))
+                .text_color(theme.dim).child(id.clone()))
             .child(
                 div()
                     .id("session-menu-pin")
@@ -270,8 +309,8 @@ impl VelaApp {
                     .track_focus(&self.session_context_focus[0])
                     .px(px(8.))
                     .py(px(6.))
-                    .rounded(px(4.))
-                    .text_size(px(11.5))
+                    .rounded(px(if crisp { 8. } else { 4. }))
+                    .text_size(px(if crisp { 13. } else { 11.5 }))
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.selected))
                     .on_click(cx.listener(move |app, _, window, cx| {
@@ -280,7 +319,41 @@ impl VelaApp {
                         app.toggle_session_pin(&pin_id, cx);
                         window.focus(&app.session_filter_focus, cx);
                     }))
+                    .when(crisp, |row| row.h(px(30.)).flex().items_center().gap(px(9.))
+                        .child(crate::icons::inherited_glyph("pin", 14.)))
                     .child(pin_label),
+            )
+            .when(crisp, |menu| menu.child(
+                div().id("session-menu-copy").role(Role::MenuItem).aria_label("Copy title")
+                    .track_focus(&self.session_context_focus[4])
+                    .h(px(30.)).px(px(8.)).rounded(px(8.)).flex().items_center().gap(px(9.))
+                    .cursor_pointer().text_size(px(13.)).hover(|style| style.bg(theme.selected))
+                    .on_click(cx.listener(move |app,_,window,cx| {
+                        cx.stop_propagation();
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(title.clone()));
+                        app.session_context_menu = None;
+                        window.focus(&app.composer_focus, cx);
+                        cx.notify();
+                    }))
+                    .child(crate::icons::inherited_glyph("copy",14.)).child("Copy title")
+            ))
+            .child(
+                div().id("session-menu-copy-id")
+                    .debug_selector(|| "session-menu-copy-id".into())
+                    .role(Role::MenuItem).aria_label("Copy session ID")
+                    .track_focus(&self.session_context_focus[5])
+                    .h(px(30.)).px(px(8.)).rounded(px(8.)).flex().items_center().gap(px(9.))
+                    .cursor_pointer().text_size(px(if crisp { 13. } else { 11.5 }))
+                    .hover(|style| style.bg(theme.selected))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        cx.stop_propagation();
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_id.clone()));
+                        app.session_context_menu = None;
+                        window.focus(&app.session_filter_focus, cx);
+                        cx.notify();
+                    }))
+                    .when(crisp, |row| row.child(crate::icons::inherited_glyph("copy", 14.)))
+                    .child("Copy session ID")
             )
             .child(
                 div()
@@ -291,8 +364,8 @@ impl VelaApp {
                     .track_focus(&self.session_context_focus[1])
                     .px(px(8.))
                     .py(px(6.))
-                    .rounded(px(4.))
-                    .text_size(px(11.5))
+                    .rounded(px(if crisp { 8. } else { 4. }))
+                    .text_size(px(if crisp { 13. } else { 11.5 }))
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.selected))
                     .on_click(cx.listener(move |app, _, window, cx| {
@@ -301,6 +374,8 @@ impl VelaApp {
                         app.archive_session(&archive_id, cx);
                         window.focus(&app.session_filter_focus, cx);
                     }))
+                    .when(crisp, |row| row.h(px(30.)).flex().items_center().gap(px(9.))
+                        .child(crate::icons::inherited_glyph("archive", 14.)))
                     .child("Archive session"),
             )
             .when(is_open, |menu| {
@@ -314,7 +389,7 @@ impl VelaApp {
                         .px(px(8.))
                         .py(px(6.))
                         .rounded(px(4.))
-                        .text_size(px(11.5))
+                        .text_size(px(if crisp { 13. } else { 11.5 }))
                         .cursor_pointer()
                         .hover(|style| style.bg(theme.selected))
                         .on_click(cx.listener(move |app, _, window, cx| {
@@ -323,7 +398,9 @@ impl VelaApp {
                             app.close_panel(close_id.clone(), cx);
                             window.focus(&app.session_filter_focus, cx);
                         }))
-                        .child("Close panel"),
+                        .when(crisp, |row| row.h(px(30.)).flex().items_center().gap(px(9.))
+                        .child(crate::icons::inherited_glyph("close", 14.)))
+                    .child("Close panel"),
                 )
             })
             .child(
@@ -335,8 +412,8 @@ impl VelaApp {
                     .track_focus(&self.session_context_focus[3])
                     .px(px(8.))
                     .py(px(6.))
-                    .rounded(px(4.))
-                    .text_size(px(11.5))
+                    .rounded(px(if crisp { 8. } else { 4. }))
+                    .text_size(px(if crisp { 13. } else { 11.5 }))
                     .text_color(theme.red)
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.selected))
@@ -345,6 +422,8 @@ impl VelaApp {
                         app.session_context_menu = None;
                         app.request_session_deletion(delete_id.clone(), window, cx);
                     }))
+                    .when(crisp, |row| row.h(px(30.)).flex().items_center().gap(px(9.))
+                        .child(div().font_family("codicon").text_size(px(14.)).child(icon("ea81"))))
                     .child("Delete session"),
             );
         div()
@@ -966,6 +1045,8 @@ impl VelaApp {
             .removed_workspaces
             .insert(directory.clone());
         self.expanded_session_projects.remove(&directory);
+        self.crisp_more.remove(&directory);
+        self.refresh_session_filter();
         self.saved_workspace_menu = None;
         self.persist_preferences(cx);
         cx.notify();
@@ -998,6 +1079,7 @@ impl VelaApp {
                 self.settings
                     .workspaces
                     .push(vela_engine::migration::WorkspaceBookmark { directory, name });
+                self.refresh_session_filter();
                 self.persist_preferences(cx);
             }
             // Saving a workspace never opens one; drop any stale add intent.
@@ -1038,12 +1120,14 @@ impl VelaApp {
             }
             if self.settings.pinned_sessions.contains(&session.id) {
                 pinned.push(index);
-            } else {
+            } else if !self.is_crisp() || !needle.is_empty()
+                || !self.settings.workspaces.iter().any(|w| w.directory == session.directory)
+            {
                 recent.push(index);
             }
         }
         sort_session_indices(&self.sessions, &open, &mut recent);
-        recent.truncate(30);
+        if !self.is_crisp() { recent.truncate(30); }
         sort_session_indices(&self.sessions, &open, &mut pinned);
         self.filtered_sessions = Arc::new(recent);
         self.filtered_pinned_sessions = Arc::new(pinned);
@@ -1515,16 +1599,20 @@ impl VelaApp {
                 &directory,
                 self.active_harness(),
             );
-            let history = history_indices
+            let mut history = history_indices
                 .into_iter()
                 .map(|index| &sessions[index])
                 .collect::<Vec<_>>();
             let expanded = self.expanded_session_projects.contains(&directory);
+            let more = theme.is_crisp() && history.len() > 5 && !self.crisp_more.contains(&directory);
+            if more { history.truncate(5); }
             section_children += 1;
             section_rows += 1;
             let toggle_directory = directory.clone();
             let row_toggle_directory = directory.clone();
             let menu_directory = directory.clone();
+            let drop_directory = directory.clone();
+            let drag_label = name.clone();
             let project_group = format!("project-section-{ix}");
             let bulk_directory = directory.clone();
             let new_session_directory = directory.clone();
@@ -1540,6 +1628,13 @@ impl VelaApp {
                 focus.clone(),
                 div()
                     .id(SharedString::from(format!("workspace-{ix}")))
+                    .on_drag(DragProject(directory.clone()), move |_, _, _, cx| {
+                        cx.new(|_| DragProject(drag_label.clone()))
+                    })
+                    .drag_over::<DragProject>(|s, _, _, _| s.bg(Theme::default().selected))
+                    .on_drop(cx.listener(move |app, drag: &DragProject, _, cx| {
+                        app.reorder_project(&drag.0, &drop_directory, cx);
+                    }))
                     .debug_selector({
                         let selector = format!("workspace-{ix}");
                         move || selector.clone()
@@ -1564,7 +1659,7 @@ impl VelaApp {
                     .flex()
                     .items_center()
                     .gap(px(7.0))
-                    .text_size(px(if aurora { 10.5 } else { 13.5 }))
+                    .text_size(px(theme::CHAT_SIZE))
                     .font_weight(if aurora {
                         FontWeight::MEDIUM
                     } else {
@@ -1734,7 +1829,7 @@ impl VelaApp {
                 section_children += 1;
                 section_rows += history.len();
                 let mut children = div()
-                    .pl(px(if aurora { 0. } else { 23. }))
+                    .pl(px(if aurora || theme.is_crisp() { 0. } else { 23. }))
                     .flex()
                     .flex_col();
                 for session in history {
@@ -1783,6 +1878,18 @@ impl VelaApp {
                         row,
                     ));
                 }
+                if more {
+                    section_rows += 1;
+                    children = children.child(div().id(("crisp-more", ix)).role(Role::Button)
+                        .aria_label("Show more project sessions").tab_index(0)
+                        .h(px(project_row_height)).pl(px(32.)).flex().items_center()
+                        .text_size(px(14.)).text_color(theme.faint).cursor_pointer()
+                        .hover(|s| s.text_color(theme.text))
+                        .on_click(cx.listener(move |app,_,_,cx| {
+                            app.crisp_more.insert(directory.clone());
+                            cx.notify();
+                        })).child("Show more"));
+                }
                 column = column.child(children);
             }
         }
@@ -1792,12 +1899,14 @@ impl VelaApp {
         // on a measurement the gutter itself changes, so declaring it keeps
         // the opening frame identical to every following frame; geometry still
         // corrects a mistaken declaration one frame later.
-        let section_height = section_content_height.min(PROJECTS_SECTION_MAX_HEIGHT);
-        let section_scrolls = section_content_height > PROJECTS_SECTION_MAX_HEIGHT;
+        let limit = if theme.is_crisp() { 340. } else { PROJECTS_SECTION_MAX_HEIGHT };
+        let section_height = section_content_height.min(limit);
+        let section_scrolls = section_content_height > limit;
         div()
             .debug_selector(|| "saved-projects-section".into())
             .h(px(section_height))
-            .flex_shrink_0()
+            .when(!theme.is_crisp(), |section| section.flex_shrink_0())
+            .min_h_0()
             .child(
                 crate::scroll::AutoScroll::new(
                     self.session_projects_scroll.clone(),
@@ -1927,9 +2036,10 @@ fn session_row(
             move || format!("session-row-{row_id}")
         })
         .role(Role::Button)
-        .aria_label(SharedString::from(title.clone()))
+        .aria_label(SharedString::from(format!("{title}, session {}", session.id)))
         .tab_index(0)
         .group(group.clone())
+        .relative()
         .when_some(row_focus, |row, focus| row.track_focus(&focus))
         .w_full()
         .flex()
@@ -1942,7 +2052,8 @@ fn session_row(
         } else {
             28.
         }))
-        .px(px(8.0))
+        .pl(px(if theme.is_crisp() { 32. } else { 8. }))
+        .pr(px(8.))
         .rounded(px(if aurora {
             6.
         } else if default_shell {
@@ -1961,7 +2072,7 @@ fn session_row(
         .when(selected, |row| {
             row.border_1().border_color(theme.accent)
         })
-        .text_size(px(if aurora { 11.5 } else { 13.0 }))
+        .text_size(px(theme::CHAT_SIZE))
         .text_color(if is_active { theme.text } else { theme.dim })
         .hover(|style| {
             style
@@ -1997,11 +2108,12 @@ fn session_row(
                 });
             })
         })
-        .on_click(move |_, _, cx| {
+        .on_click(move |_, window, cx| {
             let _ = weak.update(cx, |app, cx| {
                 if bulk {
                     app.toggle_session_bulk_selection(id.clone(), cx);
                 } else {
+                    if app.crisp_overlays_sidebar(window) { app.sidebar_open = false; }
                     app.reopen_session(id.clone(), cx);
                 }
             });
@@ -2050,6 +2162,8 @@ fn session_row(
                     .flex()
                     .items_center()
                     .gap(px(2.))
+                    .when((theme.is_crisp() || aurora) && !visible, |actions| actions.absolute().right(px(5.))
+                        .rounded(px(6.)).bg(theme.selected))
                     .opacity(if visible { 1. } else { 0. })
                     .group_hover(group.clone(), |style| style.opacity(1.))
                     .child(

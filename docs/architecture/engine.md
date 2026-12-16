@@ -61,6 +61,15 @@ contains, not as a guarantee that it carries every later change.
 
 ## Session and warm-cache lifecycle
 
+OpenCode tangents share the parent session. Begin validates the last idle
+message as the last main message to keep. Explicit side submissions append
+ordered SHA-256 hashes of the prompt text to the persisted marker. Main
+submissions wait until the tangent ends. End and startup recovery read runtime
+history and check the side prompts in order. OpenCode revert is inclusive,
+so target the first verified side prompt and preserve file edits. A mismatch
+blocks cleanup. Ignore legacy markers without hashes during settings load
+because they cannot establish which messages belong to the tangent.
+
 1. `open_session`/`open_directory` resolves a summary and creates or promotes a
    `SessionView`.
 2. History loads in a generation-scoped task; stale `Loaded` results are
@@ -95,7 +104,20 @@ arrival order, skipping prose already settled by history and matching
 overlapping append-only text prefixes. OpenCode history and SSE have no shared
 cursor, so overlapping replacements cannot be ordered by source revision.
 On fetch failure or journal overflow the engine keeps the live transcript.
-A live todo update takes precedence over todos recovered from the history.
+Local sends also record their position in the pending event sequence. On
+hydration, the engine restores each still-local user row and its attachments
+at that position unless a matching new user message already arrived in
+history. This keeps the first prompt ahead of its reply when session creation
+finishes before the initial history request. A live todo update takes
+precedence over todos recovered from history.
+
+Temporary draft IDs are local-only views, not runtime sessions: reconnect and
+`server.connected` rehydration skip them, and session-scoped OpenCode calls
+(messages, inbox, forms, model selection) are never made with one.
+Directory-scoped catalog and location-form requests still use the draft's
+workspace. Inbox refresh errors leave cached items intact and surface in the
+active session as notifications. The file tree only displays errors from
+workspace operations.
 
 ## Persistence and migration
 
@@ -168,7 +190,11 @@ not edit a file, change a baseline, or clear sibling contexts.
 
 ## Git
 
-Read-only status and unified diffs only. Commands run directly with `git -C`
+The read-only Changes inventory uses workspace-relative NUL-delimited paths,
+pins the commit ID during a refresh and reads each visible blob on demand.
+Review jobs run off the UI thread. The viewer rejects outdated jobs, coalesces
+refresh requests and limits text previews to 2 MiB per side. Binary and
+inaccessible paths stay listed without text. Commands run directly with `git -C`
 (no shell), paths are validated as workspace-relative, and output is bounded.
 Staging/commit/branch mutation is deliberately out of scope until it can reuse
 Vela's recovery and document-ownership guarantees.
@@ -260,17 +286,6 @@ engine only relays bytes and lifecycle.
   is the fixture/alternate endpoint override. Statuses return through
   `EngineUpdate::AppUpdate`; downloading, installing and restarting a signed
   release belong to packaging, never the render thread.
-
-## Mobile companion
-
-- The engine owns the desktop half of the mobile companion. It resolves the
-  OpenChamber server tree, spawns it with Node under the `VelaMobile` support
-  folder, and passes the desktop OpenCode endpoint/credentials so the phone
-  shares the same daemon. `/health` reports ready/starting/offline, and pairing
-  authenticates then requests a one-time pairing session, which the engine turns
-  into the reference `vela://connect` URI. `EngineUpdate::MobileStatus` and
-  `EngineUpdate::MobilePairing` feed Settings; process lifetime stops with the
-  engine.
 
 ## Failure, cancellation, and shutdown
 

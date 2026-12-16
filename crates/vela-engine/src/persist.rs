@@ -11,22 +11,18 @@ use tokio_util::sync::CancellationToken;
 
 const SETTINGS_VERSION: u32 = 3;
 
-/// The anchor a tangent conversation must be reverted to.
-///
-/// A tangent is not a second runtime session: its prompts go to the parent
-/// session so the model keeps the full context without a resend or re-read.
-/// The side conversation only disappears from the model's history when the
-/// runtime reverts to `boundary_message_id` (the last message before the
-/// tangent). Persisting the boundary is what lets an interrupted tangent be
-/// completed instead of leaving the side conversation polluting history.
+/// A tangent shares the parent runtime session for context. Recovery may
+/// remove only a verified sequence of side turns after the last main message.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TangentBoundary {
     /// Owning runtime session. Duplicated from the map key so a boundary read
     /// on its own still names its session.
     #[serde(default)]
     pub session_id: String,
-    /// Last message of the main conversation. Reverting here removes every
-    /// message the tangent added after it.
+    /// Ordered fingerprints of the submitted side prompts. Never store their text.
+    #[serde(default)]
+    pub prompt_hashes: Vec<String>,
+    /// Last main message to KEEP. Never pass this ID to inclusive revert.
     #[serde(default)]
     pub boundary_message_id: String,
     /// Wall-clock millis at Begin. A boundary older than the running engine was
@@ -188,12 +184,9 @@ impl Settings {
         if self.schema_version > SETTINGS_VERSION {
             return Self::default();
         }
-        // Version 1 inherited Classic as the shell default. Reset that
-        // inherited value once so existing profiles start on the real default;
-        // after this migration an explicit Classic choice round-trips normally.
         // Unknown legacy appearance ids fall back to Daybreak through
         // `appearance::profile`, so they need no separate migration table.
-        if self.schema_version < 3 {
+        if self.schema_version < 3 || self.shell == "classic" {
             self.shell = "default".into();
         }
         if !vela_core::appearance::profiles()
@@ -220,11 +213,10 @@ impl Settings {
             self.workspace_locations
                 .drain(..self.workspace_locations.len() - 512);
         }
-        // A boundary without a message id can never be reverted, and the map
-        // key is the authoritative session. Normalizing here keeps an older or
-        // hand-edited document from pinning an unusable tangent forever.
+        // Legacy markers and empty previews cannot prove ownership of any messages.
         self.tangents
-            .retain(|id, boundary| !id.is_empty() && !boundary.boundary_message_id.is_empty());
+            .retain(|id, boundary| !id.is_empty() && !boundary.boundary_message_id.is_empty()
+                && !boundary.prompt_hashes.is_empty());
         for (id, boundary) in &mut self.tangents {
             boundary.session_id.clone_from(id);
         }
@@ -595,12 +587,20 @@ mod tests {
             TangentBoundary {
                 session_id: "wrong-key".into(),
                 boundary_message_id: "msg_anchor".into(),
+                prompt_hashes: vec!["example".into()],
                 started_at: 1_700_000_000_000,
                 files: false,
             },
         );
         // Unusable rows from a hand-edited or older document are dropped on
         // load rather than pinning a tangent that can never be reverted.
+        settings.tangents.insert(
+            "ses_legacy".into(),
+            TangentBoundary {
+                boundary_message_id: "msg_main".into(),
+                ..Default::default()
+            },
+        );
         settings.tangents.insert(
             "ses_empty".into(),
             TangentBoundary::default(),
@@ -646,10 +646,10 @@ mod tests {
             crate::message_queue::FollowUpBehavior::Queue
         );
         let mut settings = defaults;
-        settings.shell = "classic".into();
+        settings.shell = "crisp".into();
         settings.follow_up_behavior = crate::message_queue::FollowUpBehavior::Steer;
         settings.save(Some(temp.path())).unwrap();
-        assert_eq!(Settings::load(Some(temp.path())).shell, "classic");
+        assert_eq!(Settings::load(Some(temp.path())).shell, "crisp");
         assert_eq!(
             Settings::load(Some(temp.path())).follow_up_behavior,
             crate::message_queue::FollowUpBehavior::Steer
@@ -686,6 +686,17 @@ mod tests {
     }
 
     #[test]
+    fn retired_shell_falls_back_in_current_profiles() {
+        let mut settings = Settings { shell: "classic".into(), ..Default::default() };
+        let temp = tempfile::tempdir().unwrap();
+        settings.save(Some(temp.path())).unwrap();
+        assert_eq!(Settings::load(Some(temp.path())).shell, "default");
+        settings.shell = "aurora".into();
+        settings.save(Some(temp.path())).unwrap();
+        assert_eq!(Settings::load(Some(temp.path())).shell, "aurora");
+    }
+
+    #[test]
     fn old_inherited_classic_shell_migrates_once() {
         let temp = tempfile::tempdir().unwrap();
         fs::write(
@@ -699,9 +710,9 @@ mod tests {
         assert_eq!(loaded.schema_version, SETTINGS_VERSION);
 
         let mut settings = loaded;
-        settings.shell = "classic".into();
+        settings.shell = "crisp".into();
         settings.save(Some(temp.path())).unwrap();
-        assert_eq!(Settings::load(Some(temp.path())).shell, "classic");
+        assert_eq!(Settings::load(Some(temp.path())).shell, "crisp");
     }
 
     #[test]
@@ -773,7 +784,7 @@ mod tests {
             },
         );
         let settings = Settings {
-            shell: "classic".into(),
+            shell: "crisp".into(),
             ..Default::default()
         };
         writer.apply(settings);
@@ -783,7 +794,7 @@ mod tests {
         assert_eq!(observed.len(), 1);
         assert!(observed[0].0.is_none());
         // The file was written before completion was reported.
-        assert_eq!(observed[0].1, "classic");
+        assert_eq!(observed[0].1, "crisp");
     }
 
     #[test]

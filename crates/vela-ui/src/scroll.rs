@@ -529,7 +529,7 @@ impl Element for ListViewport {
         drop(state);
         window.paint_quad(quad(
             thumb.inset(px(2.)),
-            px(99.),
+            (thumb.size.width.min(thumb.size.height) - px(4.)).max(px(0.)) / 2.,
             rgba(if hovered { 0xffffff3d } else { 0xffffff24 }),
             Edges::all(px(0.)),
             transparent_black(),
@@ -796,7 +796,7 @@ impl Element for AutoScroll {
         drop(state);
         window.paint_quad(quad(
             thumb.inset(px(2.)),
-            px(99.),
+            (thumb.size.width.min(thumb.size.height) - px(4.)).max(px(0.)) / 2.,
             rgba(if hovered { 0xffffff3d } else { 0xffffff24 }),
             Edges::all(px(0.)),
             transparent_black(),

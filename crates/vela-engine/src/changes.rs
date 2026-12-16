@@ -14,7 +14,7 @@ impl Review {
             let clean = match &change.baseline {
                 Baseline::Unknown => false,
                 Baseline::Known { content, existed } => {
-                    (!change.deleted && change.content.as_deref() == Some(content.as_ref()))
+                    (!change.deleted && *existed && change.content.as_deref() == Some(content.as_ref()))
                         || (change.deleted && !existed)
                 }
             };
@@ -31,7 +31,7 @@ impl Review {
             .filter(|file| !self.hidden.iter().any(|prefix| within(&file.rel, prefix)))
     }
     pub fn get(&self, path: &str) -> Option<&ObservedFile> {
-        self.files().find(|file| file.rel == path)
+        self.files.get(path).filter(|_| !self.hidden.iter().any(|prefix| within(path, prefix)))
     }
     pub fn dismiss(&mut self, path: &str) {
         self.files.remove(path);
@@ -418,6 +418,13 @@ pub fn line_diff(before: &str, after: &str) -> LineDiff {
         None
     }
     emit(&a, &b, &mut kinds);
+    // Myers can emit either side first. A replacement should always read
+    // old-to-new, preserving the order within each side of the hunk.
+    for hunk in kinds.split_mut(|kind| *kind == LineKind::Equal) {
+        let removed = hunk.iter().filter(|kind| **kind == LineKind::Removed).count();
+        hunk[..removed].fill(LineKind::Removed);
+        hunk[removed..].fill(LineKind::Added);
+    }
     let mut result = LineDiff::default();
     let (mut old, mut new) = (0, 0);
     for kind in kinds {
@@ -643,6 +650,14 @@ mod diff_tests {
             }
         }
     }
+    #[test]
+    fn replacement_always_shows_the_old_text_first() {
+        let diff = line_diff("gap: 8px;\n", "gap: 16px;\npadding: 24px;\n");
+        assert_eq!(diff.lines[0].kind, LineKind::Removed);
+        assert_eq!(diff.lines[1].kind, LineKind::Added);
+        assert_eq!(&diff.lines[1].text[diff.lines[1].emphasis.clone().unwrap()], "16");
+    }
+
     #[test]
     fn line_counts_match_actual_reference_diff_library_fixtures() {
         let fixture: serde_json::Value =

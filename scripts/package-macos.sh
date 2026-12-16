@@ -8,7 +8,7 @@ repo_root="$(pwd -P)"
 source scripts/build-env.sh
 profile="${1:-release}"
 case "$profile" in debug|release) ;; *) echo "usage: $0 [debug|release] [--comparison]" >&2; exit 2 ;; esac
-name="Vela Native"
+name="Vela"
 identifier="dev.vela.native"
 if [[ "${2:-}" == --comparison ]]; then name="Vela Native QA"; identifier="dev.vela.native.parity"; fi
 bundle="$VELA_TARGET_DIR/$profile/$name.app"
@@ -18,7 +18,7 @@ from pathlib import Path
 name=sys.argv[1]
 processes=subprocess.run(['ps','-axo','comm='],check=True,capture_output=True,text=True).stdout
 if any(Path(line.strip()).name==name for line in processes.splitlines()):
- raise SystemExit('Close the running Vela app (Vela Native or Vela Dev), then try again.')
+ raise SystemExit('Close the running Vela app (Vela or Vela Dev), then try again.')
 PY
 # A release bundle is launched from Finder/Dock, where PATH does not include the
 # user's shell setup. Bake the OpenCode location into the bundle so the agent

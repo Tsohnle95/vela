@@ -29,6 +29,55 @@ is genuinely shell-wide.
 
 ## Shell and panel map
 
+`crisp.rs` implements the Crisp interface, saved as `crisp`.
+Midnight supplies its reference dark surfaces. Other color themes retain
+their palettes. The 226px navigation pane becomes a drawer when docking it
+would leave less than 340px of workspace. Sidebar widths are window-local.
+Opening a session preserves the chosen width. Fresh launches start at the
+shell default. The fixed footer retains Settings even in an empty Files view.
+The adjacent Files/Sessions switch follows the active sidebar view. Terminal,
+Changes and Browser use the same actions as the other shells' activity rail.
+The title opens the session context menu. Split acts on the active editor.
+Closing a breadcrumb in a split removes that pane and keeps its documents.
+Closing the primary pane promotes the next editor with its view state.
+The final pane uses the standard document close and unsaved-change flow.
+
+The 40px header overlays a standalone conversation with a 48px list inset.
+A second row brings these values to 72px and 80px when less than 425px
+remains beside a docked sidebar or 560px with the sidebar hidden or overlaid.
+The Files switch adds 85px to the breakpoint and Pages adds another 85px. Below
+330px the group switch gets a separate row. The strip uses 36px above the
+editor or browser, including in the native web view offset. Group counts,
+selection and closing reference the document workspace and browser tab
+registry directly. Tabs live in memory for the current Vela process.
+Pages appears only while browser tabs exist. Control plus, minus and zero
+adjust or reset zoom for the active page, including while WebKit owns focus.
+Dragging a file onto another editor exchanges visible selections. A drop on
+the terminal hides the tray and targets the final editor split, creating one
+if needed. The PTY remains alive and receives no input from the drop.
+Editors, terminals, tiled panels and child sessions reserve the header row.
+When the side-by-side layout would leave less than 280px for the editor,
+Crisp stacks the agent below it. The terminal height is capped for that
+layout. The native browser uses the same reduced height and full column
+width. Widening the window restores the preferred panel widths.
+The normal transcript, streaming, selection and composer paths remain shared.
+The plus control opens the attachment chooser directly. The model menu
+consumes wheel events at the card boundary, including at the ends of the list. Model text yields to the effort and send controls. Crisp opens
+the model or effort list directly and returns focus to the invoking button.
+Settings search filters navigation labels and keywords locally.
+
+All three interfaces use Vela Sans for UI and agent prose, with 14px chat
+text, 22.75px leading and 20px composer lines in the expanding composer.
+Source editor, terminal and inline code retain their monospace fonts.
+The static Vela Sans faces come from the bundled Inter variable font.
+Run `python3 scripts/crisp-fonts.py` with FontTools 4.59.1 to regenerate
+them. Their license is `crates/vela-ui/assets/inter-OFL.txt`. For an isolated
+macOS Metal preview set `VELA_CRISP_PREVIEW` to an output PNG path and run
+`cargo test -p vela-ui crisp_metal_preview -- --ignored`. Optional
+`VELA_CRISP_WIDTH`, `VELA_CRISP_MENU` and `VELA_CRISP_LONG` select a width, open the menu and fill the input.
+Set `VELA_CRISP_VIEW` to `empty`, `files`, `split`, `pages`, `terminal`, `picker`, `plus`, `appearance`, `providers`,
+`voice`, `model`, `harnesses`, `servers` or `about` to inspect a specific view.
+
 | Area | Modules | Responsibility |
 |---|---|---|
 | Shell/theme | `theme.rs`, `surface.rs`, `icons.rs`, `typography.rs`, `pixel_art.rs` | tokens, rounded/clipped surfaces, original vector glyphs, shell chrome |
@@ -40,9 +89,10 @@ is genuinely shell-wide.
 | Feedback | `toasts.rs`, `shimmer.rs`, `focus.rs`, `scroll.rs` | transient feedback, running shimmer, focus outlines, auto-scroll |
 | Input | `input.rs`, `multiple_selection.rs` | native text input/IME ranges, clipboard, undo, multi-select, bounded multiline scrolling |
 
-Vela ships the Default shell; Classic remains selectable in
-**Settings → Appearance**. Both shells render the same state and commands. New
-surfaces must be checked in Default first and remain usable in Classic.
+Default, Aurora and Crisp share state and commands. Retired shell preferences
+resolve to Default. Each starts with a 226px navigation pane. Project folders
+start collapsed. Dragging a project onto a sibling moves it to that position
+in the saved workspace list. The session context menu displays and copies its ID.
 
 Panels retain independent session, transcript, composer, focus, scroll, forms,
 permissions, and revert state. Same-root panels intentionally have separate
@@ -54,12 +104,19 @@ the space above its panel's composer and interaction docks.
 
 ## Agent conversation surfaces
 
+“Go off on a tangent” opens a local preview. The selected row supplies an
+excerpt only. Until the first side prompt, the main transcript stays complete
+and Back or End closes the sheet without an engine command. On first send,
+capture the latest idle main message, even when the selected row is older.
+Split the two views after that message and preserve the main composer draft
+while the tangent is active. Only trim side rows after confirmed cleanup.
+
 | Area | Modules | Responsibility |
 |---|---|---|
 | Transcript | `transcript_view.rs`, `transcript_viewport.rs`, `turn_anchor.rs` | shared virtualized rows, chronological activity, actions, copy/undo/edit, revert docks, reading and follow state |
 | Tools | `tool_view.rs` | summaries, expandable input/output, shell/patch bodies, files, nested calls, copy, status |
 | Markdown | `markdown_view.rs`, `inline_flow.rs`, `markdown_images.rs`, `math.rs`, `math_layout.rs` | native block/inline layout, tables, code, links, images, structured display math, accessible text |
-| Composer | `composer.rs`, `attachments.rs`, `model_picker.rs`, `slash_args.rs` | prompt input, model/agent/strength pickers, attachments, `@` refs, slash commands |
+| Composer | `composer.rs`, `attachments.rs`, `model_picker.rs`, `slash_args.rs` | prompt input, model/strength pickers, attachments, `@` refs, slash commands |
 | Queue | `inbox.rs` | runtime inbox + durable local queue, steer/cancel/edit/retry/reorder |
 | Forms | `forms.rs` | pending form dock; answers survive periodic refresh |
 | Providers | `providers.rs`, `provider_oauth.rs`, `provider_usage.rs`, `provider_validation.rs` | credential forms, OAuth state, usage cards, field validation |
@@ -84,7 +141,10 @@ Rendering invariants:
   work stays surfaced. OpenCode and DSH identify completion at settlement.
   Explicit live reasoning shows Thinking before the first summary characters
   arrive. After a tool completes, this line sits below its stable disclosure.
-  The next call reuses that disclosure, keeping the original call order.
+  New calls appear below earlier completed work. Adjacent finished calls
+  collapse together again after settlement. Parallel subagent cards keep
+  their positions as individual agents finish. Running tool glyphs rotate
+  every 700 ms unless reduced motion is enabled.
   Work headers have 21 px line boxes, 16 px between primary rows and 12 px
   between expanded details. Collapsed leaves keep a constant zero-height
   revision while hidden output changes.
@@ -166,6 +226,13 @@ Rendering invariants:
   directly when the row sequence is unchanged or changes only at the end.
 - External Markdown links open only credential-free HTTPS; other schemes stay
   in-app.
+- Non-link local Markdown images open as read-only image documents (file-backed
+  raster or SVG) in the editor area. Relative image URLs resolve from the
+  session workspace root; absolute paths and `file:` URLs stay direct, and
+  `http(s)` images remain blocked by the Source CSP. Link-wrapped images keep
+  the credential-free HTTPS external-link behavior. Image loading uses GPUI's
+  asynchronous asset loader (no GPUI-thread file read), and a missing or
+  undecodable file ends in an explicit error state.
 - Running/tool status must use the shared transcript semantics, not local
   guesses.
 - Disclosure, code controls, keyboard navigation, selection, and scroll intent
@@ -180,6 +247,10 @@ Rendering invariants:
 
 ## Terminal and browser chrome
 
+- The terminal tray uses 13px monospace text on 19px rows and 13px UI labels.
+  Both the tray and the embedded TUI publish their painted font size, cell
+  advance and line height with the grid bounds. Selection, scrolling and IME
+  placement use those metrics.
 - **Terminal:** `terminal_state.rs` owns an ordered per-workspace tab set;
   `terminal_tray.rs` owns drag/snap/hide geometry; `terminal_input.rs`,
   `terminal_selection.rs`, and `terminal_composition.rs` own key encoding,

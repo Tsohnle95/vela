@@ -14,158 +14,69 @@ impl VelaApp {
     ) -> AnyElement {
         let theme = Theme::default();
         let active = self.active_harness();
-        let description = format!(
-            "Choose the agent harness Vela uses. Active harness: {}.",
-            active.label()
-        );
-        let opencode_selected = active == Harness::OpenCode;
-        let deepseek_selected = active == Harness::DeepSeek;
-
-        let opencode = div()
-            .debug_selector(|| "harness-opencode-card".into())
-            .w_full()
-            .min_w_0()
-            .child(settings_list(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        setting_row(
-                            Harness::OpenCode.label(),
-                            "Vela's default runtime. Vela connects it when OpenCode is the active harness.",
-                            if opencode_selected {
-                                crate::settings::badge("Active")
-                            } else {
-                                self.harness_select_control(Harness::OpenCode, cx)
-                            },
-                        )
-                        .debug_selector(|| "harness-opencode-header".into()),
-                    )
-                    .child(
-                        setting_row(
-                            "Installed CLI",
-                            "The version resolved from Vela's PATH.",
-                            crate::settings::badge(
-                                self.runtime_cli_version.as_deref().unwrap_or("Not found"),
-                            ),
-                        )
-                        .debug_selector(|| "harness-opencode-version".into())
-                        .border_b_1()
-                        .border_color(theme.border),
-                    )
-                    .child(
-                        setting_row(
-                            "Sync installed version",
-                            "Restart the shared service to use the CLI version already installed.",
-                            self.runtime_button(vela_engine::runtime::RuntimeAction::Sync, cx),
-                        )
-                        .debug_selector(|| "harness-opencode-sync".into())
-                        .border_b_1()
-                        .border_color(theme.border),
-                    )
-                    .child(
-                        setting_row(
-                            "Update to latest",
-                            "Run OpenCode's updater for its detected install method, then sync the service.",
-                            self.runtime_button(vela_engine::runtime::RuntimeAction::Update, cx),
-                        )
-                        .debug_selector(|| "harness-opencode-update".into()),
-                    ),
-            ));
-
-        let deepseek = div()
-            .debug_selector(|| "harness-deepseek-card".into())
-            .w_full()
-            .min_w_0()
-            .child(settings_list(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        setting_row(
-                            Harness::DeepSeek.label(),
-                            "A local harness CLI. Vela starts and connects it when it is the active harness.",
-                            if deepseek_selected {
-                                crate::settings::badge("Active")
-                            } else {
-                                crate::settings::badge("Not active")
-                            },
-                        )
-                        .debug_selector(|| "harness-deepseek-header".into()),
-                    )
-                    .child(
-                        setting_row(
-                            "Installed CLI",
-                            "The version reported by `dsh --version`.",
-                            crate::settings::badge(
-                                self.harness_cli_version.as_deref().unwrap_or("Not found"),
-                            ),
-                        )
-                        .debug_selector(|| "harness-deepseek-version".into())
-                        .border_b_1()
-                        .border_color(theme.border),
-                    )
-                    .child(
-                        setting_row(
-                            "Use this harness",
-                            "Select DeepSeek Harness as Vela's active harness. Vela stops the OpenCode adapter, then starts and connects the DeepSeek Harness runtime.",
-                            if deepseek_selected {
-                                crate::settings::badge("Active")
-                            } else {
-                                self.harness_select_control(Harness::DeepSeek, cx)
-                            },
-                        )
-                        .debug_selector(|| "harness-deepseek-use".into())
-                        .border_b_1()
-                        .border_color(theme.border),
-                    )
-                    .child(
-                        setting_row(
-                            "Sync",
-                            "Vela does not manage the DSH child lazily: selecting the harness starts it and a failed start is reported in the connection banner.",
-                            disabled_harness_control(
-                                "harness-deepseek-sync",
-                                "Sync",
-                                "DeepSeek Harness has no Vela-managed sync",
-                            ),
-                        )
-                        .debug_selector(|| "harness-deepseek-sync-row".into())
-                        .border_b_1()
-                        .border_color(theme.border),
-                    )
-                    .child(
-                        setting_row(
-                            "Update",
-                            "Vela does not own the DeepSeek Harness installation.",
-                            disabled_harness_control(
-                                "harness-deepseek-update",
-                                "Update",
-                                "DeepSeek Harness updates itself through its own app",
-                            ),
-                        )
-                        .debug_selector(|| "harness-deepseek-update-row".into()),
-                    ),
-            ));
-
         let mut body = div().w_full().min_w_0().flex().flex_col();
-        if deepseek_selected {
+        for (harness, version, prefix) in [
+            (
+                Harness::OpenCode,
+                self.runtime_cli_version.as_deref(),
+                "harness-opencode",
+            ),
+            (
+                Harness::DeepSeek,
+                self.harness_cli_version.as_deref(),
+                "harness-deepseek",
+            ),
+        ] {
+            let control = if active == harness {
+                crate::settings::badge("Active")
+            } else {
+                self.harness_select_control(harness, cx)
+            };
             body = body.child(
                 div()
-                    .debug_selector(|| "harness-deepseek-notice".into())
+                    .debug_selector(move || format!("{prefix}-card"))
                     .w_full()
                     .min_w_0()
-                    .mb(px(4.))
-                    .child(crate::settings::callout(
-                        "DeepSeek Harness is selected.",
-                        "Vela connects the DeepSeek Harness runtime and publishes its capability manifest. If the CLI cannot start, Vela reports the failure and stays disconnected instead of falling back to OpenCode.",
-                    )),
+                    .child(
+                        setting_row(
+                            harness.label(),
+                            version.unwrap_or("CLI not found").to_owned(),
+                            div()
+                                .debug_selector(move || format!("{prefix}-use"))
+                                .child(control),
+                        )
+                        .debug_selector(move || format!("{prefix}-header")),
+                    )
+                    .when(harness == Harness::DeepSeek && active == harness, |row| {
+                        row.child(
+                            div()
+                                .debug_selector(|| "harness-deepseek-notice".into())
+                                .text_size(px(13.))
+                                .text_color(theme.dim)
+                                .py(px(6.))
+                                .child("Manage updates in DeepSeek Harness."),
+                        )
+                    }),
             );
         }
         let body = body
-            .child(settings_group_title("OPENCODE"))
-            .child(opencode)
-            .child(settings_group_title("DEEPSEEK HARNESS"))
-            .child(deepseek)
+            .child(settings_group_title("OpenCode maintenance"))
+            .child(
+                setting_row(
+                    "Sync service",
+                    "Restart using the installed CLI.",
+                    self.runtime_button(vela_engine::runtime::RuntimeAction::Sync, cx),
+                )
+                .debug_selector(|| "harness-opencode-sync".into()),
+            )
+            .child(
+                setting_row(
+                    "Update CLI",
+                    "Install the latest release and restart the service.",
+                    self.runtime_button(vela_engine::runtime::RuntimeAction::Update, cx),
+                )
+                .debug_selector(|| "harness-opencode-update".into()),
+            )
             .when(!self.runtime_feedback.is_empty(), |body| {
                 body.child(
                     div()
@@ -185,7 +96,7 @@ impl VelaApp {
 
         self.render_settings_body(
             "Harnesses",
-            description,
+            "Switching runtimes stops the current connection.",
             body.into_any_element(),
             window,
             cx,
@@ -223,63 +134,15 @@ impl VelaApp {
             .py(px(7.))
             .border_1()
             .border_color(theme.border_strong)
-            .rounded(px(999.))
+            .rounded(px(8.))
             .bg(theme.inset)
-            .text_size(px(10.5))
+            .text_size(px(13.))
             .text_color(theme.text)
             .cursor_pointer()
             .hover(|style| style.text_color(theme.accent).border_color(theme.accent))
             .on_click(cx.listener(move |this, _, _, cx| this.select_harness(harness, cx)))
-            .child("Use this harness");
+            .child("Use");
         crate::scroll::focus_control(id, self.settings_scroll.clone(), true, control)
             .into_any_element()
     }
-}
-
-/// A visibly disabled control with its reason next to it. Used where Vela has
-/// no capability to offer rather than pretending the action will work.
-fn disabled_harness_control(
-    id: &'static str,
-    label: &'static str,
-    reason: &'static str,
-) -> AnyElement {
-    let theme = Theme::default();
-    div()
-        .flex()
-        .flex_col()
-        .items_end()
-        .gap(px(4.))
-        .child(
-            div()
-                .id(id)
-                .debug_selector(move || id.to_owned())
-                .role(gpui::Role::Button)
-                .aria_label(format!("{label} (unavailable): {reason}"))
-                .flex_shrink_0()
-                .px(px(12.))
-                .py(px(7.))
-                .border_1()
-                .border_color(theme.border_strong)
-                .rounded(px(999.))
-                .bg(theme.inset)
-                .text_size(px(10.5))
-                .text_color(theme.text)
-                .opacity(0.5)
-                .child(label),
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!("{id}-reason")))
-                .debug_selector(move || format!("{id}-reason"))
-                .max_w(px(230.))
-                .text_size(px(9.5))
-                .line_height(gpui::relative(1.4))
-                .text_color(theme.faint)
-                .whitespace_normal()
-                .text_right()
-                .role(gpui::Role::Label)
-                .aria_label(reason)
-                .child(reason),
-        )
-        .into_any_element()
 }

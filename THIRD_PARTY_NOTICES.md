@@ -1,6 +1,6 @@
 # Third-party notices
 
-Vela Native is an independent implementation. It does not copy source code from
+Vela is an independent implementation. It does not copy source code from
 the original Vela Electron application (which has no root license file in the
 audited checkout); it reuses product design tokens as facts and implements
 behavior independently.
@@ -12,7 +12,7 @@ behavior independently.
   `361ff20b919fdfb80199ee6d9aed725300cb7d54`.
 - The fork is extracted from Zed's GPUI
   (`zed-industries/zed@f14fea9` plus the comet patch line) and is licensed under
-  Apache-2.0. The in-tree `path` crate is GPL-3.0-or-later; Vela Native does not
+  Apache-2.0. The in-tree `path` crate is GPL-3.0-or-later; Vela does not
   depend on it.
 - Zed GPUI: Copyright 2022-2025 Zed Industries, Inc., Apache-2.0.
 

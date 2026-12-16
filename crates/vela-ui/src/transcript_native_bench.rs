@@ -97,10 +97,7 @@ pub fn run_native_transcript_bench(
             samples: Default::default(),
             streaming_sessions: ids[..streaming_count].iter().cloned().collect(),
         });
-        let _ = cx.text_system().add_fonts(vec![
-            std::borrow::Cow::Borrowed(CODICON_FONT),
-            std::borrow::Cow::Borrowed(OPENCODE_INTER_FONT),
-        ]);
+        let _ = cx.text_system().add_fonts(bundled_fonts());
         theme::initialize_source_font(cx);
         let dimensions = size(px(1680.), px(1050.));
         let secondary = std::env::var("VELA_WINDOW_SCREEN").as_deref() == Ok("non-main");

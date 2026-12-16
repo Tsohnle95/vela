@@ -38,9 +38,9 @@ fn cell_at(
     view: &TerminalView,
     position: gpui::Point<gpui::Pixels>,
 ) -> Option<(usize, usize, bool)> {
-    let (bounds, width) = view.geometry.get()?;
+    let (bounds, width, _, row_height) = view.geometry.get()?;
     let x = (f32::from(position.x - bounds.origin.x) - 8.).max(0.) / width;
-    let y = (f32::from(position.y - bounds.origin.y) - 6.).max(0.) / 15.;
+    let y = (f32::from(position.y - bounds.origin.y) - 6.).max(0.) / row_height;
     Some((
         (y.floor() as usize).min(view.emulator.rows() - 1),
         (x.floor() as usize).min(view.emulator.cols() - 1),
@@ -52,14 +52,14 @@ fn auto_scroll(view: &mut TerminalView) -> bool {
     let Some(position) = view.selection_pointer else {
         return false;
     };
-    let Some((bounds, _)) = view.geometry.get() else {
+    let Some((bounds, _, _, row_height)) = view.geometry.get() else {
         return false;
     };
     let top = f32::from(bounds.top()) + 6.;
     let amount = scroll_amount(
         f32::from(position.y),
         top,
-        top + view.emulator.rows() as f32 * 15.,
+        top + view.emulator.rows() as f32 * row_height,
     );
     if amount != 0 {
         let before = view.emulator.display_offset();
@@ -77,13 +77,13 @@ fn selection_endpoint(
     position: gpui::Point<gpui::Pixels>,
 ) -> Option<(usize, usize, bool)> {
     let (row, col, right) = cell_at(view, position)?;
-    let (bounds, _) = view.geometry.get()?;
+    let (bounds, _, _, row_height) = view.geometry.get()?;
     let top = f32::from(bounds.top()) + 6.;
     if !view.emulator.block_selection() {
         if f32::from(position.y) < top {
             return Some((row, 0, false));
         }
-        if f32::from(position.y) > top + view.emulator.rows() as f32 * 15. {
+        if f32::from(position.y) > top + view.emulator.rows() as f32 * row_height {
             return Some((row, view.emulator.cols() - 1, true));
         }
     }
@@ -100,8 +100,9 @@ impl VelaApp {
         let Some(view) = self.terminals.active_mut() else {
             return;
         };
+        let row_height = view.geometry.get().map_or(terminal_state::TRAY_METRICS.1, |g| g.3);
         if view.emulator.mouse_report_mode() != MouseReportMode::Off {
-            let delta = event.delta.pixel_delta(px(15.)).y;
+            let delta = event.delta.pixel_delta(px(row_height)).y;
             if delta == px(0.) {
                 return;
             }
@@ -128,10 +129,10 @@ impl VelaApp {
             cx.notify();
             return;
         }
-        view.scroll_pixels += f32::from(event.delta.pixel_delta(px(15.)).y);
-        let lines = (view.scroll_pixels / 15.).trunc() as i32;
+        view.scroll_pixels += f32::from(event.delta.pixel_delta(px(row_height)).y);
+        let lines = (view.scroll_pixels / row_height).trunc() as i32;
         if lines != 0 {
-            view.scroll_pixels -= lines as f32 * 15.;
+            view.scroll_pixels -= lines as f32 * row_height;
             view.emulator.scroll(lines);
             if view.selecting
                 && let Some((row, col, right)) = selection_endpoint(view, event.position)
@@ -418,8 +419,9 @@ impl VelaApp {
             return;
         };
         let view = &mut entry.view;
+        let row_height = view.geometry.get().map_or(terminal_state::TRAY_METRICS.1, |g| g.3);
         if view.emulator.mouse_report_mode() != MouseReportMode::Off {
-            let delta = event.delta.pixel_delta(px(15.)).y;
+            let delta = event.delta.pixel_delta(px(row_height)).y;
             if delta == px(0.) {
                 return;
             }
@@ -446,10 +448,10 @@ impl VelaApp {
             cx.notify();
             return;
         }
-        view.scroll_pixels += f32::from(event.delta.pixel_delta(px(15.)).y);
-        let lines = (view.scroll_pixels / 15.).trunc() as i32;
+        view.scroll_pixels += f32::from(event.delta.pixel_delta(px(row_height)).y);
+        let lines = (view.scroll_pixels / row_height).trunc() as i32;
         if lines != 0 {
-            view.scroll_pixels -= lines as f32 * 15.;
+            view.scroll_pixels -= lines as f32 * row_height;
             view.emulator.scroll(lines);
             if view.selecting
                 && let Some((row, col, right)) = selection_endpoint(view, event.position)
@@ -709,7 +711,7 @@ mod tests {
             let view = &mut owner.view;
             view.geometry.set(Some((
                 Bounds::new(point(px(100.), px(100.)), size(px(200.), px(87.))),
-                7.2,
+                7.2, 12., 15.,
             )));
             let output = (0..100)
                 .map(|index| format!("ROW_{index:03}"))

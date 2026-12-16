@@ -19,7 +19,7 @@ impl Input {
         let text = self.buffer.text();
         window.text_system().shape_line(
             text.to_owned().into(),
-            px(12.),
+            px(self.geometry.get().map_or(terminal_state::TRAY_METRICS.0, |g| g.2)),
             &[TextRun {
                 len: text.len(),
                 font: theme::source_editor_font(),
@@ -155,7 +155,7 @@ impl EntityInputHandler for Input {
         window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let (bounds, width) = self.geometry.get()?;
+        let (bounds, width, _, row_height) = self.geometry.get()?;
         let cursor = self.anchor.get();
         let range = self.buffer.byte_range(range);
         let layout = self.layout(window);
@@ -165,9 +165,9 @@ impl EntityInputHandler for Input {
             bounds.origin
                 + point(
                     px(8. + cursor.col as f32 * width) + start,
-                    px(6. + cursor.row as f32 * 15.),
+                    px(6. + cursor.row as f32 * row_height),
                 ),
-            size((end - start).max(px(1.)), px(15.)),
+            size((end - start).max(px(1.)), px(row_height)),
         ))
     }
     fn character_index_for_point(
@@ -176,7 +176,7 @@ impl EntityInputHandler for Input {
         window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        let (bounds, width) = self.geometry.get()?;
+        let (bounds, width, ..) = self.geometry.get()?;
         let x = position.x - bounds.origin.x - px(8. + self.anchor.get().col as f32 * width);
         Some(
             self.buffer
@@ -270,7 +270,7 @@ mod tests {
     fn candidate_bounds_track_cursor_cells_and_astral_composition(cx: &mut TestAppContext) {
         let geometry = Rc::new(Cell::new(Some((
             Bounds::new(point(px(10.), px(20.)), size(px(160.), px(60.))),
-            7.5,
+            7.5, 13., 19.,
         ))));
         let (harness, cx) = cx.add_window_view(|_, cx| Harness {
             inputs: vec![cx.new(|_| Input::new(geometry))],
@@ -293,7 +293,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 bounds.origin,
-                point(px(10. + 8. + 2. * 7.5), px(20. + 6. + 15.))
+                point(px(10. + 8. + 2. * 7.5), px(20. + 6. + 19.))
             );
             assert!(
                 bounds.size.width > px(7.5),

@@ -58,6 +58,6 @@ if "$reference"; then
     "--user-data-dir=${VELA_PARITY_PROFILE:-/private/tmp/vela-parity-original}"
 fi
 if [ -n "${1:-}" ]; then export VELA_UI_ACTION="$1"; else unset VELA_UI_ACTION; fi
-native_bundle="Vela Native"
+native_bundle="Vela"
 if [[ "${VELA_PARITY_COMPARISON:-}" == 1 ]]; then native_bundle="Vela Native QA"; fi
 exec "$VELA_TARGET_DIR/debug/$native_bundle.app/Contents/MacOS/$native_bundle" --workspace "${VELA_PARITY_WORKSPACE:-/private/tmp/vela-test-workspace}"

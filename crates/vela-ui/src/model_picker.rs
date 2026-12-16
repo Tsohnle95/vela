@@ -58,28 +58,6 @@ impl VelaApp {
         self.open_model_page(cx);
     }
 
-    /// Source refreshes the agent catalog when its menu opens empty.
-    pub(super) fn toggle_agent_picker(&mut self, cx: &mut Context<Self>) {
-        if self.picker == Some(PickerKind::Agent) {
-            self.picker = None;
-            self.picker_cursor = None;
-            self.picker_anchors.pending = Some(PickerKind::Agent);
-            cx.notify();
-            return;
-        }
-        self.picker = Some(PickerKind::Agent);
-        self.picker_origin = PickerKind::Agent;
-        self.picker_cursor = None;
-        self.picker_focus_search = false;
-        self.picker_anchors.pending = Some(PickerKind::Agent);
-        if self.agents.is_empty()
-            && let Some(session) = self.active_id.clone()
-        {
-            self.engine.load_catalog(session);
-        }
-        cx.notify();
-    }
-
     /// Models the model page lists, in display order. The keyboard cursor and
     /// the rendering share this order so a row index is unambiguous.
     pub(super) fn model_page_rows(&self) -> Vec<ModelInfo> {
@@ -188,6 +166,7 @@ impl VelaApp {
         let selection = model.clone();
         let toggle_key = key.clone();
         let row_selector = format!("model-row-{key}");
+        let hover_group = SharedString::from(format!("option-{favorite_row}-{key}"));
         let favorite_selector = format!("favorite-{key}");
         // The keyboard cursor's row paints a measurement overlay so the scroll
         // handle can reveal it, mirroring `FocusReveal` for focused controls.
@@ -206,6 +185,7 @@ impl VelaApp {
             } else {
                 name.clone()
             }))
+            .group(hover_group.clone())
             .aria_selected(selected && !settings)
             .focusable()
             .tab_stop(true)
@@ -225,7 +205,7 @@ impl VelaApp {
             .gap(px(8.))
             .text_size(px(13.))
             .line_height(px(16.))
-            .bg(if cursor || (selected && !settings) {
+            .bg(if cursor {
                 theme.selected
             } else {
                 theme::rgba(0, 0, 0, 0.)
@@ -278,15 +258,6 @@ impl VelaApp {
                     .truncate()
                     .child(SharedString::from(name.clone())),
             )
-            .when(selected && !settings, |row| {
-                row.child(
-                    div()
-                        .font_family("codicon")
-                        .text_size(px(15.))
-                        .text_color(theme.text)
-                        .child(icon("eab2")),
-                )
-            })
             .when(!settings, |row| {
                 row.child(crate::scroll::focus_control(
                     SharedString::from(format!("favorite-focus-{favorite_row}-{key}")),
@@ -309,6 +280,7 @@ impl VelaApp {
                         .px(px(2.))
                         .text_size(px(13.))
                         .line_height(px(13.))
+                        .when(!favorite, |star| star.opacity(0.).group_hover(hover_group, |s| s.opacity(1.)).focus(|s| s.opacity(1.)))
                         .text_color(if favorite { theme.yellow } else { theme.faint })
                         .hover(|style| style.text_color(theme.yellow))
                         .on_click(cx.listener(move |app, _, _, cx| {
@@ -323,6 +295,15 @@ impl VelaApp {
                         }))
                         .child(if favorite { "★" } else { "☆" }),
                 ))
+            })
+            .when(selected && !settings, |row| {
+                row.child(
+                    div()
+                        .font_family("codicon")
+                        .text_size(px(15.))
+                        .text_color(theme.text)
+                        .child(icon("eab2")),
+                )
             });
         crate::scroll::focus_control(
             SharedString::from(format!("model-focus-{favorite_row}-{}", model_key(&model))),
@@ -449,10 +430,11 @@ impl VelaApp {
     pub(super) fn render_model_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::default();
         let settings = self.model_menu_settings;
+        let cap = px(if self.is_crisp() { 258. } else { 310. });
         let width = self
             .composer_bounds
-            .map(|bounds| (bounds.size.width - px(24.)).clamp(px(0.), px(310.)))
-            .unwrap_or(px(310.));
+            .map(|bounds| (bounds.size.width - px(24.)).clamp(px(0.), cap))
+            .unwrap_or(cap);
         let (favorites, groups) = self.model_page_catalog();
         let search = div()
             .id("model-search")
@@ -461,16 +443,15 @@ impl VelaApp {
             .flex_1()
             .min_w_0()
             .px(px(8.))
-            .border_1()
-            .border_color(theme.border)
-            .rounded(px(6.))
-            .bg(theme.inset)
+
             .flex()
             .items_center()
-            .text_size(px(11.5))
+            .text_size(px(13.))
             .child(self.model_search_input.clone());
         let menu = div()
             .id("model-picker-menu")
+            .occlude()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .debug_selector(|| "model-picker-menu".into())
             .track_focus(&self.picker_anchors.handle(PickerKind::Model))
             .role(gpui::Role::Menu)

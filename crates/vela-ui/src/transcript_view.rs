@@ -404,6 +404,9 @@ pub(super) struct TranscriptUi {
     /// only when the projected row list is replaced or the active tick moves.
     prompts_rows: Option<std::sync::Weak<Vec<Row>>>,
     prompts: Arc<[usize]>,
+    /// Bounded prompt/response excerpts for the rail preview, rebuilt from the
+    /// same projected rows as `prompts`.
+    prompt_entries: Arc<[PromptRailEntry]>,
     prompt_rail: Option<PromptRailCache>,
     /// Test-only canvas bounds of the rail's container. Cached prepaint does
     /// not repopulate debug selectors, so geometry assertions read this.
@@ -424,27 +427,530 @@ struct TranscriptScrollView {
     prompt_count: usize,
 }
 
-struct PromptRailCache {
-    active: usize,
-    /// Selected and unselected tick colors. A theme change must rebuild the
-    /// cached ticks even though neither the rows nor the active index moved.
-    theme: (gpui::Rgba, gpui::Rgba),
-    entity: gpui::Entity<PromptRail>,
+/// Palette tokens a built prompt rail was styled with. A theme change must
+/// rebuild the cached rail even though neither the rows nor the active index
+/// moved.
+#[derive(Clone, Copy, PartialEq)]
+struct PromptRailPalette {
+    text: gpui::Rgba,
+    faint: gpui::Rgba,
+    dim: gpui::Rgba,
+    elevated: gpui::Rgba,
+    border: gpui::Rgba,
+    accent: gpui::Rgba,
 }
 
-/// A static prompt rail. The parent transcript renders every frame while
-/// scrolling; caching this view means its one tick element per turn is built
-/// only when the row list or the active tick changes, not on every frame.
+impl PromptRailPalette {
+    fn current(theme: &Theme) -> Self {
+        Self {
+            text: theme.text,
+            faint: theme.faint.opacity(0.65),
+            dim: theme.dim,
+            elevated: theme.elevated,
+            border: theme.border,
+            accent: theme.accent,
+        }
+    }
+}
+
+struct PromptRailCache {
+    active: usize,
+    palette: PromptRailPalette,
+    entity: gpui::Entity<PromptRail>,
+    /// Kept beside the entity so a rebuild (for example a theme change) does
+    /// not jump the rail back to the top.
+    scroll: gpui::ScrollHandle,
+    entries: Arc<[PromptRailEntry]>,
+}
+
+/// One rail tick: the prompt row it jumps to and the bounded excerpts shown
+/// in its hover preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PromptRailEntry {
+    row: usize,
+    prompt: Arc<str>,
+    response: Arc<str>,
+}
+
+/// Fixed pitch rail geometry: marks never compress. A ladder taller than the
+/// frame scrolls inside it instead.
+const PROMPT_RAIL_WIDTH: f32 = 18.;
+const PROMPT_RAIL_TICK_HEIGHT: f32 = 8.;
+const PROMPT_RAIL_GAP: f32 = 2.;
+const PROMPT_RAIL_PITCH: f32 = PROMPT_RAIL_TICK_HEIGHT + PROMPT_RAIL_GAP;
+const PROMPT_RAIL_INSET: f32 = 6.;
+const PROMPT_RAIL_MAX_HEIGHT: f32 = 420.;
+const PROMPT_RAIL_FADE: f32 = 18.;
+const PROMPT_PREVIEW_WIDTH: f32 = 320.;
+const PROMPT_PREVIEW_HEIGHT: f32 = 112.;
+/// Bounded excerpts keep a preview small even for a pasted novel.
+const PROMPT_EXCERPT_LIMIT: usize = 240;
+const PROMPT_RESPONSE_LIMIT: usize = 360;
+
+fn prompt_rail_content_height(count: usize) -> f32 {
+    if count == 0 {
+        return 0.;
+    }
+    PROMPT_RAIL_INSET * 2. + count as f32 * PROMPT_RAIL_PITCH - PROMPT_RAIL_GAP
+}
+
+/// A bounded, whitespace-collapsed excerpt of `text`. Markdown syntax is part
+/// of the content and stays; only runs of whitespace are folded.
+fn prompt_excerpt(text: &str, limit: usize) -> Arc<str> {
+    let mut excerpt = String::new();
+    push_prompt_excerpt(&mut excerpt, text, limit);
+    excerpt.into()
+}
+
+/// Append the next whitespace-collapsed excerpt of `text` to `out`. Returns
+/// true when the limit was reached so the caller can stop reading more blocks.
+fn push_prompt_excerpt(out: &mut String, text: &str, limit: usize) -> bool {
+    let mut used = out.chars().count();
+    if used >= limit {
+        return true;
+    }
+    let mut truncated = false;
+    for word in text.split_whitespace() {
+        let word_len = word.chars().count();
+        let separator = usize::from(used > 0);
+        if used + separator + word_len > limit {
+            if used + separator < limit {
+                if separator == 1 {
+                    out.push(' ');
+                    used += 1;
+                }
+                let room = limit.saturating_sub(used);
+                if room > 0 {
+                    out.extend(word.chars().take(room));
+                }
+            }
+            truncated = true;
+            break;
+        }
+        if separator == 1 {
+            out.push(' ');
+        }
+        out.push_str(word);
+        used += separator + word_len;
+    }
+    if truncated {
+        out.push('…');
+    }
+    truncated
+}
+
+/// Derive one rail entry per prompt row: the prompt excerpt and the assistant
+/// prose that follows it until the next prompt. Tool and reasoning rows are
+/// activity, not the response excerpt.
+fn prompt_rail_entries(rows: &[Row], prompts: &[usize]) -> Vec<PromptRailEntry> {
+    let mut entries = Vec::with_capacity(prompts.len());
+    for (index, &row_index) in prompts.iter().enumerate() {
+        let prompt = rows
+            .get(row_index)
+            .and_then(|row| match &row.kind {
+                RowKind::User(block) => Some(prompt_excerpt(&block.text, PROMPT_EXCERPT_LIMIT)),
+                _ => None,
+            })
+            .unwrap_or_else(|| Arc::from(""));
+        let start = (row_index + 1).min(rows.len());
+        let end = prompts.get(index + 1).copied().unwrap_or(rows.len()).clamp(start, rows.len());
+        let mut response = String::new();
+        for row in &rows[start..end] {
+            let RowKind::Content { block, reasoning, .. } = &row.kind else {
+                continue;
+            };
+            if *reasoning || block.kind != BlockKind::Assistant || block.text.trim().is_empty() {
+                continue;
+            }
+            if push_prompt_excerpt(&mut response, &block.text, PROMPT_RESPONSE_LIMIT) {
+                break;
+            }
+        }
+        entries.push(PromptRailEntry {
+            row: row_index,
+            prompt,
+            response: response.into(),
+        });
+    }
+    entries
+}
+
+fn prompt_rail_rows_changed(before: &[PromptRailEntry], after: &[PromptRailEntry]) -> bool {
+    before.iter().zip(after).any(|(left, right)| left.row != right.row)
+}
+
+/// A fixed-pitch prompt rail. The parent transcript renders every frame while
+/// scrolling; caching this view means its tick elements are built only when
+/// the row list or the active tick changes, not on every frame. The ladder
+/// scrolls on its own wheel and carries a hover/focus preview.
 struct PromptRail {
     owner: gpui::WeakEntity<VelaApp>,
-    prompts: Arc<[usize]>,
+    entries: Arc<[PromptRailEntry]>,
     active: usize,
+    scroll: gpui::ScrollHandle,
+    /// Tick whose hover preview is showing and tick whose focus preview is
+    /// showing. Hover wins while both are set.
+    hovered: Option<usize>,
+    focused: Option<usize>,
+    /// The pointer is anywhere over the rail, including the gaps between
+    /// marks. Active follow must never move marks under the pointer.
+    pointer_inside: bool,
+    focus_handles: Vec<gpui::FocusHandle>,
+}
+
+impl PromptRail {
+    fn new(
+        owner: gpui::WeakEntity<VelaApp>,
+        entries: Arc<[PromptRailEntry]>,
+        active: usize,
+        scroll: gpui::ScrollHandle,
+    ) -> Self {
+        Self {
+            owner,
+            entries,
+            active,
+            scroll,
+            hovered: None,
+            focused: None,
+            pointer_inside: false,
+            focus_handles: Vec::new(),
+        }
+    }
+
+    fn content_height(&self) -> f32 {
+        prompt_rail_content_height(self.entries.len())
+    }
+
+    fn frame_height(&self) -> f32 {
+        self.content_height().min(PROMPT_RAIL_MAX_HEIGHT)
+    }
+
+    fn max_scroll(&self) -> f32 {
+        (self.content_height() - self.frame_height()).max(0.)
+    }
+
+    fn scrollable(&self) -> bool {
+        self.max_scroll() > 0.5
+    }
+
+    fn preview_index(&self) -> Option<usize> {
+        self.hovered
+            .filter(|index| *index < self.entries.len())
+            .or_else(|| self.focused.filter(|index| *index < self.entries.len()))
+    }
+
+    /// Center the active mark when it falls outside the fade-free band.
+    /// Skipped while the pointer is in the rail so active follow never moves
+    /// marks under the hand.
+    fn follow_active(&mut self) {
+        if self.pointer_inside || self.hovered.is_some() {
+            return;
+        }
+        if self.entries.is_empty() || !self.scrollable() || self.active >= self.entries.len() {
+            return;
+        }
+        let viewport = self.frame_height();
+        let offset = -f32::from(self.scroll.offset().y);
+        let center = PROMPT_RAIL_INSET
+            + self.active as f32 * PROMPT_RAIL_PITCH
+            + PROMPT_RAIL_TICK_HEIGHT / 2.;
+        if center >= offset + PROMPT_RAIL_FADE && center <= offset + viewport - PROMPT_RAIL_FADE {
+            return;
+        }
+        let target = (center - viewport / 2.).clamp(0., self.max_scroll());
+        self.scroll.set_offset(point(px(0.), px(-target)));
+    }
+
+    fn ensure_focus_handles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.entries.len();
+        self.focused = self.focused.filter(|index| *index < count);
+        self.hovered = self.hovered.filter(|index| *index < count);
+        // Handles are kept across a transient shrink (for example a tangent
+        // filter) so the same tick keeps its keyboard identity when it returns.
+        while self.focus_handles.len() < count {
+            let index = self.focus_handles.len();
+            let focus = cx.focus_handle().tab_stop(true);
+            cx.on_focus(&focus, window, move |rail, _, cx| {
+                if rail.focused != Some(index) {
+                    rail.focused = Some(index);
+                    cx.notify();
+                }
+            })
+            .detach();
+            cx.on_blur(&focus, window, move |rail, _, cx| {
+                if rail.focused == Some(index) {
+                    rail.focused = None;
+                    cx.notify();
+                }
+            })
+            .detach();
+            self.focus_handles.push(focus);
+        }
+    }
+}
+
+/// Applies GPUI's primitive-level vertical edge fade to the rail scroller so
+/// the clipped ends fade over whatever background is behind them.
+struct PromptRailFade {
+    child: AnyElement,
+    top: bool,
+    bottom: bool,
+}
+
+impl IntoElement for PromptRailFade {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for PromptRailFade {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let fade = gpui::EdgeFade {
+            bounds,
+            band: px(PROMPT_RAIL_FADE),
+            band_top: None,
+            band_bottom: None,
+            band_left: None,
+            band_right: None,
+            top: self.top,
+            bottom: self.bottom,
+            left: false,
+            right: false,
+        };
+        window.with_edge_fade(Some(fade), |window| self.child.paint(window, cx));
+    }
 }
 
 impl Render for PromptRail {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::default();
-        let mut rail = div()
+        let palette = PromptRailPalette::current(&theme);
+        let count = self.entries.len();
+        self.ensure_focus_handles(window, cx);
+
+        let content_height = prompt_rail_content_height(count);
+        let frame_height = content_height.min(PROMPT_RAIL_MAX_HEIGHT);
+        let scroll = f32::from(self.scroll.offset().y);
+        let max_scroll = (content_height - frame_height).max(0.);
+        let fade_top = scroll < -0.5;
+        let fade_bottom = max_scroll > 0.5 && scroll > -max_scroll + 0.5;
+
+        let mut ticks = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(PROMPT_RAIL_GAP))
+            .pt(px(PROMPT_RAIL_INSET))
+            .pb(px(PROMPT_RAIL_INSET))
+            .w_full();
+        for (position, entry) in self.entries.iter().enumerate() {
+            let selected = position == self.active;
+            let previewed = self.hovered == Some(position) || self.focused == Some(position);
+            let focus = self.focus_handles.get(position).cloned();
+            let owner = self.owner.clone();
+            let row = entry.row;
+            let mut tick = div()
+                .id(SharedString::from(format!("prompt-tick-{position}")))
+                .debug_selector({
+                    let selector = format!("prompt-tick-{position}");
+                    move || selector.clone()
+                })
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!("Go to prompt {}", position + 1)))
+                .w(px(PROMPT_RAIL_WIDTH))
+                .h(px(PROMPT_RAIL_TICK_HEIGHT))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(3.))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_hover(cx.listener(move |rail, hovered: &bool, _, cx| {
+                    if *hovered {
+                        if rail.hovered != Some(position) {
+                            rail.hovered = Some(position);
+                            cx.notify();
+                        }
+                    } else if rail.hovered == Some(position) {
+                        rail.hovered = None;
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(move |rail, _, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(focus) = rail.focus_handles.get(position).cloned() {
+                        window.focus(&focus, cx);
+                    }
+                    let _ = owner.update(cx, |app, cx| {
+                        app.prompt_nav_selected = Some(position);
+                        app.jump_to_prompt(row, cx);
+                    });
+                }))
+                .child(
+                    div()
+                        .w(px(if selected || previewed { 12. } else { 10. }))
+                        .h(px(2.))
+                        .rounded(px(1.))
+                        .bg(if selected {
+                            palette.text
+                        } else if previewed {
+                            palette.accent
+                        } else {
+                            palette.faint
+                        }),
+                );
+            if let Some(focus) = focus {
+                tick = tick.track_focus(&focus);
+            }
+            ticks = ticks.child(tick);
+        }
+
+        let scroller = div()
+            .id("prompt-rail-scroll")
+            .debug_selector(|| "prompt-rail-scroll".into())
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .scrollbar_width(px(0.))
+            .track_scroll(&self.scroll)
+            .on_scroll_wheel(cx.listener(|rail, _, _, cx| {
+                // Only consume the wheel when the ladder can actually
+                // scroll; a short rail leaves transcript scrolling alone.
+                if rail.scrollable() {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .child(ticks);
+
+        let fade = PromptRailFade {
+            child: scroller.into_any_element(),
+            top: fade_top,
+            bottom: fade_bottom,
+        };
+
+        let preview = self.preview_index().and_then(|index| {
+            let entry = &self.entries[index];
+            let center = PROMPT_RAIL_INSET
+                + index as f32 * PROMPT_RAIL_PITCH
+                + PROMPT_RAIL_TICK_HEIGHT / 2.
+                + scroll;
+            if center + PROMPT_RAIL_TICK_HEIGHT < 0. || center > frame_height + PROMPT_RAIL_TICK_HEIGHT {
+                return None;
+            }
+            let max_top = (frame_height - PROMPT_PREVIEW_HEIGHT).max(0.);
+            let top = (center - PROMPT_PREVIEW_HEIGHT / 2.).clamp(0., max_top);
+            let mut card = div()
+                .id("prompt-rail-preview")
+                .debug_selector(|| "prompt-rail-preview".into())
+                .role(gpui::Role::Tooltip)
+                .absolute()
+                .right(px(24.))
+                .top(px(top))
+                .w(px(PROMPT_PREVIEW_WIDTH))
+                .max_h(px(PROMPT_PREVIEW_HEIGHT))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.elevated)
+                .shadow(theme.medium_shadow())
+                .px(px(12.))
+                .py(px(9.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .debug_selector(|| "prompt-preview-title".into())
+                        .text_size(px(13.))
+                        .line_height(px(18.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text)
+                        .child(SharedString::from(format!("Turn {}", index + 1))),
+                );
+            if !entry.prompt.is_empty() {
+                card = card.child(
+                    div()
+                        .debug_selector(|| "prompt-preview-prompt".into())
+                        .line_clamp(1)
+                        .text_size(px(12.5))
+                        .line_height(px(17.))
+                        .text_color(palette.text.opacity(0.82))
+                        .child(entry.prompt.to_string()),
+                );
+            }
+            if !entry.response.is_empty() {
+                card = card.child(
+                    div()
+                        .debug_selector(|| "prompt-preview-response".into())
+                        .line_clamp(3)
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(palette.dim)
+                        .child(entry.response.to_string()),
+                );
+            }
+            Some(card.into_any_element())
+        });
+
+        let mut frame = div()
+            .relative()
+            .w(px(PROMPT_RAIL_WIDTH))
+            .h(px(frame_height))
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(fade);
+        if let Some(preview) = preview {
+            frame = frame.child(preview);
+        }
+        div()
             .id("prompt-navigator")
             .debug_selector(|| "prompt-navigator".into())
             .size_full()
@@ -452,53 +958,10 @@ impl Render for PromptRail {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(2.))
-            .overflow_hidden();
-        for (position, row) in self.prompts.iter().copied().enumerate() {
-            let selected = position == self.active;
-            let owner = self.owner.clone();
-            rail = rail.child(
-                div()
-                    .id(SharedString::from(format!("prompt-tick-{position}")))
-                    .debug_selector({
-                        let selector = format!("prompt-tick-{position}");
-                        move || selector.clone()
-                    })
-                    .role(Role::Button)
-                    .aria_label(SharedString::from(format!(
-                        "Go to prompt {}",
-                        position + 1
-                    )))
-                    .w(px(18.))
-                    .h(px(8.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(3.))
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        let _ = owner.update(cx, |app, cx| {
-                            app.prompt_nav_selected = Some(position);
-                            app.jump_to_prompt(row, cx);
-                        });
-                    })
-                    .child(
-                        div()
-                            .w(px(10.))
-                            .h(px(2.))
-                            .rounded(px(1.))
-                            .bg(if selected {
-                                theme.text
-                            } else {
-                                theme.faint.opacity(0.65)
-                            }),
-                    ),
-            );
-        }
-        rail
+            .on_hover(cx.listener(|rail, hovered: &bool, _, _| {
+                rail.pointer_inside = *hovered;
+            }))
+            .child(frame)
     }
 }
 impl TranscriptUi {
@@ -521,6 +984,42 @@ impl TranscriptUi {
         self.prompt_rail_bounds.get()
     }
 
+    /// Test-only: what the rail preview currently shows — tick index, heading,
+    /// prompt excerpt and response excerpt. `None` when no preview is open.
+    #[cfg(test)]
+    pub(super) fn prompt_rail_preview(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<(usize, String, String, String)> {
+        let cache = self.prompt_rail.as_ref()?;
+        let rail = cache.entity.read(cx);
+        let index = rail.preview_index()?;
+        let entry = rail.entries.get(index)?;
+        Some((
+            index,
+            format!("Turn {}", index + 1),
+            entry.prompt.to_string(),
+            entry.response.to_string(),
+        ))
+    }
+
+    /// Test-only: the rail's own wheel scroll offset (negative when scrolled down).
+    #[cfg(test)]
+    pub(super) fn prompt_rail_scroll_offset(&self) -> f32 {
+        self.prompt_rail
+            .as_ref()
+            .map(|cache| f32::from(cache.scroll.offset().y))
+            .unwrap_or(0.)
+    }
+
+    /// Test-only: whether the ladder currently overflows its frame.
+    #[cfg(test)]
+    pub(super) fn prompt_rail_scrollable(&self) -> bool {
+        self.prompt_rail.as_ref().is_some_and(|cache| {
+            prompt_rail_content_height(cache.entries.len()) > PROMPT_RAIL_MAX_HEIGHT
+        })
+    }
+
     #[cfg(feature = "transcript-bench")]
     pub(super) fn disclosure_focus(&self, session: &str, key: &str) -> Option<gpui::FocusHandle> {
         self.focus.get(&SharedString::from(format!("{session}:{key}"))).cloned()
@@ -539,10 +1038,15 @@ impl TranscriptUi {
             self.prompts_rows = Some(Arc::downgrade(rows));
             // Streaming replaces the row list on every delta. The rail only
             // cares about prompt indices, so keep the built view while those
-            // are unchanged.
+            // are unchanged; only its preview excerpts are refreshed in place
+            // by the rail cache when their bounded text really changed.
             if self.prompts.as_ref() != prompts.as_ref() {
                 self.prompts = prompts;
-                self.prompt_rail = None;
+            }
+            let entries: Arc<[PromptRailEntry]> =
+                Arc::from(prompt_rail_entries(rows, &self.prompts).into_boxed_slice());
+            if self.prompt_entries.as_ref() != entries.as_ref() {
+                self.prompt_entries = entries;
             }
         }
         self.prompts.clone()
@@ -1309,11 +1813,21 @@ fn project_activity_rows(
         let open = ui.tool_groups.get(&group_id).copied().unwrap_or(false);
         let before = first.before;
         let mut has_tools = tool_row(&first);
+        // Keep a newly started call below completed work. Once settled, the
+        // sequence can collapse back to one summary without moving any tools.
+        let phase = |row: &Row| match &row.kind {
+            RowKind::Content { block, .. } => tools.get(block.id.as_ref())
+                .filter(|tool| !tool.subagent).map(|t| t.running),
+            _ => None,
+        };
+        let mut live = phase(&first);
         let mut members = vec![first];
         while let Some(row) = pending.next_if(|row| {
+            if live.zip(phase(row)).is_some_and(|(a, b)| a != b) { return false; }
             !(has_tools && live_reason.as_ref() == Some(&row.id))
                 && (work_row(row) || matches!(row.kind, RowKind::Footer { interrupted: false, .. }))
         }) {
+            live = live.or(phase(&row));
             has_tools |= tool_row(&row);
             members.push(row);
         }
@@ -1843,7 +2357,7 @@ impl VelaApp {
     }
 
     fn transcript_top_padding(&self) -> Pixels {
-        px(12.)
+        px(if self.is_crisp() && self.crisp_header_over_chat { self.crisp_header_height() + 8. } else { 12. })
     }
 
     pub(super) fn focused_transcript_padding(&self) -> Pixels {
@@ -2031,16 +2545,19 @@ impl VelaApp {
             .into_any_element()
     }
 
-    /// A compact prompt rail on the transcript's left edge. Each tick is one
-    /// user turn; the highlighted tick follows the scroll position and clicking
-    /// a tick jumps directly to that prompt.
+    /// A compact prompt rail on the transcript's right edge. Each tick is one
+    /// user turn; the highlighted tick follows the scroll position, clicking a
+    /// tick jumps directly to that prompt, and hovering or focusing a tick
+    /// shows a bounded preview of the prompt and the response that followed.
     ///
     /// The rail is static between scroll positions, so its element tree is a
-    /// cached view rebuilt only when the row list or the active tick changes.
+    /// cached view rebuilt only when the prompt set, theme, or active tick
+    /// changes. Overflowing ladders scroll on their own wheel.
     fn render_prompt_rail(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let rows = self.transcript_rows.clone();
         let prompts = self.transcript_ui.prompt_positions(&rows);
         if prompts.is_empty() {
+            self.transcript_ui.prompt_rail = None;
             return div().into_any_element();
         }
         let scroll = self.transcript_list.logical_scroll_top().item_ix;
@@ -2048,45 +2565,81 @@ impl VelaApp {
             .prompt_nav_selected
             .filter(|selected| *selected < prompts.len())
             .unwrap_or_else(|| active_prompt_position(&prompts, scroll));
-        let theme = Theme::default();
-        let colors = (theme.text, theme.faint.opacity(0.65));
-        // Reuse one entity for as long as the prompt set and theme are stable.
-        // Only the highlighted index is updated in place; rebuilding the view
-        // when `active` jitters produced a new entity per frame and made the
-        // rail's last ticks disappear/reappear.
-        let cached = self
+        let palette = PromptRailPalette::current(&Theme::default());
+        let entries = self.transcript_ui.prompt_entries.clone();
+        let entity = if self
             .transcript_ui
             .prompt_rail
             .as_ref()
-            .filter(|cache| cache.theme == colors)
-            .map(|cache| cache.entity.clone());
-        let entity = if let Some(entity) = cached {
-            let changed = self
-                .transcript_ui
-                .prompt_rail
-                .as_ref()
-                .is_some_and(|cache| cache.active != active);
-            if changed {
-                if let Some(cache) = self.transcript_ui.prompt_rail.as_mut() {
+            .is_some_and(|cache| cache.palette == palette)
+        {
+            let (entity, entries_changed, active_changed, structure_changed) = {
+                let cache = self.transcript_ui.prompt_rail.as_mut().unwrap();
+                let entries_changed = !Arc::ptr_eq(&cache.entries, &entries);
+                let structure_changed =
+                    entries_changed && prompt_rail_rows_changed(&cache.entries, &entries);
+                let active_changed = cache.active != active;
+                if entries_changed {
+                    cache.entries = entries.clone();
+                }
+                if active_changed {
                     cache.active = active;
                 }
+                (
+                    cache.entity.clone(),
+                    entries_changed,
+                    active_changed,
+                    structure_changed,
+                )
+            };
+            if entries_changed || active_changed {
                 entity.update(cx, |rail, cx| {
-                    rail.active = active;
+                    if entries_changed {
+                        rail.entries = entries;
+                        if structure_changed {
+                            // A tick's turn is gone or moved: a preview for
+                            // the old index would be stale.
+                            rail.hovered = None;
+                            rail.focused = None;
+                        }
+                        if rail.hovered.is_some_and(|index| index >= rail.entries.len()) {
+                            rail.hovered = None;
+                        }
+                        if rail.focused.is_some_and(|index| index >= rail.entries.len()) {
+                            rail.focused = None;
+                        }
+                    }
+                    if active_changed {
+                        rail.active = active;
+                        rail.follow_active();
+                    }
                     cx.notify();
                 });
             }
             entity
         } else {
+            // First rail for this prompt set, or a palette change. Reuse the
+            // scroll handle so the ladder does not jump back to the top.
+            let scroll_handle = self
+                .transcript_ui
+                .prompt_rail
+                .as_ref()
+                .map(|cache| cache.scroll.clone())
+                .unwrap_or_default();
             let owner = cx.weak_entity();
-            let entity = cx.new(|_| PromptRail {
-                owner,
-                prompts: prompts.clone(),
-                active,
+            let rail_entries = entries.clone();
+            let rail_scroll = scroll_handle.clone();
+            let entity = cx.new(move |_| {
+                let mut rail = PromptRail::new(owner, rail_entries, active, rail_scroll);
+                rail.follow_active();
+                rail
             });
             self.transcript_ui.prompt_rail = Some(PromptRailCache {
                 active,
-                theme: colors,
+                palette,
                 entity: entity.clone(),
+                scroll: scroll_handle,
+                entries,
             });
             entity
         };
@@ -2441,6 +2994,8 @@ impl VelaApp {
         let tertiary = theme.text.opacity(0.46);
         ui.markdown.attach_row(row.id.clone());
         ui.markdown.attach_session(session);
+        ui.markdown
+            .attach_workspace(self.session_workspace_root(session));
         let mut answer_hover = None;
         let content = match &row.kind {
             RowKind::Content {
@@ -3151,8 +3706,8 @@ impl VelaApp {
                     .max_w(px(ROW_MAX_WIDTH))
                     .min_w_0()
                     .font(theme::agent_font())
-                    .pl(px(ROW_LEFT))
-                    .pr(px(ROW_RIGHT))
+                    .pl(px(if theme.is_crisp() { 19. } else { ROW_LEFT }))
+                    .pr(px(if theme.is_crisp() { 19. } else { ROW_RIGHT }))
                     .pt(px(row.before))
                     .pb(px(row.after))
                     .child(content),
@@ -3272,6 +3827,53 @@ mod tests {
             !Arc::ptr_eq(&first, &moved),
             "rows inserted ahead of the prompts rebuild the rail data"
         );
+    }
+
+    #[test]
+    fn prompt_rail_entries_use_collapsed_bounded_prompt_and_response_text() {
+        let long = "sentence ".repeat(80);
+        let blocks = vec![
+            block("u1", "m1", BlockKind::User, "  First   prompt\n\nwith   spacing  "),
+            block("reason-1", "m1", BlockKind::Reasoning, "hidden reasoning"),
+            block("a1", "m1", BlockKind::Assistant, "First   answer\nbody"),
+            block("tool-1", "m1", BlockKind::Tool, "{}"),
+            block("u2", "m2", BlockKind::User, "Second prompt"),
+            block("a2", "m2", BlockKind::Assistant, &long),
+        ];
+        let rows = project(&blocks, false, "session", &TranscriptUi::default());
+        let prompts = prompt_row_indices(&rows);
+        let entries = prompt_rail_entries(&rows, &prompts);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].row, prompts[0]);
+        assert_eq!(entries[0].prompt.as_ref(), "First prompt with spacing");
+        assert_eq!(
+            entries[0].response.as_ref(),
+            "First answer body",
+            "only assistant prose between this prompt and the next is the response"
+        );
+        assert_eq!(entries[1].prompt.as_ref(), "Second prompt");
+        let response = entries[1].response.as_ref();
+        assert!(response.ends_with('…'), "long text is bounded: {response:?}");
+        assert!(response.chars().count() <= PROMPT_RESPONSE_LIMIT + 1);
+        assert!(response.starts_with("sentence sentence"), "{response:?}");
+    }
+
+    #[test]
+    fn prompt_positions_refresh_preview_text_without_replacing_prompt_indices() {
+        let mut blocks = vec![
+            block("user-1", "m1", BlockKind::User, "First prompt"),
+            block("assistant-1", "m1", BlockKind::Assistant, "First answer"),
+            block("user-2", "m2", BlockKind::User, "Second prompt"),
+        ];
+        let mut ui = TranscriptUi::default();
+        let rows = Arc::new(project(&blocks, false, "session", &TranscriptUi::default()));
+        let prompts = ui.prompt_positions(&rows);
+        assert_eq!(ui.prompt_entries[0].response.as_ref(), "First answer");
+        blocks[1].text = "First answer, extended".into();
+        let rows = Arc::new(project(&blocks, false, "session", &TranscriptUi::default()));
+        let again = ui.prompt_positions(&rows);
+        assert!(Arc::ptr_eq(&prompts, &again), "unchanged prompt indices keep the rail data");
+        assert_eq!(ui.prompt_entries[0].response.as_ref(), "First answer, extended");
     }
 
     #[test]
@@ -3854,8 +4456,11 @@ mod tests {
         let running = project(&blocks, true, "ses", &ui);
         assert_eq!(running[0].id, trace);
         assert!(matches!(&running[0].kind, RowKind::ToolGroup {
-            title, active: true, icon: Some("trace-terminal"), ..
-        } if title.as_ref() == "Running node check.js"));
+            title, active: false, ..
+        } if title.as_ref() == "Read files"));
+        assert!(running.iter().skip(1).any(|row| !row.hidden && matches!(&row.kind,
+            RowKind::ToolGroup { title, active: true, icon: Some("trace-terminal"), .. }
+            if title.as_ref() == "Running node check.js")));
         blocks[2].output = "More output".into();
         let more = project(&blocks, true, "ses", &ui);
         assert!(running.iter().map(Row::revision).eq(more.iter().map(Row::revision)));

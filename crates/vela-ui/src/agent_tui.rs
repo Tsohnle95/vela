@@ -907,7 +907,7 @@ impl VelaApp {
         let width = terminal
             .geometry
             .get()
-            .map(|(bounds, _)| f32::from(bounds.size.width))
+            .map(|(bounds, ..)| f32::from(bounds.size.width))
             .unwrap_or(AGENT_WIDTH);
         let (font_size, row_height) = tui_metrics_for_width(width);
         let cell_width = f32::from(
@@ -1028,7 +1028,7 @@ impl VelaApp {
             .child(
                 gpui::canvas(
                     move |bounds, window, _| {
-                        geometry.set(Some((bounds, cell_width)));
+                        geometry.set(Some((bounds, cell_width, font_size, row_height)));
                         let Some(size) = vela_terminal::size::fit(
                             f32::from(bounds.size.width),
                             f32::from(bounds.size.height),

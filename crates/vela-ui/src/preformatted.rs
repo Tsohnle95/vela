@@ -497,6 +497,8 @@ impl Element for PreformattedText {
                 cx,
             );
         }
+        let paint_background = self.runs.as_ref()
+            .is_some_and(|runs| runs.iter().any(|run| run.background_color.is_some()));
         let mut origin = bounds.origin;
         for line in &layout.lines {
             if origin.y > bottom {
@@ -504,6 +506,12 @@ impl Element for PreformattedText {
             }
             let height = line.size(layout.line_height).height;
             if origin.y + height >= top {
+                // GPUI shapes decoration runs with the glyphs but paints them separately.
+                if paint_background {
+                    let _ = line.paint_background(
+                        origin, layout.line_height, TextAlign::Left, Some(bounds), window, cx,
+                    );
+                }
                 let _ = line.paint(
                     origin, layout.line_height, TextAlign::Left, Some(bounds), window, cx,
                 );

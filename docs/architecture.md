@@ -192,8 +192,8 @@ platform → state → UI.
   currently validates the reported V2 version/PID but does not independently
   require a loopback host. Credentials stay in the adapter/engine boundary.
 - No engine control HTTP server is exposed by Vela. Preview servers are
-  app-owned loopback Vite children, not an engine command API. Any future mobile
-  or background endpoint must use authenticated loopback IPC and a documented
+  app-owned loopback Vite children, not an engine command API. Any future
+  background endpoint must use authenticated loopback IPC and a documented
   lifecycle.
 - HTML/CSS validation is an explicit outbound exception: when the user invokes
   validation, document text is posted to the W3C validator endpoints in
@@ -238,7 +238,7 @@ It checks documentation links, Clippy, the workspace tests, and an app build.
 `--release` selects the release build. `--check-format` adds rustfmt
 verification for a dedicated formatting change; formatting is not enforced in
 the normal gate because the imported tree has pre-existing rustfmt drift.
-Direct GUI, VoiceOver, provider, browser, PTY, packaging, and mobile acceptance
+Direct GUI, VoiceOver, provider, browser, PTY, and packaging acceptance
 remain separate and must be reported as unverified when the required access is
 unavailable.
 

@@ -27,7 +27,6 @@ vela-browser = { workspace = true }
 gpui = { workspace = true }
 url = "2"
 base64 = "0.22"
-qrcode = { workspace = true }
 percent-encoding = "2"
 gpui_platform = { workspace = true }
 tokio = { workspace = true }
@@ -50,6 +49,7 @@ raw-window-handle = "0.6"
 chrono = "=0.4.45"
 
 [dev-dependencies]
+gpui_platform = { workspace = true, features = ["test-support"] }
 axum = "0.8"
 futures-util = "0.3"
 gpui = { workspace = true, features = ["test-support"] }

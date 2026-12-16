@@ -120,11 +120,10 @@ pub(crate) fn catalog_view(
     let empty = |message: String| {
         div()
             .w_full()
-            .px(px(20.))
-            .py(px(32.))
-            .text_center()
-            .text_size(px(12.))
-            .text_color(theme.faint)
+            .py(px(14.))
+            .border_b_1().border_color(theme.border)
+            .text_size(px(14.))
+            .text_color(theme.text)
             .whitespace_normal()
             .child(SharedString::from(message))
             .into_any_element()
@@ -132,11 +131,9 @@ pub(crate) fn catalog_view(
     if !workspace_open {
         return empty("Open a workspace to connect model providers.".into());
     }
-    let mut content = div().w_full().min_w_0().flex().flex_col().gap(px(16.))
-        .child(div().w_full().min_w_0().flex().flex_col().gap(px(3.))
-            .child(div().text_size(px(13.)).font_weight(FontWeight::BOLD).child("Bring your own provider"))
-            .child(div().text_size(px(10.5)).text_color(theme.faint).whitespace_normal()
-                .child("Keys are stored by the active agent runtime and are never displayed again.")));
+    let mut content = div().w_full().min_w_0().flex().flex_col().gap(px(12.))
+        .child(div().text_size(px(13.)).text_color(theme.dim).whitespace_normal()
+            .child("Your runtime stores keys. Saved keys stay hidden."));
     if let Some(error) = &catalog.error {
         content = content.child(
             div()
@@ -182,15 +179,7 @@ pub(crate) fn catalog_view(
         let mut card = div()
             .w_full()
             .min_w_0()
-            .p(px(14.))
-            .rounded(px(14.))
-            .border_1()
-            .border_color(if connected {
-                theme.green.opacity(0.45)
-            } else {
-                theme.border
-            })
-            .bg(theme.panel)
+            .py(px(14.)).px(px(6.)).border_b_1().border_color(theme.border)
             .flex()
             .flex_col()
             .child(
@@ -202,37 +191,13 @@ pub(crate) fn catalog_view(
                     .gap(px(10.))
                     .child(
                         div()
-                            .size(px(32.))
-                            .flex_shrink_0()
-                            .rounded(px(10.))
-                            .border_1()
-                            .border_color(theme.accent.opacity(0.3))
-                            .bg(theme.accent.opacity(0.18))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(theme.accent)
-                            .text_size(px(10.))
-                            .font_family(theme::FONT_MONO)
-                            .font_weight(FontWeight::BOLD)
-                            .child(SharedString::from(
-                                provider
-                                    .name
-                                    .chars()
-                                    .take(2)
-                                    .collect::<String>()
-                                    .to_uppercase(),
-                            )),
-                    )
-                    .child(
-                        div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(14.))
                                     .font_weight(FontWeight::BOLD)
                                     .truncate()
                                     .child(SharedString::from(provider.name.clone())),
@@ -240,7 +205,7 @@ pub(crate) fn catalog_view(
                             .child(
                                 div()
                                     .mt(px(2.))
-                                    .text_size(px(9.))
+                                    .text_size(px(12.))
                                     .font_family(theme::FONT_MONO)
                                     .text_color(theme.faint)
                                     .truncate()
@@ -255,10 +220,10 @@ pub(crate) fn catalog_view(
                             .rounded(px(999.))
                             .border_1()
                             .border_color(theme.border)
-                            .text_size(px(9.))
+                            .text_size(px(12.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(if connected { theme.green } else { theme.dim })
-                            .child(if connected { "CONNECTED" } else { "AVAILABLE" }),
+                            .child(if connected { "Connected" } else { "Available" }),
                     ),
             );
         if !provider.credentials.is_empty() {
@@ -300,7 +265,7 @@ pub(crate) fn catalog_view(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(10.5))
+                                .text_size(px(12.))
                                 .child(SharedString::from(credential.label.clone())),
                         )
                         .child(
@@ -318,7 +283,7 @@ pub(crate) fn catalog_view(
                                 .rounded(px(999.))
                                 .px(px(7.))
                                 .py(px(3.))
-                                .text_size(px(9.))
+                                .text_size(px(12.))
                                 .text_color(theme.dim)
                                 .opacity(if busy { 0.5 } else { 1. })
                                 .cursor_pointer()
@@ -398,7 +363,7 @@ pub(crate) fn catalog_view(
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(9.))
+                        .text_size(px(12.))
                         .line_height(gpui::relative(1.4))
                         .text_color(theme.faint)
                         .child(SharedString::from(note)),
@@ -457,7 +422,7 @@ pub(crate) fn catalog_view(
             card = card.child(
                 div()
                     .mt(px(8.))
-                    .text_size(px(10.5))
+                    .text_size(px(12.))
                     .text_color(theme.red)
                     .whitespace_normal()
                     .child(SharedString::from(error.clone())),
@@ -1065,7 +1030,7 @@ impl ProviderForm {
                     .id(SharedString::from(format!("external-{id}")))
                     .role(gpui::Role::Link)
                     .aria_label("Open setup instructions")
-                    .text_size(px(10.5))
+                    .text_size(px(12.))
                     .text_color(theme.accent)
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -1437,7 +1402,7 @@ fn validation_bubble(id: &str, message: String) -> AnyElement {
         .role(gpui::Role::Label)
         .aria_label(SharedString::from(message.clone()))
         .whitespace_normal()
-        .text_size(px(10.5))
+        .text_size(px(12.))
         .text_color(theme.red)
         .child(SharedString::from(message))
         .into_any_element()
@@ -1605,7 +1570,7 @@ impl Render for ProviderForm {
         {
             form = form.child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(12.))
                     .text_color(theme.red)
                     .whitespace_normal()
                     .child(SharedString::from(error.clone())),

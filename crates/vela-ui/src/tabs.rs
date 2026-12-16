@@ -1,7 +1,7 @@
 //! Shared titlebar tabs, including the source strip's responsive overflow.
 use super::*;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Target {
     Document(DocumentKey),
     Diff,
@@ -41,6 +41,8 @@ struct Tab {
 
 #[derive(Default)]
 pub(super) struct Strip {
+    crisp_scroll: gpui::ScrollHandle,
+    revealed: Option<(Target, usize)>,
     width: f32,
     anchor: Option<Bounds<gpui::Pixels>>,
     open: bool,
@@ -143,7 +145,14 @@ fn visible(width: f32, files: usize, browsers: usize) -> (usize, usize, usize) {
 impl VelaApp {
     fn close_titlebar_tab(&mut self, target: &Target, window: &mut Window, cx: &mut Context<Self>) {
         match target {
-            Target::Document(key) => self.close_document(key.clone(), 0, window, cx),
+            Target::Document(key) => {
+                let group = if self.is_crisp() && !self.editor_group_holders(key).is_empty() {
+                    self.editor_view_group(key)
+                } else {
+                    0
+                };
+                self.close_document(key.clone(), group, window, cx);
+            }
             Target::Diff => self.close_diff(window, cx),
             Target::Browser(index) => self.close_browser_tab(*index, window, cx),
         }
@@ -160,7 +169,11 @@ impl VelaApp {
         let mut items = documents
             .tabs(&workspace)
             .iter()
-            .filter(|tab| primary.as_ref() == Some(&tab.key) || !assigned.contains(&tab.key))
+            .filter(|tab| {
+                self.is_crisp()
+                    || primary.as_ref() == Some(&tab.key)
+                    || !assigned.contains(&tab.key)
+            })
             .map(|tab| {
                 let dirty = documents
                     .get(&tab.key)
@@ -174,7 +187,7 @@ impl VelaApp {
                         .next()
                         .unwrap_or(&tab.key.rel)
                         .into(),
-                    active: primary_focused
+                    active: (self.is_crisp() || primary_focused)
                         && !self.browser_open
                         && !self.changes_open
                         && self.diff.is_none()
@@ -233,9 +246,24 @@ impl VelaApp {
                 if pin {
                     self.documents.borrow_mut().pin(key);
                 }
-                // The titlebar strip is group 0's; clicking it focuses that
-                // group and makes the tab group 0's selection.
-                self.activate_editor_group(0, Some(key.clone()), window, cx);
+                // Crisp lists the whole workspace. Reveal an existing split
+                // in place, otherwise use the focused pane.
+                let group = if self.is_crisp() {
+                    let active = self.active_editor_group(&key.workspace);
+                    let holders = self.editor_group_holders(key);
+                    if holders.is_empty() && active > 0 {
+                        self.editor_group_layout_mut(&key.workspace)[active - 1] =
+                            Some(key.clone());
+                    }
+                    if holders.is_empty() || holders.contains(&active) {
+                        active
+                    } else {
+                        holders[0]
+                    }
+                } else {
+                    0
+                };
+                self.activate_editor_group(group, Some(key.clone()), window, cx);
             }
             Target::Diff => {
                 self.browser_open = false;
@@ -247,6 +275,164 @@ impl VelaApp {
         }
         cx.notify();
     }
+    pub(super) fn crisp_tab_counts(&self) -> (usize, usize) {
+        let files = self
+            .documents
+            .borrow()
+            .tabs(&self.document_workspace())
+            .len()
+            + usize::from(self.diff.is_some());
+        (files, self.browser_tabs.len())
+    }
+
+    pub(super) fn show_crisp_group(
+        &mut self,
+        pages: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if pages {
+            if self.browser_tabs.is_empty() {
+                self.new_browser_tab(window, cx);
+            } else if !self.browser_open {
+                self.flush_autosave(cx);
+                self.activate_browser_tab(self.browser_active, window, cx);
+            }
+        } else if let Some(key) = self.active_document_key() {
+            self.select_titlebar_tab(&Target::Document(key), true, window, cx);
+        } else if self.diff.is_some() {
+            self.select_titlebar_tab(&Target::Diff, false, window, cx);
+        } else {
+            self.close_browser(window, cx);
+            self.sidebar_open = true;
+            self.switch_sidebar(SidebarTab::Files, cx);
+        }
+    }
+
+    pub(super) fn render_crisp_tabs(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::default();
+        let mut bar = div()
+            .id("crisp-tabs")
+            .debug_selector(|| "crisp-tabs".into())
+            .role(Role::TabList)
+            .aria_label(if self.browser_open {
+                "Open pages"
+            } else {
+                "Open files"
+            })
+            .h(px(CRISP_TAB_HEIGHT))
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .px(px(8.))
+            .overflow_x_scroll()
+            .track_scroll(&self.tab_strip.crisp_scroll);
+        let (files, pages) = self.crisp_tab_counts();
+        let count = if self.browser_open { pages } else { files }.max(1);
+        let chip_width = ((self.crisp_editor_width - 16. - 3. * (count - 1) as f32) / count as f32)
+            .clamp(92., 205.);
+        let compact = chip_width < 120.;
+        let items = self
+            .titlebar_items()
+            .into_iter()
+            .filter(|t| matches!(t.target, Target::Browser(_)) == self.browser_open);
+        for (index, tab) in items.enumerate() {
+            let Tab {
+                target,
+                active,
+                dirty,
+                name,
+                ..
+            } = tab;
+            if active && self.tab_strip.revealed.as_ref() != Some(&(target.clone(), index)) {
+                self.tab_strip.crisp_scroll.scroll_to_item(index);
+                self.tab_strip.revealed = Some((target.clone(), index));
+            }
+            let close = target.clone();
+            let selector = format!("crisp-tab-{index}");
+            let group = SharedString::from(selector.clone());
+            let label = match &target {
+                Target::Document(key) => key.rel.clone(),
+                _ => name.clone(),
+            };
+            let mark = if self.browser_open {
+                crate::icons::glyph("globe", 14., theme.dim).into_any_element()
+            } else {
+                crate::tree_icons::tab_glyph(&name).into_any_element()
+            };
+            let drag_key = match &target {
+                Target::Document(key) => Some(key.clone()),
+                _ => None,
+            };
+            let drag_name = name.clone();
+            bar = bar.child(
+                div()
+                    .id(group.clone())
+                    .group(group.clone())
+                    .debug_selector(move || selector.clone())
+                    .role(Role::Tab)
+                    .aria_label(label.clone())
+                    .aria_selected(active)
+                    .tab_index(0)
+                    .flex_shrink_0()
+                    .h(px(28.))
+                    .max_w(px(chip_width))
+                    .pl(px(if compact { 6. } else { 9. }))
+                    .pr(px(5.))
+                    .flex()
+                    .items_center()
+                    .gap(px(if compact { 2. } else { 6. }))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .text_size(px(13.))
+                    .text_color(if active { theme.text } else { theme.dim })
+                    .when(active, |tab| tab.bg(theme.selected))
+                    .hover(|s| s.bg(theme.selected).text_color(theme.text))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.select_titlebar_tab(&target, true, window, cx);
+                    }))
+                    .when_some(drag_key, |chip, key| {
+                        chip.on_drag(DraggedEditorTab { key }, move |_, _, _, cx| {
+                            cx.new(|_| TabDragPreview { label: drag_name.clone() })
+                        })
+                    })
+                    .when(!compact, |row| row.child(mark))
+                    .child(div().min_w_0().truncate().child(name))
+                    .when(dirty, |row| {
+                        row.child(div().size(px(5.)).rounded_full().bg(theme.accent))
+                    })
+                    .child(
+                        div()
+                            .id("close")
+                            .debug_selector(move || format!("crisp-tab-close-{index}"))
+                            .role(Role::Button)
+                            .aria_label(format!("Close {label}"))
+                            .tab_index(0)
+                            .size(px(17.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .opacity(0.)
+                            .group_hover(group, |s| s.opacity(1.))
+                            .focus_visible(|s| s.opacity(1.))
+                            .hover(|s| s.bg(theme.inset))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                cx.stop_propagation();
+                                app.close_titlebar_tab(&close, window, cx);
+                            }))
+                            .child(crate::icons::inherited_glyph("close", 12.)),
+                    ),
+            );
+        }
+        bar.into_any_element()
+    }
+
     pub(super) fn render_titlebar_tabs(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::default();
         let default_shell = self.is_default_shell();
@@ -380,21 +566,22 @@ impl VelaApp {
                     }),
                 );
             if let Some(key) = drag_key {
-                chip = chip.on_drag(
-                    DraggedEditorTab { key },
-                    move |_, _, _, cx| {
-                        cx.new(|_| TabDragPreview {
-                            label: drag_name.clone(),
-                        })
-                    },
-                );
+                chip = chip.on_drag(DraggedEditorTab { key }, move |_, _, _, cx| {
+                    cx.new(|_| TabDragPreview {
+                        label: drag_name.clone(),
+                    })
+                });
             }
             chip = chip.child(if browser {
                 crate::icons::glyph("globe", 16., theme.faint).into_any_element()
             } else {
                 crate::tree_icons::tab_glyph(&name)
                     .text_color(if active {
-                        if default_shell { theme.text } else { theme.accent }
+                        if default_shell {
+                            theme.text
+                        } else {
+                            theme.accent
+                        }
                     } else {
                         theme.faint
                     })
