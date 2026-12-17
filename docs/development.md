@@ -121,6 +121,32 @@ want; nothing in it is tracked or required. If preview tooling was installed,
 `tools/preview/node_modules` becomes a broken symlink after that deletion;
 rerun `scripts/setup-preview-toolchain.sh` or remove the symlink.
 
+## Git object safety
+
+Agent checkpoint and snapshot tools can hash untracked files from the worktree
+into `.git/objects` even when nothing is committed. A generated tree left inside
+the repository can therefore become gigabytes of dangling loose objects; a later
+automatic `git maintenance` repack can then exhaust memory while delta-compressing
+large artifacts. Keep generated output outside the tree or covered by `.gitignore`
+(`/build-junk`, `/.tools`, `/trailer`, and `/trailer-revamp` are ignored), and
+never commit large build artifacts, archives, or bundles.
+
+`scripts/git-safety.sh` applies repo-local `gc.auto=0`,
+`maintenance.auto=false`, and `core.bigFileThreshold=64m`. `scripts/build-env.sh`
+invokes it so repository scripts keep those guards active in a checkout; run
+`bash scripts/git-safety.sh --check` to verify them and inspect the loose-object
+budget.
+
+If a stray snapshot leaves a large loose-object pile, do not run `git gc`,
+`git repack`, or `git maintenance` against it. Confirm the worktree is clean and
+remove only unreachable loose objects:
+
+```sh
+git status --short
+git prune --expire=now
+git count-objects -vH
+```
+
 ## Startup timing
 
 Measure the first drawn frame after a launch, including process startup:

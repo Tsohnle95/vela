@@ -20,3 +20,10 @@ VELA_MIGRATION_CACHE="${VELA_MIGRATION_CACHE:-$VELA_BUILD_JUNK/vela-migration-ca
 
 export VELA_BUILD_JUNK VELA_TARGET_DIR VELA_PREVIEW_ROOT VELA_MIGRATION_CACHE
 export CARGO_TARGET_DIR="$VELA_TARGET_DIR"
+
+# Keep local Git auto-maintenance disarmed: agent snapshots can leave giant
+# unreachable loose-object piles, and automatic repacking them can exhaust memory.
+# See docs/development.md ("Git object safety").
+if [[ -x "$vela_repo_root/scripts/git-safety.sh" ]]; then
+  bash "$vela_repo_root/scripts/git-safety.sh" --quiet || true
+fi

@@ -5,14 +5,23 @@
 //! operations remain out of scope until they can reuse Vela's recovery and
 //! confirmation policies.
 
-use std::path::Path;
-use std::process::Command;
+use std::{
+    io::Read,
+    path::Path,
+    process::{Command, Stdio},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 use serde::{Deserialize, Serialize};
 
 use crate::files::{self, FileError};
 
 pub const MAX_GIT_OUTPUT: usize = 2 * 1024 * 1024;
+const BASELINE_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
+const BASELINE_TIMEOUT: Duration = Duration::from_secs(10);
+const GIT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_GIT_STDERR: usize = 2_000;
 
 /// Baseline reads may run for paths outside a repository. They never invoke a
 /// shell or fetch missing objects, and both output and process lifetime are
@@ -29,50 +38,85 @@ pub(crate) fn is_worktree(root: &Path) -> bool {
         .is_some_and(|output| output.starts_with(b"true"))
 }
 
-fn baseline_git(root: &Path, arguments: &[&str]) -> Option<Vec<u8>> {
-    use std::{
-        io::Read,
-        process::Stdio,
-        time::{Duration, Instant},
-    };
+struct BoundedGit {
+    success: bool,
+    stdout: Option<Vec<u8>>,
+    stderr: Vec<u8>,
+    timed_out: bool,
+}
+
+fn run_git_bounded(
+    root: &Path,
+    arguments: &[&str],
+    quotepath: bool,
+    stdout_limit: usize,
+    timeout: Duration,
+) -> std::io::Result<BoundedGit> {
     let mut command = Command::new("git");
+    command.arg("-C").arg(root);
+    if quotepath {
+        command.args(["-c", "core.quotepath=false"]);
+    }
     command
-        .arg("-C")
-        .arg(root)
         .args(arguments)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command.spawn().ok()?;
-    let stdout = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    let reader = std::thread::Builder::new()
-        .name("vela-git-baseline".into())
+    let mut child = command.spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let stdout_reader = std::thread::Builder::new()
+        .name("vela-git-stdout".into())
         .spawn(move || {
             let mut bytes = Vec::new();
-            let result = stdout
-                .take(16 * 1024 * 1024 + 1)
-                .read_to_end(&mut bytes)
-                .ok()
-                .filter(|_| bytes.len() <= 16 * 1024 * 1024)
-                .map(|_| bytes);
-            let _ = tx.send(result);
+            let result = match stdout {
+                Some(pipe) => pipe
+                    .take(stdout_limit as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .ok()
+                    .filter(|_| bytes.len() <= stdout_limit)
+                    .map(|_| bytes),
+                None => None,
+            };
+            let _ = stdout_tx.send(result);
         });
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    let stderr_reader = std::thread::Builder::new()
+        .name("vela-git-stderr".into())
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(pipe) = stderr {
+                let _ = pipe
+                    .take(MAX_GIT_STDERR as u64 + 1)
+                    .read_to_end(&mut bytes);
+                if bytes.len() > MAX_GIT_STDERR {
+                    bytes.truncate(MAX_GIT_STDERR);
+                }
+            }
+            let _ = stderr_tx.send(bytes);
+        });
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
     let success = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status.success(),
-            Ok(None) if Instant::now() < deadline && reader.is_ok() => {
+            Ok(None)
+                if Instant::now() < deadline
+                    && stdout_reader.is_ok()
+                    && stderr_reader.is_ok() =>
+            {
                 std::thread::sleep(Duration::from_millis(10))
             }
             _ => {
+                timed_out = true;
                 #[cfg(unix)]
                 unsafe {
                     libc::kill(-(child.id() as i32), libc::SIGKILL);
@@ -83,8 +127,35 @@ fn baseline_git(root: &Path, arguments: &[&str]) -> Option<Vec<u8>> {
             }
         }
     };
-    let output = rx.recv_timeout(Duration::from_millis(100)).ok().flatten();
-    if success { output } else { None }
+    let stdout = stdout_rx
+        .recv_timeout(Duration::from_millis(250))
+        .ok()
+        .flatten();
+    let stderr = stderr_rx
+        .recv_timeout(Duration::from_millis(250))
+        .ok()
+        .unwrap_or_default();
+    Ok(BoundedGit {
+        success,
+        stdout,
+        stderr,
+        timed_out,
+    })
+}
+
+fn baseline_git(root: &Path, arguments: &[&str]) -> Option<Vec<u8>> {
+    let output = run_git_bounded(
+        root,
+        arguments,
+        false,
+        BASELINE_OUTPUT_LIMIT,
+        BASELINE_TIMEOUT,
+    )
+    .ok()?;
+    if output.timed_out || !output.success {
+        return None;
+    }
+    output.stdout
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -109,19 +180,26 @@ pub enum GitError {
 
 pub type Result<T> = std::result::Result<T, GitError>;
 
-fn git(root: &Path, arguments: &[&str]) -> std::result::Result<std::process::Output, GitError> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["-c", "core.quotepath=false"])
-        .args(arguments)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
+struct GitOutput {
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn git(root: &Path, arguments: &[&str]) -> std::result::Result<GitOutput, GitError> {
+    let output = run_git_bounded(root, arguments, true, MAX_GIT_OUTPUT, GIT_TIMEOUT)
         .map_err(|error| GitError::Unavailable(error.to_string()))?;
-    if output.stdout.len() > MAX_GIT_OUTPUT {
-        return Err(GitError::Invalid("git output is too large".into()));
+    if output.timed_out {
+        return Err(GitError::Command("git command timed out".into()));
     }
-    Ok(output)
+    let Some(stdout) = output.stdout else {
+        return Err(GitError::Invalid("git output is too large".into()));
+    };
+    Ok(GitOutput {
+        success: output.success,
+        stdout,
+        stderr: output.stderr,
+    })
 }
 
 pub fn status(root: &Path, rel: &str) -> Result<Vec<GitEntry>> {
@@ -132,7 +210,7 @@ pub fn status(root: &Path, rel: &str) -> Result<Vec<GitEntry>> {
         root,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
     )?;
-    if !output.status.success() {
+    if !output.success {
         return Err(GitError::Command(
             String::from_utf8_lossy(&output.stderr)
                 .chars()
@@ -209,10 +287,10 @@ pub fn diff(root: &Path, rel: &str) -> Result<String> {
         root,
         &["diff", "--no-color", "--unified=3", "HEAD", "--", rel],
     )?;
-    if !output.status.success() || output.stdout.is_empty() {
+    if !output.success || output.stdout.is_empty() {
         output = git(root, &["diff", "--no-color", "--unified=3", "--", rel])?;
     }
-    if !output.status.success() {
+    if !output.success {
         return Err(GitError::Command(
             String::from_utf8_lossy(&output.stderr)
                 .chars()
@@ -395,5 +473,14 @@ mod tests {
     fn rejects_paths_outside_the_workspace() {
         let temp = repo();
         assert!(diff(temp.path(), "../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn rejects_git_output_over_the_limit() {
+        let temp = repo();
+        let root = temp.path();
+        std::fs::write(root.join("a.txt"), "x".repeat(MAX_GIT_OUTPUT + 1024)).unwrap();
+        let error = diff(root, "a.txt").unwrap_err();
+        assert!(matches!(error, GitError::Invalid(_)));
     }
 }
