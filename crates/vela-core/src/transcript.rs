@@ -873,6 +873,14 @@ impl Transcript {
             AgentEvent::MessageUpsert { message, .. } => {
                 self.upsert_message(message.clone());
             }
+            // Inbox lifecycle events are resolved by the engine into canonical
+            // MessageUpsert rows on delivery; the reducer itself keeps no
+            // pending-input UI state.
+            AgentEvent::InboxEnqueued { .. }
+            | AgentEvent::InboxDelivered { .. }
+            | AgentEvent::InboxCancelled { .. } => {
+                changed = false;
+            }
             AgentEvent::MessageRemoved { message_id, .. } => {
                 changed = self.remove_message(message_id);
             }
@@ -2125,26 +2133,36 @@ pub fn message_from_json(raw: &Value) -> Option<Message> {
                 .filter(|agent| !agent.is_empty())
                 .map(str::to_string);
             message.model = presentation_model_id(value);
-            message.attachments = content
-                .into_iter()
-                .flatten()
-                .filter(|part| part.get("type").and_then(Value::as_str) == Some("file"))
-                .filter_map(|part| {
-                    part.get("name")
-                        .and_then(Value::as_str)
-                        .filter(|name| !name.is_empty())
-                        .map(str::to_string)
-                        .or_else(|| {
-                            part.get("path")
-                                .and_then(Value::as_str)
-                                .and_then(|path| {
-                                    std::path::Path::new(path)
-                                        .file_name()
-                                        .map(|name| name.to_string_lossy().into_owned())
-                                })
-                        })
-                })
-                .collect();
+            let top_level_files = crate::event::attachment_names_from_json(
+                value
+                    .get("files")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice),
+            );
+            message.attachments = if !top_level_files.is_empty() {
+                top_level_files
+            } else {
+                content
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| part.get("type").and_then(Value::as_str) == Some("file"))
+                    .filter_map(|part| {
+                        part.get("name")
+                            .and_then(Value::as_str)
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                part.get("path")
+                                    .and_then(Value::as_str)
+                                    .and_then(|path| {
+                                        std::path::Path::new(path)
+                                            .file_name()
+                                            .map(|name| name.to_string_lossy().into_owned())
+                                    })
+                            })
+                    })
+                    .collect()
+            };
             Some(message)
         }
         "assistant" => {
@@ -4328,6 +4346,78 @@ mod tests {
             vec!["secret-plan.md", "src/main.rs", "no-name.txt"]
         );
         assert_eq!(user.text.as_ref(), "See files");
+    }
+
+    #[test]
+    fn replay_user_top_level_files_become_attachment_names() {
+        let value = serde_json::json!({"data":[{
+            "id":"u1","type":"user","time":{"created":1},"text":"See files",
+            "files":[
+                {"name":"shot.png","mime":"image/png"},
+                {"uri":"file:///tmp/fallback.txt"},
+                {"uri":"data:image/png;base64,AAAA"}
+            ]
+        }]});
+        let mut transcript = Transcript::from_messages_json(&value);
+        let user = transcript
+            .blocks()
+            .iter()
+            .find(|block| block.kind == BlockKind::User)
+            .expect("user block");
+        assert_eq!(
+            user.attachments
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<&str>>(),
+            vec!["shot.png", "fallback.txt"]
+        );
+    }
+
+    #[test]
+    fn inbox_delivery_user_row_reconciles_optimistic_prompt_by_text() {
+        let mut transcript = Transcript::new();
+        transcript.upsert_local_user("local:1".into(), "queued prompt".into(), 1, vec![]);
+        let mut delivered = Message::text("msg_queue", Role::User, 20, "queued prompt");
+        delivered.attachments = vec!["shot.png".into()];
+        assert!(transcript.apply(&AgentEvent::MessageUpsert {
+            session_id: event_session().into(),
+            message: delivered,
+        }));
+        assert!(transcript.message("local:1").is_none());
+        let blocks = transcript.blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].message_id.as_ref(), "msg_queue");
+        assert_eq!(blocks[0].attachments[0].as_ref(), "shot.png");
+    }
+
+    #[test]
+    fn inbox_lifecycle_events_do_not_change_the_transcript_directly() {
+        let mut transcript = Transcript::new();
+        let revision = transcript.revision();
+        assert!(!transcript.apply(&AgentEvent::InboxEnqueued {
+            session_id: event_session().into(),
+            inbox_id: "msg_1".into(),
+            input: Some(crate::event::InboxInput {
+                kind: crate::event::InboxInputKind::User,
+                text: "queued".into(),
+                attachments: vec![],
+                delivery: Some("queue".into()),
+            }),
+            at: 1,
+        }));
+        assert!(!transcript.apply(&AgentEvent::InboxDelivered {
+            session_id: event_session().into(),
+            inbox_id: "msg_1".into(),
+            input: None,
+            at: 2,
+        }));
+        assert!(!transcript.apply(&AgentEvent::InboxCancelled {
+            session_id: event_session().into(),
+            inbox_id: "msg_1".into(),
+            at: 3,
+        }));
+        assert_eq!(transcript.revision(), revision);
+        assert!(transcript.messages().is_empty());
     }
 
     #[test]

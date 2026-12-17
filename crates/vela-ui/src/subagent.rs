@@ -5,8 +5,255 @@
 //! same clickable card shape as a task tool so a child session can be reopened.
 
 use vela_core::session::SessionSummary;
-use vela_core::transcript::ToolStatus;
+use vela_core::transcript::{Block, BlockKind, ToolStatus};
 use vela_opencode::client::AgentInfo;
+
+/// Walk `parent_id` links to the top-level conversation for `session`.
+/// Missing summaries and cycles stop at the last resolvable id.
+pub(crate) fn root_session_id(sessions: &[SessionSummary], session: &str) -> String {
+    let mut current = session.to_owned();
+    let mut seen = std::collections::HashSet::new();
+    while seen.insert(current.clone()) {
+        let Some(parent) = sessions
+            .iter()
+            .find(|candidate| candidate.id == current)
+            .and_then(|candidate| candidate.parent_id.clone())
+        else {
+            break;
+        };
+        if parent.is_empty() || parent == current {
+            break;
+        }
+        current = parent;
+    }
+    current
+}
+
+/// Immediate child sessions of `root`, newest first with a stable id tie-break.
+pub(crate) fn session_children(sessions: &[SessionSummary], root: &str) -> Vec<SessionSummary> {
+    let mut children = sessions
+        .iter()
+        .filter(|session| session.parent_id.as_deref() == Some(root))
+        .cloned()
+        .collect::<Vec<_>>();
+    children.sort_by(|left, right| {
+        right
+            .updated_at
+            .cmp(&left.updated_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    children
+}
+
+/// Environment section shown at the top of the subagent switcher menu.
+/// Returns the workspace basename and a home-abbreviated directory path.
+pub(crate) fn environment_label(
+    directory: &str,
+    home: Option<&str>,
+) -> (String, String) {
+    let cleaned = directory.trim_end_matches(['/', '\\']);
+    let name = if cleaned.is_empty() {
+        "Workspace".to_owned()
+    } else {
+        cleaned
+            .rsplit(['/', '\\'])
+            .find(|part| !part.is_empty())
+            .unwrap_or(cleaned)
+            .to_owned()
+    };
+    let home = home.map(|home| home.trim_end_matches(['/', '\\']));
+    let path = match home {
+        Some(home) if !home.is_empty() && cleaned == home => "~".to_owned(),
+        Some(home)
+            if !home.is_empty()
+                && cleaned
+                    .strip_prefix(home)
+                    .is_some_and(|rest| rest.starts_with('/')) =>
+        {
+            format!(
+                "~{}",
+                cleaned.strip_prefix(home).unwrap_or_default()
+            )
+        }
+        _ => cleaned.to_owned(),
+    };
+    (name, path)
+}
+
+/// Compact elapsed duration (`24s`, `1m 05s`, `1h 02m`) shared by the rows
+/// and the hover-tooltip duration.
+pub(crate) fn format_subagent_duration(duration_ms: i64) -> String {
+    let seconds = (duration_ms.max(0) / 1000) as u64;
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let secs = seconds % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes:02}m")
+    } else if minutes > 0 {
+        format!("{minutes}m {secs:02}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Compact token figure matching the tooltip badge (`92.1K`, `1.4M`).
+pub(crate) fn format_subagent_tokens(value: u64) -> String {
+    if value >= 1_000_000 {
+        let scaled = value as f64 / 1_000_000.;
+        if value >= 10_000_000 {
+            format!("{scaled:.0}M")
+        } else {
+            format!("{scaled:.1}M")
+        }
+    } else if value >= 1_000 {
+        let scaled = value as f64 / 1_000.;
+        if value >= 100_000 {
+            format!("{scaled:.0}K")
+        } else {
+            format!("{scaled:.1}K")
+        }
+    } else {
+        value.to_string()
+    }
+}
+
+/// Right-aligned metadata in a subagent row: live elapsed time while working,
+/// or relative age for a settled child.
+pub(crate) fn subagent_status_meta(running: bool, timestamp_ms: i64, now_ms: i64) -> String {
+    if timestamp_ms <= 0 {
+        return String::new();
+    }
+    let elapsed = (now_ms - timestamp_ms).max(0);
+    if running {
+        return format_subagent_duration(elapsed);
+    }
+    let seconds = (elapsed / 1000) as u64;
+    if seconds < 60 {
+        format!("{seconds}s ago")
+    } else if seconds < 3600 {
+        format!("{}m ago", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h ago", seconds / 3600)
+    } else {
+        format!("{}d ago", seconds / 86_400)
+    }
+}
+
+/// Duration recorded for a child's task tool or subagent tag in `blocks`.
+pub(crate) fn subagent_duration_ms(
+    blocks: &[Block],
+    child_id: &str,
+    now_ms: i64,
+) -> Option<i64> {
+    for block in blocks {
+        let matches = match block.kind {
+            BlockKind::Tool => {
+                block.child_session_id.as_deref() == Some(child_id)
+                    && (is_task_tool(&block.detail) || block.child_session_id.is_some())
+            }
+            BlockKind::System => parse_tag(&block.text)
+                .is_some_and(|reference| reference.id == child_id),
+            _ => false,
+        };
+        if !matches || block.created_at <= 0 {
+            continue;
+        }
+        let end = block
+            .completed_at
+            .filter(|completed| *completed > 0)
+            .unwrap_or(now_ms);
+        let duration = end.saturating_sub(block.created_at);
+        if duration > 0 {
+            return Some(duration);
+        }
+    }
+    None
+}
+
+/// Fallback duration from a child transcript's first start to its last end.
+pub(crate) fn transcript_duration_ms(blocks: &[Block]) -> Option<i64> {
+    let mut start = i64::MAX;
+    let mut end = i64::MIN;
+    for block in blocks {
+        if block.created_at <= 0 {
+            continue;
+        }
+        start = start.min(block.created_at);
+        end = end.max(
+            block
+                .completed_at
+                .filter(|completed| *completed > 0)
+                .unwrap_or(block.created_at),
+        );
+    }
+    (start < end).then_some(end - start)
+}
+
+/// Status wording in the hover tooltip (`completed · continuable`).
+pub(crate) fn subagent_status_line(running: bool, failed: bool) -> &'static str {
+    if failed {
+        "failed · continuable"
+    } else if running {
+        "working · continuable"
+    } else {
+        "completed · continuable"
+    }
+}
+
+/// Whether a specific child row in the switcher is still working.
+pub(crate) fn child_processing(
+    blocks: &[Block],
+    child_id: &str,
+    active_session: &str,
+    active_busy: bool,
+    view_busy: bool,
+    panel_busy: bool,
+) -> bool {
+    if view_busy || panel_busy {
+        return true;
+    }
+    if active_session == child_id && active_busy {
+        return true;
+    }
+    blocks.iter().any(|block| match block.kind {
+        BlockKind::Tool => {
+            block.child_session_id.as_deref() == Some(child_id)
+                && matches!(block.status, ToolStatus::Running | ToolStatus::Streaming)
+        }
+        BlockKind::System => parse_tag(&block.text).is_some_and(|reference| {
+            reference.id == child_id
+                && (reference.state.is_empty()
+                    || reference.state.eq_ignore_ascii_case("running"))
+        }),
+        _ => false,
+    })
+}
+
+/// Whether the subagent switcher should animate its perimeter spinner.
+/// Only active subagent work counts: a busy child session, a busy active child
+/// conversation, a running delegated task tool row, or a running subagent tag.
+/// A busy parent conversation by itself never animates the pill, even when it
+/// has a historical list of child sessions.
+pub(crate) fn subagent_processing(
+    blocks: &[Block],
+    active_is_child: bool,
+    active_busy: bool,
+    child_busy: bool,
+) -> bool {
+    if child_busy || (active_is_child && active_busy) {
+        return true;
+    }
+    blocks.iter().any(|block| match block.kind {
+        BlockKind::Tool => {
+            (is_task_tool(&block.detail) || block.child_session_id.is_some())
+                && matches!(block.status, ToolStatus::Running | ToolStatus::Streaming)
+        }
+        BlockKind::System => parse_tag(&block.text).is_some_and(|reference| {
+            reference.state.is_empty() || reference.state.eq_ignore_ascii_case("running")
+        }),
+        _ => false,
+    })
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SubagentRef {
@@ -714,5 +961,284 @@ mod tests {
             "<system-reminders>no</system-reminders>"
         ));
         assert!(!is_internal_reminder("ordinary text"));
+    }
+
+    #[test]
+    fn subagent_family_resolves_root_and_sorted_children() {
+        let root = SessionSummary {
+            parent_id: None,
+            ..session("root", "Root", None, 1)
+        };
+        let first = SessionSummary {
+            parent_id: Some("root".into()),
+            ..session("older", "Older", Some("build"), 10)
+        };
+        let second = SessionSummary {
+            parent_id: Some("root".into()),
+            ..session("newer", "Newer", Some("review"), 20)
+        };
+        let grandchild = SessionSummary {
+            parent_id: Some("older".into()),
+            ..session("grandchild", "Grandchild", Some("build"), 30)
+        };
+        let sessions = vec![root, first, second, grandchild];
+        assert_eq!(root_session_id(&sessions, "grandchild"), "root");
+        assert_eq!(root_session_id(&sessions, "root"), "root");
+        assert_eq!(root_session_id(&sessions, "missing"), "missing");
+        let children = session_children(&sessions, "root");
+        assert_eq!(
+            children
+                .iter()
+                .map(|child| child.id.as_str())
+                .collect::<Vec<_>>(),
+            ["newer", "older"]
+        );
+    }
+
+    #[test]
+    fn environment_label_abbreviates_home_and_keeps_basename() {
+        assert_eq!(
+            environment_label("/Users/me/code-repositories/parakeet-keyboard", Some("/Users/me")),
+            (
+                "parakeet-keyboard".to_owned(),
+                "~/code-repositories/parakeet-keyboard".to_owned()
+            )
+        );
+        assert_eq!(
+            environment_label("/Users/me/", Some("/Users/me")),
+            ("me".to_owned(), "~".to_owned())
+        );
+        assert_eq!(
+            environment_label("/workspace", Some("/Users/me")),
+            ("workspace".to_owned(), "/workspace".to_owned())
+        );
+        assert_eq!(
+            environment_label("", None),
+            ("Workspace".to_owned(), String::new())
+        );
+    }
+
+    #[test]
+    fn subagent_status_meta_formats_working_elapsed_and_settled_age() {
+        let now = 1_000_000_000_i64;
+        assert_eq!(subagent_status_meta(true, now - 22_000, now), "22s");
+        assert_eq!(subagent_status_meta(true, now - 65_000, now), "1m 05s");
+        assert_eq!(subagent_status_meta(false, now - 60_000, now), "1m ago");
+        assert_eq!(subagent_status_meta(false, now - 3_600_000, now), "1h ago");
+        assert_eq!(subagent_status_meta(false, now - 86_400_000, now), "1d ago");
+        assert_eq!(subagent_status_meta(true, 0, now), "");
+    }
+
+    #[test]
+    fn tooltip_tokens_and_durations_use_compact_labels() {
+        assert_eq!(format_subagent_tokens(999), "999");
+        assert_eq!(format_subagent_tokens(92_100), "92.1K");
+        assert_eq!(format_subagent_tokens(250_000), "250K");
+        assert_eq!(format_subagent_tokens(1_400_000), "1.4M");
+        assert_eq!(format_subagent_duration(24_000), "24s");
+        assert_eq!(format_subagent_duration(65_000), "1m 05s");
+        assert_eq!(format_subagent_duration(3_725_000), "1h 02m");
+        assert_eq!(subagent_status_line(false, false), "completed · continuable");
+        assert_eq!(subagent_status_line(true, false), "working · continuable");
+        assert_eq!(subagent_status_line(false, true), "failed · continuable");
+    }
+
+    #[test]
+    fn child_duration_reads_task_blocks_and_transcript_spans() {
+        let mut tool = Block {
+            id: "tool".into(),
+            message_id: "msg".into(),
+            part_id: "part".into(),
+            kind: BlockKind::Tool,
+            text: "".into(),
+            detail: "task".into(),
+            output: "".into(),
+            progress: "".into(),
+            interrupted: false,
+            status: ToolStatus::Success,
+            streaming: false,
+            agent: None,
+            model: None,
+            created_at: 10_000,
+            completed_at: Some(34_000),
+            child_session_id: Some("child".into()),
+            files: Vec::new(),
+            sub_calls: Vec::new(),
+            attachments: Vec::new(),
+        };
+        assert_eq!(
+            subagent_duration_ms(&[tool.clone()], "child", 100_000),
+            Some(24_000)
+        );
+        assert_eq!(subagent_duration_ms(&[tool.clone()], "other", 100_000), None);
+        tool.completed_at = None;
+        tool.status = ToolStatus::Running;
+        assert_eq!(
+            subagent_duration_ms(&[tool], "child", 30_000),
+            Some(20_000)
+        );
+        let first = Block {
+            id: "a".into(),
+            message_id: "m".into(),
+            part_id: "a".into(),
+            kind: BlockKind::User,
+            text: "hello".into(),
+            detail: "".into(),
+            output: "".into(),
+            progress: "".into(),
+            interrupted: false,
+            status: ToolStatus::None,
+            streaming: false,
+            agent: None,
+            model: None,
+            created_at: 5_000,
+            completed_at: None,
+            child_session_id: None,
+            files: Vec::new(),
+            sub_calls: Vec::new(),
+            attachments: Vec::new(),
+        };
+        let mut second = first.clone();
+        second.id = "b".into();
+        second.created_at = 12_000;
+        second.completed_at = Some(29_000);
+        assert_eq!(transcript_duration_ms(&[first, second]), Some(24_000));
+    }
+
+    #[test]
+    fn child_processing_prefers_per_child_phases_and_running_tags() {
+        let mut block = Block {
+            id: "system".into(),
+            message_id: "msg".into(),
+            part_id: "part".into(),
+            kind: BlockKind::System,
+            text: "<subagent id=\"child\" state=\"running\"></subagent>".into(),
+            detail: "".into(),
+            output: "".into(),
+            progress: "".into(),
+            interrupted: false,
+            status: ToolStatus::None,
+            streaming: false,
+            agent: None,
+            model: None,
+            created_at: 0,
+            completed_at: None,
+            child_session_id: None,
+            files: Vec::new(),
+            sub_calls: Vec::new(),
+            attachments: Vec::new(),
+        };
+        assert!(child_processing(
+            &[block.clone()],
+            "child",
+            "root",
+            false,
+            false,
+            false
+        ));
+        assert!(!child_processing(
+            &[block.clone()],
+            "other",
+            "root",
+            false,
+            false,
+            false
+        ));
+        assert!(child_processing(
+            &[],
+            "child",
+            "child",
+            true,
+            false,
+            false
+        ));
+        assert!(child_processing(
+            &[],
+            "child",
+            "root",
+            false,
+            true,
+            false
+        ));
+        assert!(child_processing(
+            &[],
+            "child",
+            "root",
+            false,
+            false,
+            true
+        ));
+        block.text = "<subagent id=\"child\" state=\"completed\"></subagent>".into();
+        assert!(!child_processing(
+            &[block],
+            "child",
+            "root",
+            false,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn subagent_processing_detects_busy_phases_and_running_dispatch() {
+        assert!(!subagent_processing(&[], false, false, false));
+        assert!(subagent_processing(&[], false, false, true));
+        assert!(
+            !subagent_processing(&[], false, true, false),
+            "a busy parent conversation with historical children is not active subagent work"
+        );
+        assert!(subagent_processing(&[], true, true, false));
+        let mut tool = Block {
+            id: "tool".into(),
+            message_id: "msg".into(),
+            part_id: "part".into(),
+            kind: BlockKind::Tool,
+            text: "{\"agent\":\"build\",\"description\":\"Work\"}".into(),
+            detail: "task".into(),
+            output: "".into(),
+            progress: "".into(),
+            interrupted: false,
+            status: ToolStatus::Running,
+            streaming: false,
+            agent: None,
+            model: None,
+            created_at: 0,
+            completed_at: None,
+            child_session_id: None,
+            files: Vec::new(),
+            sub_calls: Vec::new(),
+            attachments: Vec::new(),
+        };
+        assert!(subagent_processing(&[tool.clone()], false, false, false));
+        tool.status = ToolStatus::Success;
+        assert!(!subagent_processing(&[tool], false, false, false));
+        let running_tag = Block {
+            kind: BlockKind::System,
+            detail: "".into(),
+            text: "<subagent id=\"child\" state=\"running\"></subagent>".into(),
+            status: ToolStatus::None,
+            ..Block {
+                id: "system".into(),
+                message_id: "msg".into(),
+                part_id: "part".into(),
+                kind: BlockKind::System,
+                text: "".into(),
+                detail: "".into(),
+                output: "".into(),
+                progress: "".into(),
+                interrupted: false,
+                status: ToolStatus::None,
+                streaming: false,
+                agent: None,
+                model: None,
+                created_at: 0,
+                completed_at: None,
+                child_session_id: None,
+                files: Vec::new(),
+                sub_calls: Vec::new(),
+                attachments: Vec::new(),
+            }
+        };
+        assert!(subagent_processing(&[running_tag], false, false, false));
     }
 }

@@ -104,20 +104,35 @@ arrival order, skipping prose already settled by history and matching
 overlapping append-only text prefixes. OpenCode history and SSE have no shared
 cursor, so overlapping replacements cannot be ordered by source revision.
 On fetch failure or journal overflow the engine keeps the live transcript.
-Local sends also record their position in the pending event sequence. On
-hydration, the engine restores each still-local user row and its attachments
-at that position unless a matching new user message already arrived in
-history. This keeps the first prompt ahead of its reply when session creation
-finishes before the initial history request. A live todo update takes
-precedence over todos recovered from history.
+Immediate and steer prompts write an optimistic `local:` user row and record
+its position in the pending event sequence; queued prompts (`delivery: "queue"`)
+write no optimistic transcript row and stay only in the runtime inbox until the
+runtime delivers them. OpenCode reports delivery through
+`session.inbox.delivered` rather than `message.updated`; the engine retains the
+matching item metadata from `session.inbox.enqueued`, inbox snapshots, the
+prompt response ID, or a provisional local queued submission, then converts a
+delivered user/synthetic item into a canonical `MessageUpsert` row whose ID is
+the `inboxID` (the same ID OpenCode writes to history). Existing optimistic
+`local:` rows reconcile by text as before. Cancellation drops pending metadata
+without touching any delivered row; internal subagent `<background-result>`
+envelopes are dropped. If a delivery arrives without any retained metadata (for
+example after a reconnect gap), the engine schedules a fresh authoritative
+history read so the row is recovered instead of being silently lost. On
+hydration, the engine restores each still-local user row and its attachments at
+that position unless a matching new user message already arrived in history.
+This keeps the first prompt ahead of its reply when session creation finishes
+before the initial history request. A live todo update takes precedence over
+todos recovered from history.
 
 Temporary draft IDs are local-only views, not runtime sessions: reconnect and
 `server.connected` rehydration skip them, and session-scoped OpenCode calls
 (messages, inbox, forms, model selection) are never made with one.
 Directory-scoped catalog and location-form requests still use the draft's
-workspace. Inbox refresh errors leave cached items intact and surface in the
-active session as notifications. The file tree only displays errors from
-workspace operations.
+workspace. Adapters omit subagent `<background-result>` control envelopes from
+the inbox/queue lists they publish, so the engine never stores or refreshes
+those entries as queued messages. Inbox refresh errors leave cached items
+intact and surface in the active session as notifications. The file tree only
+displays errors from workspace operations.
 
 ## Persistence and migration
 
@@ -235,8 +250,8 @@ engine only relays bytes and lifecycle.
   finds no legitimate page, or whose Vite start fails, reports that target's
   error without starting or stopping another preview.
 - Runtime management discovers the installed CLI and exposes capabilities used
-  to gate provider, permission, steering, attachment, command, and TUI
-  controls. Fixture/double behavior is test-only.
+  to gate provider, permission, steering, runtime-inbox action, attachment,
+  command, and TUI controls. Fixture/double behavior is test-only.
 - `runtime_registry` maps the persisted `Settings.harness` selection to a
   factory. Factories own discovery, CLI service lifecycle, sync/update and
   adapter construction because those run before an adapter instance exists;
@@ -269,9 +284,42 @@ engine only relays bytes and lifecycle.
   another workspace.
 - Provider usage reads the short-lived bridge snapshot, never OAuth tokens, and
   enforces the 15-minute age cap.
+- Prompt dispatch writes an optimistic `local:` transcript row only for
+  immediate and steer delivery. A queued prompt writes no optimistic row; it
+  stays in the runtime inbox until the runtime's `session.inbox.delivered`
+  lifecycle event creates the canonical transcript row (using cached enqueue,
+  inbox-snapshot, prompt-response, or provisional local metadata, with an
+  authoritative history re-read fallback). `session.inbox.cancelled` clears the
+  pending metadata; subagent `<background-result>` deliveries never render.
+  The engine-owned inbox tracker owns ordered pending items, queue-strip
+  visibility, delivery metadata and delivered/cancelled tombstones: enqueue,
+  delivery and cancellation events immediately publish filtered
+  `EngineUpdate::Inbox` snapshots, so delivery clears the chip in the same
+  flush as the canonical row even when a following HTTP inbox refresh fails or
+  returns a stale item. Snapshots reconcile presence/order only through the
+  current refresh generation and are filtered through the tracker; synthetic,
+  control and background-result inputs retain metadata without rendering as
+  queued user prompts. A successful non-queue prompt reconciles matching
+  non-queue pending entries, while explicit Send now/Remove hides the chip
+  optimistically and restores it on a non-conflict failure. A `409 Conflict`
+  from steering/cancelling inbox work means the item already left the pending
+  queue; the engine re-reads the inbox and authoritative history instead of
+  adding a failure notice/toast. Per-session inbox refresh generations discard
+  stale list responses so they cannot re-add removed chips.
+- Normal prompt dispatch never lets a new message skip an existing runtime
+  queue: if queued inbox inputs are pending, omitted delivery becomes `queue`,
+  and an explicit steer is converted to `queue` unless the session is actually
+  active (or the call is an explicit local-recovery `Send now` retry). This
+  guards against OpenCode's omitted-delivery `steer` default and its promotion
+  of steers ahead of parked queued prompts when the UI phase is idle or stale.
 - The local queue is durable and scoped by workspace + session; unversioned
   legacy queues are quarantined and never replayed; runtime ACKs remove local
-  retries.
+  retries. A failed queued or steer submission falls back into the durable
+  local queue with its files, but when the runtime already emitted a matching
+  pending inbox input before returning a transport error the engine treats it
+  as accepted instead of duplicating it locally, and a canonical user delivery
+  removes any matching local-recovery fallback. Retired sessions skip
+  enqueueing and drop stale retries instead of re-adding them.
 - Forms own pending answers across periodic refreshes; session and
   location-global forms reply with the correct session/directory identity.
 - Permissions are per session. Answering a prompt activates the owning panel;
@@ -318,7 +366,7 @@ terminal coalescing.
 
 | Change | Trace |
 |---|---|
-| Prompt/queue | UI composer/inbox → engine command → OpenCode client → SSE → core projection → `EngineUpdate` → transcript |
+| Prompt/queue | UI composer/inbox → engine command → OpenCode client → SSE → core projection | Queued: lifecycle event updates the event-sourced inbox tracker and publishes immediate `EngineUpdate::Inbox`; delivery materializes canonical `MessageUpsert` and clears the chip in the same flush; HTTP inbox lists are filtered reconciliation reads only |
 | File save/conflict | editor view → `Documents` → engine file command → recovery/observation → `FileSaved`/conflict → editor |
 | Settings | UI settings → engine command → normalized snapshot → coalesced engine-owned writer (250 ms quiet window, 2 s max, one writer, flushed on shutdown) → `SettingsApplied` |
 | Provider connect/OAuth | UI form → engine lease → OpenCode client → update → provider UI |

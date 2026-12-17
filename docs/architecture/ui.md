@@ -64,6 +64,9 @@ The normal transcript, streaming, selection and composer paths remain shared.
 The plus control opens the attachment chooser directly. The model menu
 consumes wheel events at the card boundary, including at the ends of the list. Model text yields to the effort and send controls. Crisp opens
 the model or effort list directly and returns focus to the invoking button.
+Opening a model list re-requests the runtime catalog even when models are
+cached (throttled to one picker-triggered request per ten seconds), while
+session changes and provider connect/remove still load immediately.
 Settings search filters navigation labels and keywords locally.
 
 All three interfaces use Vela Sans for UI and agent prose, with 14px chat
@@ -82,11 +85,11 @@ Set `VELA_CRISP_VIEW` to `empty`, `files`, `split`, `pages`, `terminal`, `picker
 |---|---|---|
 | Shell/theme | `theme.rs`, `surface.rs`, `icons.rs`, `typography.rs`, `pixel_art.rs` | tokens, rounded/clipped surfaces, original vector glyphs, shell chrome |
 | Panels | `panel_layout.rs`, `panels.rs` | 1–8 panel grid geometry, activation, per-panel composer/scroll snapshots |
-| Sidebar | `session_sidebar.rs` | pinned/recent sessions, project history, filtering, context menus |
+| Sidebar | `session_sidebar.rs` | pinned/recent sessions, project history, filtering, context menus; hides subagent children, places the busy ring spinner in the Crisp left gutter, fades clipped titles, and keeps row actions in the right-click menu |
 | Settings | `settings.rs`, `model_settings.rs`, `preview_settings.rs` | shared Settings layout, appearance/model/preview sections |
 | Window/lifecycle | `window_state.rs`, `close.rs`, `workspace_close.rs`, `platform_quit.rs` | window-size measurement/restore request, dirty-close/quit coordination |
 | Platform | `platform_menu.rs`, `platform_prompt.rs`, `platform_quit.rs` | AppKit menus, file/folder panels, native termination |
-| Feedback | `toasts.rs`, `shimmer.rs`, `focus.rs`, `scroll.rs` | transient feedback, running shimmer, focus outlines, auto-scroll |
+| Feedback | `toasts.rs`, `shimmer.rs`, `focus.rs`, `scroll.rs` | transient feedback, running shimmer, focus outlines, auto-scroll; routine workspace/file opens and queued sends stay silent, and notices never echo raw filesystem paths |
 | Input | `input.rs`, `multiple_selection.rs` | native text input/IME ranges, clipboard, undo, multi-select, bounded multiline scrolling |
 
 Default, Aurora and Crisp share state and commands. Retired shell preferences
@@ -117,10 +120,77 @@ while the tangent is active. Only trim side rows after confirmed cleanup.
 | Tools | `tool_view.rs` | summaries, expandable input/output, shell/patch bodies, files, nested calls, copy, status |
 | Markdown | `markdown_view.rs`, `inline_flow.rs`, `markdown_images.rs`, `math.rs`, `math_layout.rs` | native block/inline layout, tables, code, links, images, structured display math, accessible text |
 | Composer | `composer.rs`, `attachments.rs`, `model_picker.rs`, `slash_args.rs` | prompt input, model/strength pickers, attachments, `@` refs, slash commands |
-| Queue | `inbox.rs` | runtime inbox + durable local queue, steer/cancel/edit/retry/reorder |
+| Queue | `inbox.rs` | runtime inbox + durable local queue; single card or collapsible multi-message card, inline row editing, capability-gated steer/remove, local recovery retry, and Cmd/Ctrl+Enter steer-all |
 | Forms | `forms.rs` | pending form dock; answers survive periodic refresh |
 | Providers | `providers.rs`, `provider_oauth.rs`, `provider_usage.rs`, `provider_validation.rs` | credential forms, OAuth state, usage cards, field validation |
-| Subagents | `subagent.rs` | child-session presentation and navigation |
+| Subagents | `subagent.rs` | child-session presentation, header switcher pill/menu, and active-work perimeter spinner |
+
+The Default/Crisp and Aurora composers both mount the `inbox.rs` queue strip
+above the composer card when runtime-inbox or local-recovery items exist.
+A single queued item renders as one rounded card with the speech-bubble glyph,
+preview, edit, trash and send-now controls. Multiple items collapse to an
+`N queued messages` header with the chevron pointing up; expanding shows the
+chevron down and hairline-separated rows with the same controls. Inline edit
+replaces only that row with an accent-bordered multiline input plus confirm and
+cancel controls; confirm cancels/removes the old entry and re-queues the text
+(restoring local-recovery files), while cancel leaves the queue untouched.
+While queued items exist the composer placeholder reads
+`Cmd/Ctrl+Enter steers all queued messages` and that shortcut steers runtime
+entries and retries local-recovery entries (applying an active edit as steer).
+Queued prompts add no optimistic transcript row and stay in this strip until
+the runtime's `session.inbox.delivered` lifecycle event creates the canonical
+user row and clears the chip in the same engine flush; the engine's
+event-sourced tracker publishes only user queue entries immediately, so a failed
+or stale HTTP inbox refresh cannot leave or re-add a delivered chip, and
+synthetic/control entries never appear in the strip. Only immediate and steer
+prompts add optimistic `local:` rows. Clicking Send now removes the runtime chip
+optimistically and the engine hides its pending tracker entry while retaining
+delivery metadata, so a follow-up refresh cannot re-add it; a failed steer
+restores the chip and a stale HTTP 409 (the item was already delivered or
+cancelled) refreshes the inbox and rehydrates history without a failure toast or
+transcript notice. A successful non-queue prompt reconciles matching non-queue
+pending entries; a canonical user delivery removes a matching durable
+local-recovery duplicate, and an observed matching pending enqueue turns a
+transport error into acceptance instead of local duplication. When queued
+messages already exist, a new composer send joins the queue even if the
+transcript phase momentarily appears idle; explicit Steer keeps steering only
+during a live turn, and local-recovery Send now retries retain their requested
+delivery.
+
+Subagent child sessions (`SessionSummary.parent_id.is_some()`) never appear in
+the workspace sidebar lists, project history, or session pickers. The pill's
+perimeter spinner runs only for active subagent work — a busy child session,
+a running delegated task row, or a running subagent tag — never merely because
+the parent turn is busy; the `N` count remains visible regardless. The active
+conversation's header shows a compact theme-aware `Subagents N` robot pill
+(Default, Aurora and Crisp; left of the horizontal options menu). In Crisp it
+uses the quiet hairline treatment — a ~2% text-tinted fill, 8% hairline border,
+6px radius, muted label and faint icon/count ink — and stays 20px tall so it
+reads level with the neighboring header glyph buttons; it is roughly 30%
+narrower than the original 28px chip while keeping the full label and count.
+Hover brightens the fill, hairline and ink. Clicking it opens a
+rounded popover with an `Environment` section (folder glyph, workspace name and
+home-abbreviated path; clicking switches to the parent/root session), a divider,
+and a `Subagents` heading with a count badge. Each child row shows a working
+spinner or green completed check, its truncated title, elapsed time while
+working or relative age when settled, and a right chevron. Hovering a child
+row shows a detail tooltip to the left of the menu with the full title, status
+line (`completed · continuable` or `working · continuable`), relative age,
+`Name: <agent>`, recorded token total (`92.1K tok` when usage exists) and task
+duration (`24s`). Clicking a child row opens that subagent conversation
+alongside the parent; while a subagent conversation is active the workspace
+header shows a breadcrumb bar with the main session as a rounded pill on the
+left (click to swap back to the main conversation), a `/` separator, the bold
+active subagent title, and a stacked-chevron selector button that opens the
+subagent switcher menu. Clicking the Environment row also activates the
+parent/root conversation. A short accent segment
+travels clockwise around the pill border while active child/subagent work is
+running. Sidebar rows processing a prompt show a smooth rotating gray ring in
+the left gutter (Crisp keeps the title inset so busy and idle titles align).
+Long sidebar titles clip with a right-edge alpha fade instead of an ellipsis.
+Rows no longer render inline triple-dot or archive buttons; the pin is a filled
+gray pushpin (always visible for pinned rows, hover for the rest), and
+pin/copy/archive/close/delete remain in the right-click context menu.
 
 Rendering invariants:
 
@@ -189,9 +259,13 @@ Rendering invariants:
   Copy feedback belongs to a single panel instance and answer.
   The right-aligned prompt bubble uses the current theme’s accent as a tint.
   Its action button sits outside the text and appears on hover or focus.
-  Optimistic queue rows cannot start the anchor. Removing or editing a queued prompt disarms pending matches
-  for that text in its session, including ambiguous identical queued entries.
-  Matching is best effort without a runtime request identifier.
+  Only immediate and steer prompts insert optimistic `local:` rows; queued
+  prompts stay out of the transcript until canonical delivery. Optimistic
+  `local:` rows cannot start the anchor: only a newly observed canonical user
+  message with the submitted text can. Removing or editing a queued prompt
+  disarms pending matches for that text in its session, including ambiguous
+  identical queued entries. Matching is best effort without a runtime request
+  identifier.
 - Streaming Markdown fences stay plain until settled. Newly appended prose
   fades in over 133 ms on the native frame clock. A short span brightens
   together. Large bursts stagger up to four groups over at most 120 ms.
@@ -287,7 +361,11 @@ off the render thread.
 
 Runtime capabilities gate controls that the connected runtime does not
 advertise (for example steering, commands, attachments, agents, or TUI).
-Unsupported controls must be disabled or absent, not silently fail.
+Runtime-inbox card actions use separate capability flags: `Send now` requires
+`inbox_steer`, while runtime Edit and Remove require `inbox_cancel`; local
+recovery rows stay available regardless. OpenCode advertises both flags while
+DSH advertises neither, independent of the hidden `steering` follow-up
+preference. Unsupported controls must be disabled or absent, not silently fail.
 
 ## Input, focus, and accessibility
 
@@ -308,7 +386,7 @@ Unsupported controls must be disabled or absent, not silently fail.
 
 | UI action | Engine/adapter path | State returned |
 |---|---|---|
-| Send/queue prompt | engine command → OpenCode client → SSE → core projection | `Session` update + transcript snapshot |
+| Send/queue prompt | engine command → OpenCode client → SSE → core projection | Queued: inbox lifecycle event → event-sourced tracker publishes immediate `Inbox`; canonical delivery clears the chip and adds `MessageUpsert` in the same flush; HTTP list refresh is filtered reconciliation only |
 | Open/reopen session | engine open/promote warm → paged history | `Sessions`/`Session` |
 | Edit/save file | `Documents` → engine file command → recovery/watcher | `FileSaved`/conflict/directory update |
 | Apply settings | engine apply → normalize + atomic save | `SettingsApplied` |

@@ -3,6 +3,8 @@ use super::*;
 
 /// Source's `Composer` placeholder, shared by focused and tiled composers.
 pub(crate) const COMPOSER_PLACEHOLDER: &str = "Do anything";
+/// Composer hint shown while queued messages exist.
+pub(crate) const QUEUE_STEER_HINT: &str = "Cmd/Ctrl+Enter steers all queued messages";
 
 /// The composer's 16px prompt sits on a 20px (1.25) line box. The input element
 /// must adopt the same metric: it reserves one line box per measured placeholder
@@ -570,6 +572,15 @@ impl VelaApp {
         ))
     }
 
+    pub(super) fn has_local_queue(&self) -> bool {
+        self.active_id.as_ref().is_some_and(|session| {
+            !self
+                .engine
+                .local_queue(&self.workspace_directory(), session)
+                .is_empty()
+        })
+    }
+
     pub(super) fn render_composer(
         &mut self,
         window: &mut Window,
@@ -580,25 +591,27 @@ impl VelaApp {
         let input_limit = if crisp {
             (f32::from(window.viewport_size().height) * 0.25).clamp(60., 180.)
         } else { 120. };
-        let has_local_queue = self.active_id.as_ref().is_some_and(|session| {
-            !self
-                .engine
-                .local_queue(&self.workspace_directory(), session)
-                .is_empty()
-        });
+        let has_local_queue = self.has_local_queue();
+        let has_queue = self.active_id.is_some() && (!self.inbox.is_empty() || has_local_queue);
         let model_label = self.model_display_label();
         let can_send = self.can_send();
         let busy = self.phase.is_active();
         let can_stop = busy;
         // Source's `Composer` has one placeholder for every panel state: the
         // draft, a live session, Agent Mode tiles and TUI mode all share it.
+        // While queued messages exist the placeholder advertises the steer-all
+        // shortcut instead.
         // The wrapper below declares the 20px line box, so the input measures,
         // paints and wraps its placeholder with that same metric. Without this
         // the placeholder's div layout used 20px rows while the input surface
         // reserved 17px rows, and `overflow_hidden` cut the second row in half
         // in a 325px panel.
         self.composer_input.update(cx, |input, _| {
-            input.set_placeholder(COMPOSER_PLACEHOLDER);
+            input.set_placeholder(if has_queue {
+                QUEUE_STEER_HINT
+            } else {
+                COMPOSER_PLACEHOLDER
+            });
             input.use_line_height(px(COMPOSER_LINE_HEIGHT));
             input.use_multiline_limit(input_limit);
             input.use_debug_id(COMPOSER_INPUT_DEBUG_ID);
@@ -664,6 +677,7 @@ impl VelaApp {
             .when_some(reference_menu, |root, menu| root.child(menu))
             .when_some(slash_menu, |root, menu| root.child(menu))
             .when_some(slash_argument_menu, |root, menu| root.child(menu))
+            .when(has_queue, |root| root.child(self.render_inbox(cx)))
             .child(
                 div()
                     .relative()
@@ -888,10 +902,6 @@ impl VelaApp {
                             .when(self.attachment_drag_over && cx.has_active_drag(), |card| {
                                 card.child(self.attachment_drop_hint())
                             }),
-                    )
-                    .when(
-                        self.active_id.is_some() && (!self.inbox.is_empty() || has_local_queue),
-                        |root| root.child(self.render_inbox(cx)),
                     ),
             )
             .into_any_element()
@@ -912,8 +922,14 @@ impl VelaApp {
         let can_stop = busy;
         let model_label = self.model_display_label();
         let effort_label = self.effort_display_label();
+        let has_local_queue = self.has_local_queue();
+        let has_queue = self.active_id.is_some() && (!self.inbox.is_empty() || has_local_queue);
         self.composer_input.update(cx, |input, _| {
-            input.set_placeholder("Type / for commands");
+            input.set_placeholder(if has_queue {
+                QUEUE_STEER_HINT
+            } else {
+                "Type / for commands"
+            });
             input.use_line_height(px(18.));
             input.use_multiline_limit(120.);
             input.use_debug_id(COMPOSER_INPUT_DEBUG_ID);
@@ -1116,6 +1132,9 @@ impl VelaApp {
                     .mb(px(4.))
                     .child(self.render_attachments(cx)),
             );
+        }
+        if has_queue {
+            column = column.child(div().pb(px(6.)).child(self.render_inbox(cx)));
         }
         column
             .child(card)

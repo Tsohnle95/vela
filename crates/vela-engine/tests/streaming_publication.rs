@@ -341,3 +341,561 @@ async fn reasoning_sections_and_corrected_answer_follow_the_same_clock_on_replay
     let mut replay = vela_engine::stream_journal::replay_file(&fixture.journal_path(session), session).unwrap();
     check(replay.blocks());
 }
+
+#[tokio::test]
+async fn inbox_enqueue_then_delivery_creates_one_canonical_row_without_message_updated() {
+    let fixture = Fixture::start().await;
+    let session = "ses_stream";
+    let view = fixture.engine.view(session).unwrap();
+    let before = fixture.inbox_requests();
+    fixture.send_identified(
+        "inbox-enqueue",
+        "session.inbox.enqueued",
+        json!({
+            "sessionID": session,
+            "inboxID": "msg_queued",
+            "delivery": "queue",
+            "item": {
+                "id": "msg_queued",
+                "sessionID": session,
+                "time": {"created": 1},
+                "type": "user",
+                "delivery": "queue",
+                "payload": {
+                    "text": "queued follow-up",
+                    "files": [{"name": "shot.png", "mime": "image/png"}]
+                }
+            }
+        }),
+    );
+    wait_for(|| fixture.inbox_requests() > before).await;
+    assert!(
+        !view
+            .presentation()
+            .blocks
+            .iter()
+            .any(|block| block.text.as_ref() == "queued follow-up"),
+        "enqueue alone must not create a visible chat row"
+    );
+
+    let before = fixture.inbox_requests();
+    fixture.deliver_inbox(session, "msg_queued", "queued follow-up", 5_000);
+    wait_for(|| {
+        view.presentation().blocks.iter().any(|block| {
+            block.kind == BlockKind::User
+                && block.message_id.as_ref() == "msg_queued"
+                && block.text.as_ref() == "queued follow-up"
+        })
+    })
+    .await;
+    wait_for(|| fixture.inbox_requests() > before).await;
+    let delivered = view
+        .presentation()
+        .blocks
+        .iter()
+        .filter(|block| block.kind == BlockKind::User && block.text.as_ref() == "queued follow-up")
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(delivered.len(), 1, "delivery must create exactly one user row");
+    assert_eq!(delivered[0].message_id.as_ref(), "msg_queued");
+    assert_eq!(
+        delivered[0]
+            .attachments
+            .iter()
+            .map(AsRef::as_ref)
+            .collect::<Vec<_>>(),
+        ["shot.png"]
+    );
+    assert!(
+        delivered[0].message_id.as_ref().starts_with("msg_"),
+        "queued delivery must not leave an optimistic local row"
+    );
+
+    // A later authoritative history read carries the same message ID; it
+    // must reconcile rather than duplicate or lose the row.
+    let before_requests = fixture.message_requests();
+    let before_revision = view.transcript_revision();
+    fixture.send("server.connected", json!({}));
+    wait_for(|| {
+        fixture.message_requests() > before_requests
+            && view.transcript_revision() > before_revision
+    })
+    .await;
+    assert_eq!(
+        view.presentation()
+            .blocks
+            .iter()
+            .filter(|block| block.kind == BlockKind::User && block.message_id.as_ref() == "msg_queued")
+            .count(),
+        1,
+        "history hydration must reconcile the delivered row by ID"
+    );
+
+    // Subagent completion envelopes travel through the same inbox channel but
+    // never become visible rows.
+    fixture.send(
+        "session.inbox.enqueued",
+        json!({
+            "sessionID": session,
+            "inboxID": "msg_background",
+            "delivery": "queue",
+            "item": {
+                "id": "msg_background",
+                "type": "user",
+                "payload": {
+                    "text": "<background-result kind=\"subagent\" sessionID=\"ses_child\">done</background-result>"
+                }
+            }
+        }),
+    );
+    fixture.send(
+        "session.inbox.delivered",
+        json!({"sessionID": session, "inboxID": "msg_background"}),
+    );
+    fixture.finish_text(session, "After queued delivery");
+    wait_for(|| {
+        view.presentation()
+            .blocks
+            .iter()
+            .any(|block| block.text.as_ref() == "After queued delivery")
+    })
+    .await;
+    assert!(
+        !view
+            .presentation()
+            .blocks
+            .iter()
+            .any(|block| block.message_id.as_ref() == "msg_background"
+                || block.text.contains("<background-result")),
+        "subagent background results must not be materialized"
+    );
+
+    fixture.engine.shutdown_and_wait().await;
+    let mut replay = vela_engine::stream_journal::replay_file(
+        &fixture.journal_path(session),
+        session,
+    )
+    .unwrap();
+    let replayed = replay
+        .blocks()
+        .iter()
+        .filter(|block| block.kind == BlockKind::User && block.message_id.as_ref() == "msg_queued")
+        .count();
+    assert_eq!(replayed, 1, "delivered queued row must replay from the journal");
+}
+
+#[tokio::test]
+async fn queued_prompt_survives_missing_enqueue_event_and_snapshot_metadata() {
+    let fixture = Fixture::start().await;
+    let session = "ses_stream";
+    let view = fixture.engine.view(session).unwrap();
+    let mut updates = fixture.engine.subscribe();
+    let before = fixture.inbox_requests();
+    fixture.engine.queue_prompt(session, "queued through Vela");
+    wait_for(|| fixture.prompts.lock().unwrap().len() == 1).await;
+    let mut queued_id = None;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineUpdate::Inbox { items, .. }) = updates.recv().await
+                && let Some(item) = items
+                    .into_iter()
+                    .find(|item| item.text == "queued through Vela")
+            {
+                queued_id = Some(item.id);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("inbox snapshot publishes the queued item");
+    let queued_id = queued_id.unwrap();
+    assert!(fixture.inbox_requests() > before);
+    assert!(
+        !view
+            .presentation()
+            .blocks
+            .iter()
+            .any(|block| block.text.as_ref() == "queued through Vela"),
+        "queued submission must not write an optimistic row"
+    );
+    fixture.deliver_inbox(session, &queued_id, "queued through Vela", 6_000);
+    wait_for(|| {
+        view.presentation().blocks.iter().any(|block| {
+            block.kind == BlockKind::User
+                && block.message_id.as_ref() == queued_id
+                && block.text.as_ref() == "queued through Vela"
+        })
+    })
+    .await;
+    assert!(
+        view.presentation().blocks.iter().all(|block| {
+            block.text.as_ref() != "queued through Vela" || !block.message_id.starts_with("local:")
+        })
+    );
+    fixture.engine.shutdown_and_wait().await;
+}
+
+async fn wait_for_inbox_update(
+    updates: &mut broadcast::Receiver<EngineUpdate>,
+    session: &str,
+    predicate: impl Fn(&[vela_core::runtime::InboxItem]) -> bool,
+) -> Vec<vela_core::runtime::InboxItem> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match updates.recv().await {
+                Ok(EngineUpdate::Inbox {
+                    session_id,
+                    items,
+                    error: None,
+                }) if session_id == session && predicate(&items) => return items,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => panic!("engine updates closed"),
+            }
+        }
+    })
+    .await
+    .expect("inbox update did not arrive")
+}
+
+#[tokio::test]
+async fn delivered_item_cannot_resurrect_from_a_stale_inbox_snapshot() {
+    let fixture = Fixture::start().await;
+    let session = "ses_stream";
+    let view = fixture.engine.view(session).unwrap();
+    let mut updates = fixture.engine.subscribe();
+    fixture.enqueue_inbox(session, "msg_once", "delivered once", "queue");
+    wait_for_inbox_update(&mut updates, session, |items| {
+        items.iter().any(|item| item.id == "msg_once")
+    })
+    .await;
+
+    fixture.deliver_inbox(session, "msg_once", "delivered once", 9_000);
+    wait_for(|| {
+        view.presentation().blocks.iter().any(|block| {
+            block.kind == BlockKind::User
+                && block.message_id.as_ref() == "msg_once"
+                && block.text.as_ref() == "delivered once"
+        })
+    })
+    .await;
+    wait_for_inbox_update(&mut updates, session, |items| {
+        !items.iter().any(|item| item.id == "msg_once")
+    })
+    .await;
+
+    // A stale list response still containing the delivered inbox ID must be
+    // filtered by the terminal tombstone rather than re-adding the chip.
+    fixture.put_inbox_item(
+        session,
+        json!({
+            "id": "msg_once",
+            "sessionID": session,
+            "time": {"created": 1},
+            "type": "user",
+            "delivery": "queue",
+            "payload": {"text": "delivered once"},
+        }),
+    );
+    while updates.try_recv().is_ok() {}
+    let before = fixture.inbox_requests();
+    fixture.engine.refresh_inbox(session);
+    wait_for(|| fixture.inbox_requests() > before).await;
+    let items = wait_for_inbox_update(&mut updates, session, |_| true).await;
+    assert!(
+        items.is_empty(),
+        "stale inbox snapshot resurrected a delivered chip: {items:?}"
+    );
+    assert!(
+        view.presentation()
+            .blocks
+            .iter()
+            .filter(|block| block.kind == BlockKind::User && block.message_id.as_ref() == "msg_once")
+            .count()
+            == 1,
+        "stale snapshot handling must not duplicate the canonical row"
+    );
+    fixture.engine.shutdown_and_wait().await;
+}
+
+#[tokio::test]
+async fn delivery_clears_the_queue_even_when_the_followup_inbox_refresh_fails() {
+    let fixture = Fixture::start().await;
+    let session = "ses_stream";
+    let view = fixture.engine.view(session).unwrap();
+    let mut updates = fixture.engine.subscribe();
+    fixture.enqueue_inbox(session, "msg_fail_refresh", "still delivered", "queue");
+    wait_for_inbox_update(&mut updates, session, |items| {
+        items.iter().any(|item| item.id == "msg_fail_refresh")
+    })
+    .await;
+
+    fixture.fail_inbox(true);
+    fixture.deliver_inbox(session, "msg_fail_refresh", "still delivered", 9_100);
+    wait_for(|| {
+        view.presentation().blocks.iter().any(|block| {
+            block.kind == BlockKind::User && block.message_id.as_ref() == "msg_fail_refresh"
+        })
+    })
+    .await;
+    let items = wait_for_inbox_update(&mut updates, session, |items| {
+        !items.iter().any(|item| item.id == "msg_fail_refresh")
+    })
+    .await;
+    assert!(items.is_empty());
+    fixture.engine.shutdown_and_wait().await;
+}
+
+#[tokio::test]
+async fn wrapped_inbox_lifecycle_events_drive_queue_updates_and_refreshes() {
+    let fixture = Fixture::start().await;
+    let session = "ses_stream";
+    let view = fixture.engine.view(session).unwrap();
+    let mut updates = fixture.engine.subscribe();
+    fixture.send_raw(json!({
+        "payload": {
+            "type": "session.inbox.enqueued.1",
+            "data": {
+                "sessionID": session,
+                "inboxID": "msg_wrapped",
+                "delivery": "queue",
+                "item": {
+                    "id": "msg_wrapped",
+                    "type": "user",
+                    "payload": {"text": "wrapped event"}
+                }
+            }
+        }
+    }));
+    wait_for_inbox_update(&mut updates, session, |items| {
+        items.iter().any(|item| item.id == "msg_wrapped")
+    })
+    .await;
+
+    let before = fixture.inbox_requests();
+    fixture.send_raw(json!({
+        "event": "session.inbox.delivered.2",
+        "properties": {"sessionID": session, "inboxID": "msg_wrapped"}
+    }));
+    wait_for(|| {
+        view.presentation().blocks.iter().any(|block| {
+            block.kind == BlockKind::User
+                && block.message_id.as_ref() == "msg_wrapped"
+                && block.text.as_ref() == "wrapped event"
+        })
+    })
+    .await;
+    wait_for(|| fixture.inbox_requests() > before).await;
+    let items = wait_for_inbox_update(&mut updates, session, |items| {
+        !items.iter().any(|item| item.id == "msg_wrapped")
+    })
+    .await;
+    assert!(items.is_empty());
+    fixture.engine.shutdown_and_wait().await;
+}
+
+#[tokio::test]
+async fn canonical_delivery_reconciles_a_local_recovery_duplicate() {
+    let fixture = Fixture::start_with_workspace().await;
+    let session = "ses_stream";
+    let directory = fixture
+        .engine
+        .view(session)
+        .unwrap()
+        .summary()
+        .directory
+        .clone();
+    let view = fixture.engine.view(session).unwrap();
+    // This text is rejected by the fixture prompt endpoint, creating durable
+    // local recovery for an ambiguous failure.
+    fixture
+        .engine
+        .prompt_with_behavior(
+            session,
+            "recover queued prompt",
+            Vec::new(),
+            Some(vela_engine::message_queue::FollowUpBehavior::Queue),
+        );
+    wait_for(|| !fixture.engine.local_queue(&directory, session).is_empty()).await;
+    assert_eq!(
+        fixture.engine.local_queue(&directory, session)[0].text,
+        "recover queued prompt"
+    );
+
+    // The runtime later confirms that exact prompt was accepted and delivered:
+    // canonical truth supersedes the local fallback duplicate.
+    fixture.enqueue_inbox(session, "msg_recovered", "recover queued prompt", "queue");
+    fixture.deliver_inbox(session, "msg_recovered", "recover queued prompt", 9_200);
+    wait_for(|| {
+        view.presentation().blocks.iter().any(|block| {
+            block.kind == BlockKind::User && block.message_id.as_ref() == "msg_recovered"
+        })
+    })
+    .await;
+    wait_for(|| fixture.engine.local_queue(&directory, session).is_empty()).await;
+    fixture.engine.shutdown_and_wait().await;
+}
+
+#[tokio::test]
+async fn prompt_error_reuses_observed_pending_inbox_instead_of_local_duplicate() {
+    let fixture = Fixture::start_with_workspace().await;
+    let session = "ses_stream";
+    let directory = fixture
+        .engine
+        .view(session)
+        .unwrap()
+        .summary()
+        .directory
+        .clone();
+    let mut updates = fixture.engine.subscribe();
+    // The fixture rejects this queued prompt with 503, but its enqueue event is
+    // observed first just like a transport failure after server admission.
+    fixture.enqueue_inbox(session, "msg_accepted", "recover queued prompt", "queue");
+    wait_for_inbox_update(&mut updates, session, |items| {
+        items.iter().any(|item| item.id == "msg_accepted")
+    })
+    .await;
+    fixture
+        .engine
+        .prompt_with_behavior(
+            session,
+            "recover queued prompt",
+            Vec::new(),
+            Some(vela_engine::message_queue::FollowUpBehavior::Queue),
+        );
+    wait_for(|| fixture.prompts.lock().unwrap().len() == 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(
+        fixture.engine.local_queue(&directory, session).is_empty(),
+        "observed pending inbox input must not also become local recovery"
+    );
+    assert!(
+        fixture
+            .engine
+            .view(session)
+            .unwrap()
+            .presentation()
+            .blocks
+            .iter()
+            .all(|block| !block.text.contains("Prompt failed")),
+        "an accepted prompt must not emit a false failure notice"
+    );
+    fixture.engine.shutdown_and_wait().await;
+}
+
+#[tokio::test]
+async fn unresolved_delivery_rehydrates_authoritative_history() {
+    let fixture = Fixture::start().await;
+    let session = "ses_stream";
+    let view = fixture.engine.view(session).unwrap();
+    fixture.deliver_inbox(session, "msg_history_only", "delivered before connect", 7_000);
+    wait_for(|| {
+        view.presentation().blocks.iter().any(|block| {
+            block.kind == BlockKind::User
+                && block.message_id.as_ref() == "msg_history_only"
+                && block.text.as_ref() == "delivered before connect"
+        })
+    })
+    .await;
+    fixture.engine.shutdown_and_wait().await;
+}
+
+#[tokio::test]
+async fn idle_or_stale_prompt_joins_existing_queue_instead_of_steering_ahead() {
+    let fixture = Fixture::start().await;
+    let session = "ses_stream";
+    let view = fixture.engine.view(session).unwrap();
+    let before = fixture.inbox_requests();
+    fixture.enqueue_inbox(session, "msg_old", "older queued prompt", "queue");
+    wait_for(|| fixture.inbox_requests() > before).await;
+
+    let mut updates = fixture.engine.subscribe();
+    fixture.engine.prompt(session, "new prompt after queue");
+    wait_for(|| fixture.prompts.lock().unwrap().len() == 1).await;
+    assert_eq!(
+        fixture.prompts.lock().unwrap()[0]["delivery"], "queue",
+        "a normal send must join an existing queue instead of steering ahead"
+    );
+    let mut new_id = None;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineUpdate::Inbox { items, .. }) = updates.recv().await
+                && let Some(item) = items
+                    .into_iter()
+                    .find(|item| item.text == "new prompt after queue")
+            {
+                new_id = Some(item.id);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("inbox snapshot publishes the newly queued prompt");
+    let new_id = new_id.unwrap();
+    assert!(
+        !view
+            .presentation()
+            .blocks
+            .iter()
+            .any(|block| block.text.as_ref() == "new prompt after queue"),
+        "the newly queued prompt must not appear before older queued work delivers"
+    );
+
+    fixture.deliver_inbox(session, "msg_old", "older queued prompt", 8_000);
+    wait_for(|| {
+        view.presentation().blocks.iter().any(|block| {
+            block.kind == BlockKind::User && block.message_id.as_ref() == "msg_old"
+        })
+    })
+    .await;
+    assert!(
+        !view
+            .presentation()
+            .blocks
+            .iter()
+            .any(|block| block.text.as_ref() == "new prompt after queue"),
+        "older queued work must deliver before the newer queued prompt"
+    );
+    fixture.deliver_inbox(session, &new_id, "new prompt after queue", 8_001);
+    wait_for(|| {
+        view.presentation().blocks.iter().any(|block| {
+            block.kind == BlockKind::User
+                && block.message_id.as_ref() == new_id
+                && block.text.as_ref() == "new prompt after queue"
+        })
+    })
+    .await;
+
+    // A stale "busy" UI should not let an idle session steer ahead of parked
+    // queued items either.
+    let before = fixture.inbox_requests();
+    fixture.enqueue_inbox(session, "msg_parked", "parked queued prompt", "queue");
+    wait_for(|| fixture.inbox_requests() > before).await;
+    fixture.engine.prompt_with_behavior(
+        session,
+        "send while idle",
+        Vec::new(),
+        Some(vela_engine::message_queue::FollowUpBehavior::Steer),
+    );
+    wait_for(|| fixture.prompts.lock().unwrap().len() == 2).await;
+    assert_eq!(
+        fixture.prompts.lock().unwrap()[1]["delivery"], "queue",
+        "an idle steer request must queue behind parked pending work"
+    );
+
+    // During a live turn, explicit Steer remains real steering.
+    fixture.send("session.execution.started", json!({"sessionID": session}));
+    wait_for(|| view.phase().is_active()).await;
+    fixture.engine.prompt_with_behavior(
+        session,
+        "steer the live turn",
+        Vec::new(),
+        Some(vela_engine::message_queue::FollowUpBehavior::Steer),
+    );
+    wait_for(|| fixture.prompts.lock().unwrap().len() == 3).await;
+    assert_eq!(
+        fixture.prompts.lock().unwrap()[2]["delivery"], "steer",
+        "explicit steering during a live turn keeps steering semantics"
+    );
+
+    fixture.engine.shutdown_and_wait().await;
+}

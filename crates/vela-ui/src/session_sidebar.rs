@@ -1,6 +1,274 @@
 //! Session sidebar filtering and pinning share one retained, virtualized row renderer.
 use super::*;
 use std::collections::HashSet;
+use gpui::{
+    Element, ElementId, GlobalElementId, InspectorElementId, LayoutId, ShapedLine, Style, relative,
+};
+
+const TITLE_FADE_WIDTH: f32 = 28.0;
+
+/// Alpha multiplier for a glyph at `x` within an available `width`.
+fn title_fade_opacity(x: f32, width: f32, line_width: f32) -> f32 {
+    if width <= 0. || line_width <= width {
+        return 1.;
+    }
+    let fade_start = (width - TITLE_FADE_WIDTH).max(0.);
+    ((width - x) / (width - fade_start)).clamp(0., 1.)
+}
+
+/// A single-line session title that clips at the row edge with a soft alpha
+/// fade instead of appending an ellipsis.
+struct FadingTitle {
+    text: SharedString,
+}
+
+impl FadingTitle {
+    fn new(text: impl Into<SharedString>) -> Self {
+        Self { text: text.into() }
+    }
+}
+
+impl IntoElement for FadingTitle {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for FadingTitle {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<(std::rc::Rc<ShapedLine>, gpui::Hsla)>;
+
+    fn id(&self) -> Option<ElementId> {
+        Some("session-fading-title".into())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let style = window.text_style();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let height = style.line_height_in_pixels(window.rem_size());
+        let run = style.to_run(self.text.len());
+        let line = window
+            .text_system()
+            .shape_line(self.text.clone(), font_size, &[run], None);
+        let layout = window.request_layout(
+            Style {
+                size: size(line.width().ceil().into(), height.into()),
+                max_size: size(relative(1.).into(), height.into()),
+                ..Default::default()
+            },
+            [],
+            cx,
+        );
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _: &mut App,
+    ) -> Self::PrepaintState {
+        if bounds.intersect(&window.content_mask().bounds).is_empty() {
+            return None;
+        }
+        let style = window.text_style();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let run = style.to_run(self.text.len());
+        let line = window
+            .text_system()
+            .shape_line(self.text.clone(), font_size, std::slice::from_ref(&run), None);
+        Some((std::rc::Rc::new(line), run.color))
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        state: &mut Self::PrepaintState,
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        let Some((line, ink)) = state else {
+            return;
+        };
+        let available = f32::from(bounds.size.width);
+        let line_width = f32::from(line.width());
+        let baseline = bounds.origin
+            + point(
+                px(0.),
+                (bounds.size.height - line.ascent - line.descent) / 2. + line.ascent,
+            );
+        window.paint_layer(bounds, |window| {
+            for run in &line.runs {
+                for glyph in &run.glyphs {
+                    let x = f32::from(glyph.position.x);
+                    if x >= available {
+                        continue;
+                    }
+                    let mut color = *ink;
+                    color.a *= title_fade_opacity(x, available, line_width);
+                    let origin = baseline + glyph.position;
+                    if glyph.is_emoji {
+                        let _ = window.paint_emoji(origin, run.font_id, glyph.id, line.font_size);
+                    } else {
+                        let _ = window.paint_glyph(
+                            origin,
+                            run.font_id,
+                            glyph.id,
+                            line.font_size,
+                            color,
+                        );
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn push_arc(
+    path: &mut gpui::PathBuilder,
+    center: gpui::Point<Pixels>,
+    radius: f32,
+    start: f32,
+    sweep: f32,
+) {
+    let steps = ((sweep.abs() / std::f32::consts::FRAC_PI_2).ceil() as usize).max(1);
+    let step = sweep / steps as f32;
+    let control = 4. / 3. * (step / 4.).tan();
+    let at = |angle: f32| {
+        point(
+            px(f32::from(center.x) + radius * angle.cos()),
+            px(f32::from(center.y) + radius * angle.sin()),
+        )
+    };
+    for index in 0..steps {
+        let a0 = start + step * index as f32;
+        let a1 = a0 + step;
+        let p0 = at(a0);
+        let p1 = at(a1);
+        let c1 = point(
+            px(f32::from(p0.x) - control * radius * a0.sin()),
+            px(f32::from(p0.y) + control * radius * a0.cos()),
+        );
+        let c2 = point(
+            px(f32::from(p1.x) + control * radius * a1.sin()),
+            px(f32::from(p1.y) - control * radius * a1.cos()),
+        );
+        if index == 0 {
+            path.move_to(p0);
+        }
+        path.cubic_bezier_to(p1, c1, c2);
+    }
+}
+
+fn paint_ring_spinner(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    progress: f32,
+    color: gpui::Rgba,
+) {
+    let center = bounds.center();
+    let stroke = 1.5;
+    let radius = (f32::from(bounds.size.width).min(f32::from(bounds.size.height)) - stroke) / 2.;
+    if radius <= 0. {
+        return;
+    }
+    // Continuous cubic arcs keep the ring crisp at any scale. A faint full
+    // track plus a longer rotating highlight reads as one smooth progress ring
+    // without overlapping strokes or rasterised SVG edges.
+    let mut track = gpui::PathBuilder::stroke(px(stroke));
+    push_arc(
+        &mut track,
+        center,
+        radius,
+        0.,
+        std::f32::consts::TAU,
+    );
+    if let Ok(track) = track.build() {
+        window.paint_path(track, color.opacity(0.24));
+    }
+    let sweep = std::f32::consts::TAU * 0.72;
+    let head = progress.rem_euclid(1.0) * std::f32::consts::TAU;
+    let start = head - sweep;
+    let mut highlight = gpui::PathBuilder::stroke(px(stroke));
+    push_arc(&mut highlight, center, radius, start, sweep);
+    if let Ok(highlight) = highlight.build() {
+        window.paint_path(highlight, color.opacity(0.92));
+    }
+    // Round caps soften the highlight ends into the faint track.
+    for angle in [start, head] {
+        let mut cap = gpui::PathBuilder::fill();
+        let cap_radius = stroke / 2.;
+        let cap_center = point(
+            px(f32::from(center.x) + radius * angle.cos()),
+            px(f32::from(center.y) + radius * angle.sin()),
+        );
+        push_arc(&mut cap, cap_center, cap_radius, 0., std::f32::consts::TAU);
+        if let Ok(cap) = cap.build() {
+            window.paint_path(cap, color.opacity(0.92));
+        }
+    }
+}
+
+fn session_busy_spinner(
+    session_id: &str,
+    color: gpui::Rgba,
+    absolute_in_crisp_gutter: bool,
+) -> AnyElement {
+    use gpui::AnimationExt;
+    let progress = std::rc::Rc::new(std::cell::Cell::new(0.0_f32));
+    let paint_progress = progress.clone();
+    let animation_progress = progress;
+    let debug_id = session_id.to_owned();
+    let spinner = div()
+        .id(SharedString::from(format!("session-busy-{}", session_id)))
+        .debug_selector(move || format!("session-busy-{debug_id}"))
+        .role(Role::Status)
+        .aria_label("Processing prompt")
+        .size(px(14.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(absolute_in_crisp_gutter, |spinner| {
+            spinner.absolute().left(px(9.)).top(px(8.))
+        })
+        .child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    paint_ring_spinner(window, bounds, paint_progress.get(), color);
+                },
+            )
+            .size_full(),
+        )
+        .with_animation(
+            SharedString::from(format!("session-row-spinner-{}", session_id)),
+            gpui::Animation::new(Duration::from_millis(850)).repeat(),
+            move |element, progress| {
+                animation_progress.set(progress);
+                element
+            },
+        );
+    spinner.into_any_element()
+}
 
 /// The Projects dropdown grows with its rows until this cap; past it the list
 /// scrolls inside the fixed viewport.
@@ -1000,7 +1268,9 @@ impl VelaApp {
         let existing = self
             .sessions
             .iter()
-            .find(|session| session.directory == directory)
+            .find(|session| {
+                session_visible_in_sidebar(session) && session.directory == directory
+            })
             .map(|session| session.id.clone());
         match existing {
             // Opening a project swaps the focused panel, matching the
@@ -1105,6 +1375,11 @@ impl VelaApp {
             .map(|panel| panel.session.clone())
             .collect::<HashSet<_>>();
         for (index, session) in self.sessions.iter().enumerate() {
+            // Subagent child sessions stay reachable through the agent header
+            // switcher, never through the workspace session lists.
+            if !session_visible_in_sidebar(session) {
+                continue;
+            }
             // The engine connects one runtime at a time; never merge the
             // previous runtime's sessions into the active list.
             if session.runtime != runtime {
@@ -1412,6 +1687,35 @@ impl VelaApp {
         cx.notify();
     }
 
+    /// Sessions the engine reports as busy (or active panels whose measured
+    /// phase is busy/retrying). Highlights their sidebar row with a spinner.
+    fn busy_session_ids(&self) -> HashSet<String> {
+        let mut busy = HashSet::new();
+        if let Some(active) = self.active_id.as_deref()
+            && self.phase.is_active()
+        {
+            busy.insert(active.to_owned());
+        }
+        for panel in self.panels.entries() {
+            if panel.phase.is_active() {
+                busy.insert(panel.session.clone());
+            }
+        }
+        for session in self.sessions.iter() {
+            if busy.contains(&session.id) {
+                continue;
+            }
+            if self
+                .engine
+                .view(&session.id)
+                .is_some_and(|view| view.phase().is_active())
+            {
+                busy.insert(session.id.clone());
+            }
+        }
+        busy
+    }
+
     pub(super) fn render_session_rows(
         &self,
         filtered: Arc<Vec<usize>>,
@@ -1429,6 +1733,7 @@ impl VelaApp {
             .iter()
             .map(|panel| panel.session.clone())
             .collect::<HashSet<_>>();
+        let busy = self.busy_session_ids();
         let pin_focus = self.session_pin_focus.clone();
         let default_shell = self.is_default_shell();
         let bulk_state = self.session_bulk_selection.clone();
@@ -1450,6 +1755,7 @@ impl VelaApp {
                 active.as_deref() == Some(session.id.as_str()),
                 pinned.contains(&session.id),
                 open.contains(&session.id),
+                busy.contains(&session.id),
                 focus,
                 None,
                 default_shell,
@@ -1571,6 +1877,7 @@ impl VelaApp {
             .iter()
             .map(|panel| panel.session.clone())
             .collect::<HashSet<_>>();
+        let busy_sessions = self.busy_session_ids();
         let aurora = theme.is_aurora();
         let mut column = div().px(px(6.0)).flex().flex_col().gap(px(1.0));
         let project_row_height = if aurora {
@@ -1859,6 +2166,7 @@ impl VelaApp {
                         self.active_id.as_deref() == Some(session.id.as_str()),
                         self.settings.pinned_sessions.contains(&session.id),
                         self.panels.contains(&session.id),
+                        busy_sessions.contains(&session.id),
                         pin_focus.clone(),
                         Some(row_focus.clone()),
                         self.is_default_shell(),
@@ -1946,6 +2254,12 @@ fn harness_color(harness: Harness) -> gpui::Rgba {
     }
 }
 
+/// Subagent child sessions never appear in workspace sidebar lists; they are
+/// surfaced only through their parent's agent-header switcher.
+pub(super) fn session_visible_in_sidebar(session: &SessionSummary) -> bool {
+    session.parent_id.is_none()
+}
+
 /// Keep a project's 30 newest non-pinned sessions; pinned sessions are exempt
 /// and remain available forever in the Pinned section and project history.
 fn project_history_indices(
@@ -1960,7 +2274,8 @@ fn project_history_indices(
         .iter()
         .enumerate()
         .filter(|(_, session)| {
-            session.runtime == runtime
+            session_visible_in_sidebar(session)
+                && session.runtime == runtime
                 && session.directory == directory
                 && (!archived.contains(&session.id) || open.contains(&session.id))
         })
@@ -2002,6 +2317,7 @@ fn session_row(
     is_active: bool,
     is_pinned: bool,
     _is_open: bool,
+    is_busy: bool,
     focus: gpui::FocusHandle,
     row_focus: Option<gpui::FocusHandle>,
     default_shell: bool,
@@ -2010,19 +2326,16 @@ fn session_row(
 ) -> AnyElement {
     let theme = Theme::default();
     let aurora = theme.is_aurora();
+    let crisp = theme.is_crisp();
     let bulk = bulk_selected.is_some();
     let selected = bulk_selected == Some(true);
     let id = session.id.clone();
     let group = format!("session-row:{}", session.id);
     let weak = weak.clone();
     let pin_weak = weak.clone();
-    let archive_weak = weak.clone();
     let menu_weak = weak.clone();
     let menu_id = id.clone();
-    let more_weak = weak.clone();
-    let more_id = id.clone();
     let pin_id = id.clone();
-    let archive_id = id.clone();
     let clicked_focus = focus.clone();
     let title = if session.title.trim().is_empty() {
         "Untitled session".to_string()
@@ -2083,7 +2396,7 @@ fn session_row(
                 })
                 .text_color(theme.text)
         })
-        .when(aurora, |row| {
+        .when(aurora && !is_busy, |row| {
             row.child(
                 div()
                     .debug_selector(|| "session-row-bullet".into())
@@ -2096,6 +2409,13 @@ fn session_row(
                         theme.faint
                     }),
             )
+        })
+        .when(is_busy, |row| {
+            row.child(session_busy_spinner(
+                &session.id,
+                theme.faint,
+                crisp,
+            ))
         })
         .when(!bulk, |row| {
             row.on_mouse_down(MouseButton::Right, move |event, window, cx| {
@@ -2152,8 +2472,9 @@ fn session_row(
                 })
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .child(SharedString::from(title)),
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(FadingTitle::new(title)),
         )
         .when(!bulk, |row| {
             let visible = session_row_actions_visible(is_pinned);
@@ -2162,71 +2483,10 @@ fn session_row(
                     .flex()
                     .items_center()
                     .gap(px(2.))
-                    .when((theme.is_crisp() || aurora) && !visible, |actions| actions.absolute().right(px(5.))
+                    .when((crisp || aurora) && !visible, |actions| actions.absolute().right(px(5.))
                         .rounded(px(6.)).bg(theme.selected))
                     .opacity(if visible { 1. } else { 0. })
                     .group_hover(group.clone(), |style| style.opacity(1.))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("session-menu-{}", more_id)))
-                            .debug_selector({
-                                let more_id = more_id.clone();
-                                move || format!("session-menu:{more_id}")
-                            })
-                            .role(Role::Button)
-                            .aria_label("Session options")
-                            .size(px(20.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .text_color(theme.faint)
-                            .hover(|style| style.bg(theme.selected).text_color(theme.text))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                move |event: &gpui::MouseDownEvent, window, cx| {
-                                    cx.stop_propagation();
-                                    let _ = more_weak.update(cx, |app, cx| {
-                                        app.saved_workspace_menu = None;
-                                        app.session_context_menu =
-                                            Some((more_id.clone(), event.position));
-                                        window.focus(&app.session_context_focus[0], cx);
-                                        cx.notify();
-                                    });
-                                },
-                            )
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(crate::icons::inherited_glyph("more-horizontal", 14.)),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("archive-session-{}", archive_id)))
-                            .debug_selector({
-                                let archive_id = archive_id.clone();
-                                move || format!("archive-session:{archive_id}")
-                            })
-                            .role(Role::Button)
-                            .aria_label("Archive session")
-                            .size(px(20.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .text_color(theme.faint)
-                            .hover(|style| style.bg(theme.selected).text_color(theme.text))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                let _ = archive_weak.update(cx, |app, cx| {
-                                    app.archive_session(&archive_id, cx);
-                                });
-                            })
-                            .child(crate::icons::inherited_glyph("archive", 14.)),
-                    )
                     .child(
                         div()
                             .id(SharedString::from(format!("pin-session-{}", pin_id)))
@@ -2248,11 +2508,11 @@ fn session_row(
                             .justify_center()
                             .rounded(px(4.))
                             .cursor_pointer()
-                            .text_color(if is_pinned { theme.accent } else { theme.faint })
+                            .text_color(theme.faint)
                             .hover(|style| {
                                 style
-                                    .bg(theme.accent.opacity(0.12))
-                                    .text_color(theme.accent)
+                                    .bg(theme.text.opacity(0.07))
+                                    .text_color(theme.text)
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(move |_, window, cx| {
@@ -2293,6 +2553,18 @@ mod tests {
     }
 
     #[test]
+    fn fading_title_samples_reach_zero_at_the_clipped_edge() {
+        assert_eq!(title_fade_opacity(10., 100., 80.), 1.0);
+        assert_eq!(title_fade_opacity(10., 100., 100.), 1.0);
+        let fade_start = 100. - TITLE_FADE_WIDTH;
+        assert_eq!(title_fade_opacity(fade_start, 100., 140.), 1.0);
+        assert!((title_fade_opacity(100., 100., 140.) - 0.0).abs() < f32::EPSILON);
+        let mid = title_fade_opacity(fade_start + TITLE_FADE_WIDTH / 2., 100., 140.);
+        assert!((mid - 0.5).abs() < 0.01, "midpoint fade was {mid}");
+        assert!(title_fade_opacity(0., 0., 140.) == 1.0);
+    }
+
+    #[test]
     fn session_row_actions_are_hover_only_except_a_pinned_pin() {
         assert!(
             !session_row_actions_visible(false),
@@ -2325,6 +2597,36 @@ mod tests {
         assert!(indices.contains(&2));
         assert!(indices.contains(&39));
         assert!(!indices.contains(&3), "older unpinned sessions are hidden");
+    }
+
+    #[test]
+    fn child_subagent_sessions_are_hidden_from_sidebar_lists() {
+        let mut root = summary("root", 10);
+        root.parent_id = None;
+        let mut child = summary("child", 20);
+        child.parent_id = Some("root".into());
+        assert!(session_visible_in_sidebar(&root));
+        assert!(!session_visible_in_sidebar(&child));
+
+        let sessions = vec![root, child];
+        let pinned = std::collections::BTreeSet::from(["child".to_string()]);
+        let open = HashSet::from(["child".to_string()]);
+        let indices = project_history_indices(
+            &sessions,
+            &pinned,
+            &std::collections::BTreeSet::new(),
+            &open,
+            "/workspace",
+            vela_core::runtime::RuntimeId::OpenCode,
+        );
+        assert_eq!(
+            indices
+                .into_iter()
+                .map(|index| sessions[index].id.as_str())
+                .collect::<Vec<_>>(),
+            ["root"],
+            "child sessions stay hidden even when pinned and open"
+        );
     }
 
     #[test]

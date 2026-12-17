@@ -74,7 +74,13 @@ fn unsupported_result<T>(method: &str) -> RuntimeResult<T> {
 
 impl From<DshError> for RuntimeError {
     fn from(error: DshError) -> Self {
-        Self::new(error.to_string())
+        let conflict = matches!(&error, DshError::Conflict { .. });
+        let message = error.to_string();
+        if conflict {
+            Self::conflict(message)
+        } else {
+            Self::new(message)
+        }
     }
 }
 
@@ -826,7 +832,11 @@ fn session_state_inbox(state: crate::types::SessionState, session_id: &str) -> V
         .queue
         .unwrap_or_default()
         .into_iter()
-        .map(|item| {
+        .filter_map(|item| {
+            let text = content_text(Some(&item.content));
+            if vela_core::runtime::is_subagent_background_result(&text) {
+                return None;
+            }
             let attachments = item
                 .content
                 .as_array()
@@ -837,14 +847,14 @@ fn session_state_inbox(state: crate::types::SessionState, session_id: &str) -> V
                         .count()
                 })
                 .unwrap_or(0);
-            InboxItem {
+            Some(InboxItem {
                 id: item.id,
                 session_id: session_id.to_string(),
-                text: content_text(Some(&item.content)),
+                text,
                 delivery: item.placement,
                 kind: "queued".to_string(),
                 attachment_count: attachments,
-            }
+            })
         })
         .collect()
 }
@@ -869,6 +879,8 @@ impl Runtime for DshRuntime {
             session_fork: false,
             session_resume: true,
             steering: false,
+            inbox_steer: false,
+            inbox_cancel: false,
             tui: false,
         }
     }
@@ -1545,5 +1557,34 @@ mod tests {
         assert_eq!(items[0].text, "hello");
         assert_eq!(items[0].attachment_count, 1);
         assert_eq!(items[0].delivery, "queued");
+    }
+
+    #[test]
+    fn inbox_hides_subagent_background_results_but_keeps_other_queue_items() {
+        let queue_item = |id: &str, text: &str| crate::types::SessionQueueItem {
+            id: id.into(),
+            placement: "queued".into(),
+            rpc_id: None,
+            content: json!([{ "type": "text", "text": text }]),
+        };
+        let state = crate::types::SessionState {
+            queue: Some(vec![
+                queue_item(
+                    "q-sub",
+                    "<background-result kind=\"subagent\" sessionID=\"ses_child\" state=\"completed\">done</background-result>",
+                ),
+                queue_item(
+                    "q-bg",
+                    "<background-result kind=\"background\">summary</background-result>",
+                ),
+                queue_item("q-user", "hello"),
+            ]),
+            ..Default::default()
+        };
+        let items = session_state_inbox(state, "s1");
+        assert_eq!(
+            items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["q-bg", "q-user"]
+        );
     }
 }

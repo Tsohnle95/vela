@@ -247,6 +247,44 @@ impl MessageQueues {
         self.save()
     }
 
+    /// Drop a durable local-recovery prompt once the runtime canonically
+    /// confirms the same user prompt was delivered. This reconciles the
+    /// ambiguous case where a prompt request errored after the runtime had
+    /// already accepted it.
+    pub fn remove_matching_delivery(
+        &mut self,
+        session: &str,
+        text: &str,
+        attachments: usize,
+    ) -> io::Result<bool> {
+        let suffix = format!("\n{session}");
+        let mut changed_key = None;
+        let mut removed = false;
+        for (queue_key, queue) in self.state.queues.iter_mut() {
+            if !queue_key.ends_with(&suffix) {
+                continue;
+            }
+            let index = queue.iter().position(|item| {
+                item.text == text
+                    && (attachments == 0 || item.files.len() == attachments)
+            });
+            if let Some(index) = index {
+                let item = queue.remove(index);
+                self.pending.remove(&item.id);
+                removed = true;
+                if queue.is_empty() {
+                    changed_key = Some(queue_key.clone());
+                }
+                break;
+            }
+        }
+        if let Some(queue_key) = changed_key {
+            self.state.queues.remove(&queue_key);
+        }
+        if removed { self.save()?; }
+        Ok(removed)
+    }
+
     fn save(&self) -> io::Result<()> {
         if let Some(error) = &self.load_error {
             // Preserve an unreadable original rather than replacing stored prompts.
@@ -354,6 +392,36 @@ mod tests {
         let queued = restarted.list("/one", "ses");
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].text, "New prompt");
+    }
+
+    #[test]
+    fn canonical_delivery_removes_only_the_matching_local_recovery_prompt() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut queues = MessageQueues::load(Some(temp.path()));
+        queues
+            .enqueue("/one", "ses", "sent twice".into(), vec![], 1)
+            .unwrap();
+        queues
+            .enqueue("/one", "ses", "keep me".into(), vec![], 2)
+            .unwrap();
+        queues
+            .enqueue("/one", "other", "sent twice".into(), vec![], 3)
+            .unwrap();
+        assert!(queues
+            .remove_matching_delivery("ses", "sent twice", 0)
+            .unwrap());
+        assert_eq!(
+            queues
+                .list("/one", "ses")
+                .into_iter()
+                .map(|item| item.text)
+                .collect::<Vec<_>>(),
+            ["keep me"]
+        );
+        assert_eq!(queues.list("/one", "other")[0].text, "sent twice");
+        assert!(!queues
+            .remove_matching_delivery("ses", "missing", 0)
+            .unwrap());
     }
 
     #[test]

@@ -1,8 +1,10 @@
 //! Bounded correlation between local send intent and canonical user messages.
 //!
-//! Optimistic `local:` messages are also inserted for queued prompts, so their
-//! appearance is not permission to move a viewport. Only a newly observed
-//! canonical user message with the submitted text can consume an intent.
+//! Only immediate and steer prompts insert optimistic `local:` transcript rows;
+//! queued prompts stay out of the transcript until the runtime delivers them as
+//! canonical user messages. An optimistic row's appearance is therefore not
+//! permission to move a viewport: only a newly observed canonical user message
+//! with the submitted text can consume an intent.
 //!
 //! OpenCode's current prompt API supplies no client request ID. Text, existing
 //! identity and timestamp checks therefore cannot prove causality when another
@@ -181,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn waits_for_canonical_user_instead_of_queued_optimistic_rows() {
+    fn waits_for_canonical_user_instead_of_optimistic_rows() {
         let history = vec![user("earlier", "same prompt", 100)];
         let mut pending = PendingTurnAnchors::default();
         assert!(pending.request("session", &history, "same prompt", 200));
@@ -315,13 +317,13 @@ mod tests {
 
     #[test]
     fn captures_all_existing_user_ids_and_shares_identical_baselines() {
-        let history = vec![user("known", "old", 100), user("local:queued", "new", 200)];
+        let history = vec![user("known", "old", 100), user("local:optimistic", "new", 200)];
         let mut pending = PendingTurnAnchors::default();
         assert!(pending.request("session", &history, "new", 200));
         assert!(pending.request("session", &history, "new", 201));
         let state = &pending.sessions["session"];
         assert!(state.pending[0].existing.contains("known"));
-        assert!(!state.pending[0].existing.contains("local:queued"));
+        assert!(!state.pending[0].existing.contains("local:optimistic"));
         assert!(Arc::ptr_eq(
             &state.pending[0].existing,
             &state.pending[1].existing

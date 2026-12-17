@@ -9,13 +9,15 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use vela_core::document::ExternalChange;
-use vela_core::event::{AgentEvent, PermissionRequest, TodoItem};
+use vela_core::event::{
+    AgentEvent, InboxInput, InboxInputKind, PermissionRequest, TodoItem,
+};
 use vela_core::runtime::{
     AgentInfo, CommandOption, FormRequest, InboxItem, ModelInfo, PermissionReply, PromptFile,
     ProviderIntegration, RuntimeId,
 };
 use vela_core::session::SessionSummary;
-use vela_core::transcript::Transcript;
+use vela_core::transcript::{Message, Role, Transcript};
 use vela_core::warm::WarmEntry;
 
 use crate::persist::{Settings, TangentBoundary};
@@ -528,6 +530,7 @@ struct Inner {
     /// mid-tangent) and must be recovered when its session is opened.
     started_at: i64,
     message_queues: std::sync::Mutex<crate::message_queue::MessageQueues>,
+    inbox_tracker: std::sync::Mutex<crate::inbox_tracker::InboxTracker>,
     store: RwLock<Store>,
     updates: broadcast::Sender<EngineUpdate>,
     commands: mpsc::UnboundedSender<Command>,
@@ -915,6 +918,7 @@ impl Engine {
             message_queues: std::sync::Mutex::new(crate::message_queue::MessageQueues::load(
                 config.data_dir.as_deref(),
             )),
+            inbox_tracker: std::sync::Mutex::new(crate::inbox_tracker::InboxTracker::default()),
             store: RwLock::new(Store::new(config.warm_sessions, config.warm_bytes)),
             updates,
             commands: commands.clone(),
@@ -2615,24 +2619,92 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                     }
                     Command::CancelInbox { session_id, inbox_id } => {
                         if let Some(active) = client.clone() {
+                            let _ = inner
+                                .inbox_tracker
+                                .lock()
+                                .expect("inbox tracker lock")
+                                .begin_refresh(&session_id);
+                            if inner
+                                .inbox_tracker
+                                .lock()
+                                .expect("inbox tracker lock")
+                                .dismiss(&session_id, &inbox_id)
+                            {
+                                publish_inbox_snapshot(&inner, &session_id);
+                            }
                             let inner = inner.clone();
                             tokio::spawn(async move {
                                 match active.cancel_inbox(&session_id, &inbox_id).await {
                                     Ok(()) => spawn_inbox_refresh(&inner, active, session_id),
-                                    Err(error) => set_error(&inner, &error.to_string()),
+                                    Err(error) if error.is_conflict() => {
+                                        spawn_inbox_refresh(
+                                            &inner,
+                                            active.clone(),
+                                            session_id.clone(),
+                                        );
+                                        rehydrate_inbox_session(&inner, active, session_id);
+                                    }
+                                    Err(error) => {
+                                        if inner
+                                            .inbox_tracker
+                                            .lock()
+                                            .expect("inbox tracker lock")
+                                            .restore_visible(&session_id, &inbox_id)
+                                        {
+                                            publish_inbox_snapshot(&inner, &session_id);
+                                        }
+                                        set_error(&inner, &error.to_string());
+                                    }
                                 }
                             });
                         }
                     }
                     Command::SteerInbox { session_id, inbox_id } => {
                         if let Some(active) = client.clone() {
+                            let _ = inner
+                                .inbox_tracker
+                                .lock()
+                                .expect("inbox tracker lock")
+                                .begin_refresh(&session_id);
+                            if inner
+                                .inbox_tracker
+                                .lock()
+                                .expect("inbox tracker lock")
+                                .dismiss(&session_id, &inbox_id)
+                            {
+                                // The UI removes the chip optimistically and
+                                // the tracker keeps its delivery metadata, so a
+                                // refresh racing the PATCH cannot re-add it.
+                                publish_inbox_snapshot(&inner, &session_id);
+                            }
                             let inner = inner.clone();
                             tokio::spawn(async move {
                                 match active.steer_inbox(&session_id, &inbox_id).await {
                                     Ok(()) => spawn_inbox_refresh(&inner, active, session_id),
+                                    Err(error) if error.is_conflict() => {
+                                        // The item was already delivered,
+                                        // cancelled or moved to steer. Refresh
+                                        // the stale chip and recover the
+                                        // authoritative row instead of showing
+                                        // a false failure.
+                                        spawn_inbox_refresh(
+                                            &inner,
+                                            active.clone(),
+                                            session_id.clone(),
+                                        );
+                                        rehydrate_inbox_session(&inner, active, session_id);
+                                    }
                                     Err(error) => {
                                         let message =
                                             format!("Queued prompt could not be sent: {error}");
+                                        if inner
+                                            .inbox_tracker
+                                            .lock()
+                                            .expect("inbox tracker lock")
+                                            .restore_visible(&session_id, &inbox_id)
+                                        {
+                                            publish_inbox_snapshot(&inner, &session_id);
+                                        }
                                         spawn_inbox_refresh(
                                             &inner,
                                             active,
@@ -2644,7 +2716,7 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                                                     error: true,
                                                     at: now(),
                                                 }));
-                                        inner.emit(EngineUpdate::Session(session_id));
+                                        inner.emit(EngineUpdate::Session(session_id.clone()));
                                         set_error(&inner, &message);
                                     }
                                 }
@@ -3165,6 +3237,18 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                             set_error(&inner, "End the tangent before sending a main conversation prompt.");
                             continue;
                         }
+                        // OpenCode promotes "steer" inbox items ahead of queued
+                        // next-turn prompts and defaults an omitted delivery to
+                        // steer. Never let a normal composer send jump an
+                        // existing queue when there is no active turn to steer
+                        // into (or when the UI state was stale). Explicit local
+                        // "Send now" retries keep their requested delivery.
+                        let delivery = effective_prompt_delivery(
+                            &inner,
+                            &session_id,
+                            delivery,
+                            retry.is_some(),
+                        );
                         let directory = retry.as_ref().map(|(directory, _)| directory.clone())
                             .or_else(|| inner.read_view(&session_id).map(|view| view.summary().directory));
                         // The drive window opens here: Vela is the client that
@@ -3227,10 +3311,13 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                                 usage_opened_at,
                             );
                         }
-                        // Vela appends the submitted prompt before awaiting
-                        // either immediate or queued delivery. Canonical replay
-                        // reconciles this optimistic user row by text.
-                        if let Some(view) = inner.read_view(&session_id) {
+                        // Vela appends immediate and steer prompts optimistically;
+                        // canonical replay reconciles the row by text. A queued
+                        // prompt stays out of the transcript until the runtime
+                        // actually delivers it as a canonical user message.
+                        if delivery.as_deref() != Some("queue")
+                            && let Some(view) = inner.read_view(&session_id)
+                        {
                             seed_stream_session(&inner, &session_id, &mut seeded_sessions, &mut stream_log);
                             let local_id = format!("local:{}", uuid::Uuid::new_v4());
                             let attachments = files
@@ -3253,10 +3340,29 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                             view.update_transcript(|transcript| record.apply_to(transcript));
                             inner.emit(EngineUpdate::Session(session_id.clone()));
                         }
+                        let pending_input = crate::inbox_tracker::input_for_prompt(
+                            &text,
+                            &files,
+                            delivery.as_deref(),
+                        );
+                        // Register a provisional queued prompt until the
+                        // runtime returns its inbox ID or emits `enqueued`.
+                        let local_token = if delivery.as_deref() == Some("queue") {
+                            Some(
+                                inner
+                                    .inbox_tracker
+                                    .lock()
+                                    .expect("inbox tracker lock")
+                                    .record_local(&session_id, pending_input.clone()),
+                            )
+                        } else {
+                            None
+                        };
                         {
                             let active = client.clone();
                             let inner = inner.clone();
                             let session_id = session_id.clone();
+                            let pending_input = pending_input.clone();
                             tokio::spawn(async move {
                                 let result = match &active {
                                     Some(active) => active.prompt(&session_id, &text, &files, delivery.as_deref())
@@ -3264,24 +3370,100 @@ async fn run(inner: Arc<Inner>, mut commands: mpsc::UnboundedReceiver<Command>) 
                                     None => Err(not_connected(&inner)),
                                 };
                                 match result {
-                                    Ok(_) => {
+                                    Ok(value) => {
+                                        let mut inbox_updated = false;
+                                        if let Some(token) = local_token {
+                                            inner
+                                                .inbox_tracker
+                                                .lock()
+                                                .expect("inbox tracker lock")
+                                                .discard_local(&session_id, token);
+                                        }
+                                        if let Some(inbox_id) = crate::inbox_tracker::response_inbox_id(&value) {
+                                            inner
+                                                .inbox_tracker
+                                                .lock()
+                                                .expect("inbox tracker lock")
+                                                .record_response(&session_id, &inbox_id, pending_input);
+                                            inbox_updated = true;
+                                        }
+                                        if inner
+                                            .inbox_tracker
+                                            .lock()
+                                            .expect("inbox tracker lock")
+                                            .reconcile_prompt(&session_id, &text, delivery.as_deref())
+                                        {
+                                            inbox_updated = true;
+                                        }
+                                        if inbox_updated || delivery.is_some() {
+                                            publish_inbox_snapshot(&inner, &session_id);
+                                        }
                                         if let Some((directory, id)) = &retry {
                                             let saved = inner.message_queues.lock().expect("message queue lock")
                                                 .remove(directory, &session_id, id);
                                             if let Err(error) = saved { set_error(&inner, &format!("Could not save queued messages: {error}")); }
                                             inner.emit(EngineUpdate::LocalQueue(session_id.clone()));
                                         }
-                                        if delivery.is_some() && let Some(active) = active {
+                                        if delivery.is_some()
+                                            && let Some(active) = active.clone()
+                                        {
                                             spawn_inbox_refresh(&inner, active, session_id);
                                         }
                                     }
                                     Err(error) => {
+                                        if let Some(token) = local_token {
+                                            inner
+                                                .inbox_tracker
+                                                .lock()
+                                                .expect("inbox tracker lock")
+                                                .discard_local(&session_id, token);
+                                        }
+                                        // A transport error can arrive after the
+                                        // runtime admitted the prompt and emitted
+                                        // `session.inbox.enqueued`. Treat an
+                                        // observed matching pending input as
+                                        // acceptance instead of also creating a
+                                        // durable local-recovery duplicate.
+                                        let accepted_pending = inner
+                                            .inbox_tracker
+                                            .lock()
+                                            .expect("inbox tracker lock")
+                                            .has_pending_matching(
+                                                &session_id,
+                                                &text,
+                                                &pending_input.attachments,
+                                            );
+                                        if accepted_pending {
+                                            if let Some((directory, id)) = &retry {
+                                                let saved = inner.message_queues.lock().expect("message queue lock")
+                                                    .remove(directory, &session_id, id);
+                                                if let Err(error) = saved { set_error(&inner, &format!("Could not save queued messages: {error}")); }
+                                                inner.emit(EngineUpdate::LocalQueue(session_id.clone()));
+                                            }
+                                            if delivery.is_some() {
+                                                publish_inbox_snapshot(&inner, &session_id);
+                                                if let Some(active) = active.clone() {
+                                                    spawn_inbox_refresh(&inner, active, session_id);
+                                                }
+                                            }
+                                            return;
+                                        }
+                                        let retired = inner.read(|store| store.retired_sessions.contains(&session_id));
                                         if let Some((directory, id)) = &retry {
-                                            let saved = inner.message_queues.lock().expect("message queue lock")
-                                                .retry_failed(directory, &session_id, id, now());
+                                            let saved = if retired {
+                                                inner.message_queues.lock().expect("message queue lock")
+                                                    .remove(directory, &session_id, id)
+                                            } else {
+                                                inner.message_queues.lock().expect("message queue lock")
+                                                    .retry_failed(directory, &session_id, id, now())
+                                            };
                                             if let Err(error) = saved { set_error(&inner, &format!("Could not save queued messages: {error}")); }
                                             inner.emit(EngineUpdate::LocalQueue(session_id.clone()));
-                                        } else if delivery.as_deref() == Some("queue") && let Some(directory) = directory {
+                                        } else if matches!(delivery.as_deref(), Some("queue" | "steer"))
+                                            && let Some(directory) = directory
+                                            && !retired
+                                        {
+                                            // A rejected queue or steer prompt must stay recoverable.
                                             let saved = inner.message_queues.lock().expect("message queue lock")
                                                 .enqueue(&directory, &session_id, text.clone(), files, now());
                                             if let Err(error) = saved { set_error(&inner, &format!("Queued locally in memory, but could not save: {error}")); }
@@ -3774,6 +3956,69 @@ async fn next_event(events: &mut Option<mpsc::Receiver<Value>>) -> Option<Value>
     }
 }
 
+fn effective_prompt_delivery(
+    inner: &Arc<Inner>,
+    session_id: &str,
+    delivery: Option<String>,
+    retry: bool,
+) -> Option<String> {
+    let pending_queue = inner
+        .inbox_tracker
+        .lock()
+        .expect("inbox tracker lock")
+        .has_queued_inputs(session_id);
+    let active = inner
+        .read_view(session_id)
+        .is_some_and(|view| view.phase().is_active());
+    prompt_delivery_with_pending_queue(delivery, pending_queue, active, retry)
+}
+
+fn prompt_delivery_with_pending_queue(
+    delivery: Option<String>,
+    pending_queue: bool,
+    active: bool,
+    retry: bool,
+) -> Option<String> {
+    if retry || !pending_queue {
+        return delivery;
+    }
+    match delivery.as_deref() {
+        Some("steer") if active => delivery,
+        Some("steer") => Some("queue".into()),
+        Some(_) => delivery,
+        None => Some("queue".into()),
+    }
+}
+
+fn inbox_delivery_message_event(
+    session_id: &str,
+    inbox_id: &str,
+    input: &InboxInput,
+    at: i64,
+) -> Option<AgentEvent> {
+    let message = match input.kind {
+        InboxInputKind::User => {
+            if input.text.is_empty() && input.attachments.is_empty() {
+                return None;
+            }
+            let mut message = Message::text(inbox_id.to_string(), Role::User, at, input.text.clone());
+            message.attachments = input.attachments.clone();
+            message
+        }
+        InboxInputKind::Synthetic => {
+            if input.text.trim().is_empty() {
+                return None;
+            }
+            Message::text(inbox_id.to_string(), Role::System, at, input.text.clone())
+        }
+        InboxInputKind::Other => return None,
+    };
+    Some(AgentEvent::MessageUpsert {
+        session_id: session_id.to_string(),
+        message,
+    })
+}
+
 async fn flush_pending(
     inner: &Arc<Inner>,
     pending: &mut Vec<Value>,
@@ -3789,14 +4034,115 @@ async fn flush_pending(
     // them; summaries delivered by the runtime are tagged by the adapter.
     let runtime_id = client.as_ref().map(|active| active.id()).unwrap_or_default();
     let mut normalized = Vec::with_capacity(batch.len());
+    let mut inbox_refresh = HashSet::new();
+    let mut inbox_rehydrate = HashSet::new();
+    let mut inbox_changed = HashSet::new();
     for raw in batch {
         let Some(envelope) = vela_core::event::EventEnvelope::parse_at(&raw, now()) else { continue; };
         let event = vela_core::event::parse_envelope(&envelope);
+        if envelope.event_type.starts_with("session.inbox.")
+            && let Some(session_id) = event
+                .session_id()
+                .map(str::to_owned)
+                .or_else(|| {
+                    raw.pointer("/data/sessionID")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                })
+        {
+            // Any in-flight list request now predates this inbox event.
+            let _ = inner
+                .inbox_tracker
+                .lock()
+                .expect("inbox tracker lock")
+                .begin_refresh(&session_id);
+            inbox_refresh.insert(session_id);
+        }
         let Some(session) = event.session_id().map(str::to_owned) else {
             if let Some(event) = stream_log.append_normalized(&raw, event, envelope.created) { normalized.push((raw, event.event)); }
             continue;
         };
         if inner.read(|store| store.retired_sessions.contains(&session)) { continue; }
+        let event = match event {
+            AgentEvent::InboxEnqueued {
+                session_id,
+                inbox_id,
+                input,
+                ..
+            } => {
+                if let Some(input) = input {
+                    inner
+                        .inbox_tracker
+                        .lock()
+                        .expect("inbox tracker lock")
+                        .record_enqueued(&session_id, &inbox_id, input);
+                    inbox_changed.insert(session_id);
+                }
+                continue;
+            }
+            AgentEvent::InboxCancelled {
+                session_id,
+                inbox_id,
+                ..
+            } => {
+                inner
+                    .inbox_tracker
+                    .lock()
+                    .expect("inbox tracker lock")
+                    .cancel(&session_id, &inbox_id);
+                inbox_changed.insert(session_id);
+                continue;
+            }
+            AgentEvent::InboxDelivered {
+                session_id,
+                inbox_id,
+                input,
+                at,
+            } => {
+                let resolved = inner
+                    .inbox_tracker
+                    .lock()
+                    .expect("inbox tracker lock")
+                    .take_delivered(&session_id, &inbox_id, input);
+                let input = match resolved {
+                    crate::inbox_tracker::DeliveryResolution::Input(input) => input,
+                    crate::inbox_tracker::DeliveryResolution::AlreadyHandled => continue,
+                    crate::inbox_tracker::DeliveryResolution::Unknown => {
+                        // The runtime may have admitted the item before this
+                        // stream started and dropped it before an inbox
+                        // snapshot reached us. Re-read authoritative history.
+                        inbox_rehydrate.insert(session_id);
+                        continue;
+                    }
+                };
+                inbox_changed.insert(session_id.clone());
+                if input.kind == InboxInputKind::User
+                    && let Ok(removed) = inner
+                        .message_queues
+                        .lock()
+                        .expect("message queue lock")
+                        .remove_matching_delivery(
+                            &session_id,
+                            &input.text,
+                            input.attachments.len(),
+                        )
+                    && removed
+                {
+                    inner.emit(EngineUpdate::LocalQueue(session_id.clone()));
+                }
+                if vela_core::runtime::is_subagent_background_result(&input.text) {
+                    continue;
+                }
+                let Some(delivery_event) =
+                    inbox_delivery_message_event(&session_id, &inbox_id, &input, at)
+                else {
+                    continue;
+                };
+                delivery_event
+            }
+            other => other,
+        };
         seed_stream_session(inner, &session, seeded_sessions, stream_log);
         if let Some(event) = stream_log.append_normalized(&raw, event, envelope.created) { normalized.push((raw, event.event)); }
     }
@@ -3805,19 +4151,10 @@ async fn flush_pending(
     let mut sessions_changed = false;
     let mut permissions_changed = false;
     let mut rematerialize = false;
-    let mut inbox_refresh = HashSet::new();
     for (raw, event) in normalized {
-        if raw
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|kind| kind.starts_with("session.inbox."))
-            && let Some(session_id) = raw.pointer("/data/sessionID").and_then(Value::as_str)
-        {
-            inbox_refresh.insert(session_id.to_string());
-        }
         // A finished run drains the runtime inbox, so refresh the queue strip
         // even when the runtime does not publish its own inbox event.
-        if matches!(event, AgentEvent::Idle { .. })
+        if turn_terminal_at(&event).is_some()
             && let Some(session_id) = event.session_id()
         {
             inbox_refresh.insert(session_id.to_string());
@@ -4005,9 +4342,27 @@ async fn flush_pending(
             }
         }
     }
+    for session_id in inbox_changed {
+        if inner.read(|store| store.retired_sessions.contains(&session_id)) {
+            continue;
+        }
+        let items = inner
+            .inbox_tracker
+            .lock()
+            .expect("inbox tracker lock")
+            .visible_items(&session_id);
+        inner.emit(EngineUpdate::Inbox {
+            session_id,
+            items,
+            error: None,
+        });
+    }
     if let Some(active) = client.clone() {
         for session_id in inbox_refresh.drain() {
             spawn_inbox_refresh(inner, active.clone(), session_id);
+        }
+        for session_id in inbox_rehydrate.drain() {
+            rehydrate_inbox_session(inner, active.clone(), session_id);
         }
     }
     evict_views(inner);
@@ -4611,6 +4966,7 @@ fn retire_session(inner: &Arc<Inner>, id: &str) {
     }
     inner.observations.detach(id);
     inner.forms.lock().expect("forms lock").remove(id);
+    inner.inbox_tracker.lock().expect("inbox tracker lock").retire(id);
     inner.emit(EngineUpdate::SessionRemoved(id.to_owned()));
     inner.emit(EngineUpdate::Sessions);
     inner.emit(EngineUpdate::Permissions);
@@ -5164,23 +5520,82 @@ fn spawn_connect(
     });
 }
 
+fn rehydrate_inbox_session(inner: &Arc<Inner>, client: ActiveRuntime, session_id: String) {
+    if inner.read_view(&session_id).is_some() {
+        spawn_open(inner, client, session_id);
+    } else {
+        // A retained closed session must not keep a stale transcript missing
+        // the delivered row; the next open rehydrates history.
+        inner
+            .store
+            .write()
+            .expect("store lock")
+            .warm
+            .remove(&session_id);
+    }
+}
+
+fn publish_inbox_snapshot(inner: &Arc<Inner>, session_id: &str) {
+    if is_draft_session(session_id) {
+        return;
+    }
+    let items = inner
+        .inbox_tracker
+        .lock()
+        .expect("inbox tracker lock")
+        .visible_items(session_id);
+    inner.emit(EngineUpdate::Inbox {
+        session_id: session_id.to_string(),
+        items,
+        error: None,
+    });
+}
+
 fn spawn_inbox_refresh(inner: &Arc<Inner>, client: ActiveRuntime, session_id: String) {
     if is_draft_session(&session_id) {
         return;
     }
+    let generation = inner
+        .inbox_tracker
+        .lock()
+        .expect("inbox tracker lock")
+        .begin_refresh(&session_id);
     let inner = inner.clone();
     tokio::spawn(async move {
         match client.list_inbox(&session_id).await {
-            Ok(items) => inner.emit(EngineUpdate::Inbox {
-                session_id,
-                items,
-                error: None,
-            }),
-            Err(error) => inner.emit(EngineUpdate::Inbox {
-                session_id,
-                items: Vec::new(),
-                error: Some(error.to_string()),
-            }),
+            Ok(items) => {
+                let published = inner
+                    .inbox_tracker
+                    .lock()
+                    .expect("inbox tracker lock")
+                    .apply_snapshot(&session_id, generation, &items);
+                if let Some(items) = published {
+                    inner.emit(EngineUpdate::Inbox {
+                        session_id,
+                        items,
+                        error: None,
+                    });
+                }
+            }
+            Err(error) => {
+                let (current, items) = {
+                    let tracker = inner
+                        .inbox_tracker
+                        .lock()
+                        .expect("inbox tracker lock");
+                    (
+                        tracker.current_refresh(&session_id, generation),
+                        tracker.visible_items(&session_id),
+                    )
+                };
+                if current {
+                    inner.emit(EngineUpdate::Inbox {
+                        session_id,
+                        items,
+                        error: Some(error.to_string()),
+                    });
+                }
+            }
         }
     });
 }
@@ -5540,20 +5955,14 @@ fn spawn_catalog(inner: &Arc<Inner>, client: ActiveRuntime, session_id: String) 
                 selected_client.selected_model(&selected_session).await
             }
         };
-        let (models, default_model, selected_model) = tokio::join!(
-            client.list_models(&directory),
-            client.default_model(&directory),
-            selected
-        );
-        let (models, default_model, selected_model) = match (models, default_model, selected_model)
-        {
-            (Ok(models), Ok(default_model), Ok(selected_model)) => {
+        let (catalog, selected_model) = tokio::join!(catalog_snapshot(&client, &directory), selected);
+        let (models, default_model, selected_model) = match (catalog, selected_model) {
+            (Ok((models, default_model)), Ok(selected_model)) => {
                 (models, default_model, selected_model)
             }
-            (models, default_model, selected_model) => {
-                let error = models
+            (catalog, selected_model) => {
+                let error = catalog
                     .err()
-                    .or_else(|| default_model.err())
                     .or_else(|| selected_model.err())
                     .map(|error| error.to_string());
                 inner.emit(EngineUpdate::Catalog {
@@ -5591,13 +6000,12 @@ fn spawn_catalog(inner: &Arc<Inner>, client: ActiveRuntime, session_id: String) 
 fn spawn_global_catalog(inner: &Arc<Inner>, client: ActiveRuntime, directory: String) {
     let inner = inner.clone();
     tokio::spawn(async move {
-        let (models, default_model, agents) = tokio::join!(
-            client.list_models(&directory),
-            client.default_model(&directory),
+        let (catalog, agents) = tokio::join!(
+            catalog_snapshot(&client, &directory),
             client.list_agents(&directory)
         );
-        match (models, default_model) {
-            (Ok(models), Ok(default_model)) => {
+        match catalog {
+            Ok((models, default_model)) => {
                 inner.emit(EngineUpdate::Catalog {
                     session_id: String::new(),
                     models,
@@ -5606,11 +6014,8 @@ fn spawn_global_catalog(inner: &Arc<Inner>, client: ActiveRuntime, directory: St
                     error: None,
                 });
             }
-            (models, default_model) => {
-                let error = models
-                    .err()
-                    .or_else(|| default_model.err())
-                    .map(|error| error.to_string());
+            Err(error) => {
+                let error = Some(error.to_string());
                 inner.emit(EngineUpdate::Catalog {
                     session_id: String::new(),
                     models: Vec::new(),
@@ -5621,6 +6026,73 @@ fn spawn_global_catalog(inner: &Arc<Inner>, client: ActiveRuntime, directory: St
             }
         }
     });
+}
+
+/// How many `/api/model` polls one catalog load may make while OpenCode's
+/// per-directory provider catalog warms up.
+const CATALOG_SETTLE_ATTEMPTS: usize = 10;
+const CATALOG_SETTLE_DELAY: Duration = Duration::from_millis(60);
+
+/// Model identity, provider and capabilities, in an order-independent form.
+fn catalog_signature(models: &[ModelInfo]) -> Vec<String> {
+    let mut signature: Vec<String> = models
+        .iter()
+        .map(|model| {
+            format!(
+                "{}::{}::{}::{:?}::{:?}::{:?}",
+                model.provider_id,
+                model.id,
+                model.name,
+                model.context_limit,
+                model.variant,
+                model.variants,
+            )
+        })
+        .collect();
+    signature.sort();
+    signature
+}
+
+/// OpenCode builds each location's provider/model catalog asynchronously: the
+/// first `/api/model` for an unseen directory answers `data: []`, then can
+/// expose intermediate provider sets (for example only `opencode`/`openai`)
+/// before the subscription providers appear. Poll a bounded number of times
+/// until two consecutive non-empty snapshots agree, so Vela does not freeze a
+/// warm-up snapshot into its only catalog. If the catalog never settles (or is
+/// legitimately empty) the latest snapshot is returned after the cap.
+async fn settled_models(
+    client: &ActiveRuntime,
+    directory: &str,
+) -> vela_core::runtime::RuntimeResult<Vec<ModelInfo>> {
+    let mut previous = None;
+    let mut latest = Vec::new();
+    for attempt in 0..CATALOG_SETTLE_ATTEMPTS {
+        latest = client.list_models(directory).await?;
+        if !latest.is_empty() {
+            let signature = catalog_signature(&latest);
+            if previous.as_ref() == Some(&signature) {
+                return Ok(latest);
+            }
+            previous = Some(signature);
+        }
+        if attempt + 1 < CATALOG_SETTLE_ATTEMPTS {
+            tokio::time::sleep(CATALOG_SETTLE_DELAY).await;
+        }
+    }
+    Ok(latest)
+}
+
+/// Read the catalog's default only after the provider list has settled:
+/// `/api/model/default` also answers `data: null` while the same warm-up is
+/// in flight, and pairing that early answer with the full model list would
+/// leave a fresh picker without a selected model.
+async fn catalog_snapshot(
+    client: &ActiveRuntime,
+    directory: &str,
+) -> vela_core::runtime::RuntimeResult<(Vec<ModelInfo>, Option<ModelInfo>)> {
+    let models = settled_models(client, directory).await?;
+    let default_model = client.default_model(directory).await?;
+    Ok((models, default_model))
 }
 
 fn spawn_file_job(
@@ -5857,8 +6329,42 @@ fn now() -> i64 {
 
 #[cfg(test)]
 mod tool_input_path_tests {
-    use super::tool_input_file_paths;
+    use super::{prompt_delivery_with_pending_queue, tool_input_file_paths};
     use serde_json::json;
+
+    #[test]
+    fn pending_queue_prevents_new_prompts_from_steering_ahead() {
+        assert_eq!(
+            prompt_delivery_with_pending_queue(None, true, false, false).as_deref(),
+            Some("queue")
+        );
+        assert_eq!(
+            prompt_delivery_with_pending_queue(Some("steer".into()), true, false, false)
+                .as_deref(),
+            Some("queue")
+        );
+        assert_eq!(
+            prompt_delivery_with_pending_queue(Some("steer".into()), true, true, false)
+                .as_deref(),
+            Some("steer"),
+            "an explicit steer during a live turn keeps steering semantics"
+        );
+        assert_eq!(
+            prompt_delivery_with_pending_queue(Some("steer".into()), true, false, true)
+                .as_deref(),
+            Some("steer"),
+            "local recovery Send now retries keep their explicit delivery"
+        );
+        assert_eq!(
+            prompt_delivery_with_pending_queue(None, false, false, false),
+            None
+        );
+        assert_eq!(
+            prompt_delivery_with_pending_queue(Some("queue".into()), true, false, false)
+                .as_deref(),
+            Some("queue")
+        );
+    }
 
     #[test]
     fn tool_input_paths_cover_common_keys_nested_arrays_and_http_values() {

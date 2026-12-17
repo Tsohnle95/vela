@@ -63,6 +63,50 @@ hard cap of 200 pages of 200 messages. If a continuation cursor remains after
 the cap, the current implementation returns the partial history; the cap is a
 known limitation, not a completeness guarantee.
 
+`/api/model` warms each location's provider catalog asynchronously: the first
+response for an unseen directory can be `data: []`, and later polls can expose
+intermediate provider sets before the full catalog exists. A catalog load
+therefore polls a bounded number of times until two consecutive non-empty
+snapshots agree before publishing `Catalog`; a single early response is not
+authoritative. The UI also re-requests the catalog when the model picker opens
+(throttled), because provider authorization can change outside Vela.
+
+The runtime capability manifest reports per-chip runtime-inbox actions
+separately from the hidden `steering` follow-up preference: OpenCode
+advertises `inbox_steer` and `inbox_cancel` for the inbox steer/cancel API,
+while `steering` remains off for the follow-up behavior setting.
+
+Both adapters filter internal `<background-result kind="subagent" ...>`
+envelopes out of runtime inbox/queue lists before publishing `InboxItem`s
+(shared parser in `vela-core::runtime`); other `background-result` kinds and
+ordinary prompts remain visible. Any adapter that maps a runtime queue to
+`InboxItem` must apply the same filter.
+
+OpenCode V2 reports inbox work through `session.inbox.enqueued`,
+`session.inbox.delivered`, and `session.inbox.cancelled`. `enqueued` carries the
+full user/synthetic `item` payload; `delivered` and `cancelled` carry only
+`inboxID`, which is also the canonical message ID for the delivered row.
+OpenCode does not emit `message.updated` for inbox delivery. Vela's event parser
+normalizes all three into typed `InboxEnqueued`/`InboxDelivered`/`InboxCancelled`
+events across current `type`/`data`, numbered suffixes, legacy SSE
+`event`/`properties`, and nested `payload` envelopes. The engine tracks ordered
+pending items, user-visible queue state, delivery metadata, and delivered/
+cancelled tombstones from these events and publishes `EngineUpdate::Inbox`
+immediately; HTTP inbox lists are reconciliation reads only and are filtered
+through the same tracker so a stale list cannot resurrect a delivered chip.
+Synthetic, control, and subagent background-result inputs retain delivery
+metadata without rendering as queued user prompts. The engine resolves delivery
+metadata and materializes the canonical `MessageUpsert` row (with a
+history-re-read fallback when metadata was missed).
+The `POST /api/session/{id}/prompt` response is the admitted inbox item and its
+`id` is retained as a metadata fallback. HTTP 409 from an inbox mutation maps to
+`RuntimeError::Conflict`; OpenCode returns it when `Send now` targets an item
+that was already delivered, cancelled, or moved to steer. OpenCode defaults an
+omitted `delivery` to `steer`, and its runner promotes pending `steer` items
+ahead of queued next-turn prompts. Callers preserving queue order must therefore
+send `delivery: "queue"` whenever queued items already exist; a normal prompt
+with omitted delivery must not be used while pending queued work remains.
+
 When adding a protocol call, keep request construction, response parsing, error
 mapping, and a parser/fixture test together. Do not leak raw protocol `Value`s
 into the engine unless the engine explicitly owns normalization (for example,

@@ -28,15 +28,27 @@ impl EventEnvelope {
     pub fn parse_at(value: &Value, received_at: i64) -> Option<Self> {
         let payload = value
             .get("payload")
-            .filter(|payload| payload.get("type").is_some())
+            .filter(|payload| payload.get("type").is_some() || payload.get("event").is_some())
+            .or_else(|| {
+                value
+                    .get("payload")
+                    .and_then(|wrapper| wrapper.get("payload"))
+                    .filter(|payload| {
+                        payload.get("type").is_some() || payload.get("event").is_some()
+                    })
+            })
             .unwrap_or(value);
-        let raw_type = payload.get("type").and_then(Value::as_str)?;
+        let raw_type = payload
+            .get("type")
+            .or_else(|| payload.get("event"))
+            .and_then(Value::as_str)?;
         let event_type = normalize_type(raw_type);
         let data = value
             .get("data")
             .or_else(|| value.get("properties"))
             .cloned()
             .or_else(|| payload.get("data").cloned())
+            .or_else(|| payload.get("properties").cloned())
             .unwrap_or_else(|| Value::Object(Default::default()));
         let directory = value
             .pointer("/location/directory")
@@ -94,6 +106,34 @@ pub struct PermissionRequest {
     pub resources: Vec<String>,
     #[serde(default)]
     pub message: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InboxInputKind {
+    #[default]
+    User,
+    Synthetic,
+    /// Non-prompt control items ("compaction", "move") that still have inbox
+    /// lifecycle events but never become transcript rows.
+    Other,
+}
+
+/// One queued/synthetic runtime input carried by inbox lifecycle events.
+///
+/// OpenCode emits the full item on `session.inbox.enqueued` but only the
+/// `inboxID` on `session.inbox.delivered`. The engine caches this metadata so
+/// delivery can materialize the canonical transcript row.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxInput {
+    #[serde(default)]
+    pub kind: InboxInputKind,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    #[serde(default)]
+    pub delivery: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -301,6 +341,23 @@ pub enum AgentEvent {
         error: Option<String>,
         at: i64,
     },
+    InboxEnqueued {
+        session_id: String,
+        inbox_id: String,
+        input: Option<InboxInput>,
+        at: i64,
+    },
+    InboxDelivered {
+        session_id: String,
+        inbox_id: String,
+        input: Option<InboxInput>,
+        at: i64,
+    },
+    InboxCancelled {
+        session_id: String,
+        inbox_id: String,
+        at: i64,
+    },
     MessageUpsert {
         session_id: String,
         message: Message,
@@ -388,6 +445,9 @@ impl AgentEvent {
             | Self::CompactionEnded { session_id, .. }
             | Self::CompactionFailed { session_id, .. }
             | Self::SkillActivated { session_id, .. }
+            | Self::InboxEnqueued { session_id, .. }
+            | Self::InboxDelivered { session_id, .. }
+            | Self::InboxCancelled { session_id, .. }
             | Self::MessageUpsert { session_id, .. }
             | Self::MessageRemoved { session_id, .. }
             | Self::PartUpsert { session_id, .. }
@@ -770,6 +830,83 @@ pub fn parse_envelope(envelope: &EventEnvelope) -> AgentEvent {
             error: structured_message(data.get("error")),
             at,
         },
+        "session.inbox.enqueued" => {
+            let item = data.get("item");
+            let session_id = session_id
+                .clone()
+                .or_else(|| item.and_then(inbox_item_session_id))
+                .unwrap_or_default();
+            let inbox_id = string_at(data, &["inboxID", "inbox_id", "inboxId", "id"])
+                .or_else(|| item.and_then(|item| string_at(item, &["id", "inboxID"])))
+                .unwrap_or_default();
+            if session_id.is_empty() || inbox_id.is_empty() {
+                AgentEvent::Unknown {
+                    event_type: envelope.event_type.clone(),
+                }
+            } else {
+                let input = item.and_then(|item| {
+                    inbox_input_from_json(
+                        item,
+                        data.get("delivery").or_else(|| item.get("delivery")),
+                    )
+                });
+                AgentEvent::InboxEnqueued {
+                    session_id,
+                    inbox_id,
+                    input,
+                    at,
+                }
+            }
+        }
+        "session.inbox.delivered" => {
+            let item = data.get("item");
+            let session_id = session_id
+                .clone()
+                .or_else(|| item.and_then(inbox_item_session_id))
+                .unwrap_or_default();
+            let inbox_id = string_at(data, &["inboxID", "inbox_id", "inboxId", "id"])
+                .or_else(|| item.and_then(|item| string_at(item, &["id", "inboxID"])))
+                .unwrap_or_default();
+            if session_id.is_empty() || inbox_id.is_empty() {
+                AgentEvent::Unknown {
+                    event_type: envelope.event_type.clone(),
+                }
+            } else {
+                let input = item.and_then(|item| {
+                    inbox_input_from_json(
+                        item,
+                        data.get("delivery").or_else(|| item.get("delivery")),
+                    )
+                });
+                AgentEvent::InboxDelivered {
+                    session_id,
+                    inbox_id,
+                    input,
+                    at,
+                }
+            }
+        }
+        "session.inbox.cancelled" => {
+            let item = data.get("item");
+            let session_id = session_id
+                .clone()
+                .or_else(|| item.and_then(inbox_item_session_id))
+                .unwrap_or_default();
+            let inbox_id = string_at(data, &["inboxID", "inbox_id", "inboxId", "id"])
+                .or_else(|| item.and_then(|item| string_at(item, &["id", "inboxID"])))
+                .unwrap_or_default();
+            if session_id.is_empty() || inbox_id.is_empty() {
+                AgentEvent::Unknown {
+                    event_type: envelope.event_type.clone(),
+                }
+            } else {
+                AgentEvent::InboxCancelled {
+                    session_id,
+                    inbox_id,
+                    at,
+                }
+            }
+        }
         "message.updated" => {
             let info = data.get("info").unwrap_or(data);
             match message_from_json(info) {
@@ -895,6 +1032,74 @@ pub fn parse_envelope(envelope: &EventEnvelope) -> AgentEvent {
             event_type: other.to_string(),
         },
     }
+}
+
+fn inbox_item_session_id(item: &Value) -> Option<String> {
+    string_at(item, &["sessionID", "session_id", "sessionId"])
+}
+
+fn inbox_input_from_json(item: &Value, delivery: Option<&Value>) -> Option<InboxInput> {
+    let payload = item.get("payload").unwrap_or(item);
+    let kind = match item
+        .get("type")
+        .or_else(|| payload.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("user")
+    {
+        "user" => InboxInputKind::User,
+        "synthetic" | "system" => InboxInputKind::Synthetic,
+        _ => InboxInputKind::Other,
+    };
+    let text = payload
+        .get("text")
+        .and_then(Value::as_str)
+        .or_else(|| item.get("text").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_string();
+    let attachments = attachment_names_from_json(
+        payload
+            .get("files")
+            .or_else(|| item.get("files"))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice),
+    );
+    let delivery = delivery
+        .and_then(Value::as_str)
+        .or_else(|| item.get("delivery").and_then(Value::as_str))
+        .or_else(|| payload.get("delivery").and_then(Value::as_str))
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    Some(InboxInput {
+        kind,
+        text,
+        attachments,
+        delivery,
+    })
+}
+
+pub(crate) fn attachment_names_from_json(files: Option<&[Value]>) -> Vec<String> {
+    files
+        .into_iter()
+        .flatten()
+        .filter_map(|file| {
+            let raw = match file {
+                Value::String(name) => Some(name.clone()),
+                Value::Object(_) => string_at(file, &["name"])
+                    .or_else(|| string_at(file, &["path"]))
+                    .or_else(|| string_at(file, &["uri"])),
+                _ => None,
+            }?;
+            if raw.starts_with("data:") || raw.starts_with("media:") {
+                return None;
+            }
+            let trimmed = raw.split(['?', '#']).next().unwrap_or(&raw);
+            let name = trimmed
+                .rsplit(['/', '\\'])
+                .find(|part| !part.is_empty())
+                .unwrap_or(trimmed);
+            (!name.is_empty()).then(|| name.to_string())
+        })
+        .collect()
 }
 
 fn session_summary(value: &Value) -> Option<SessionSummary> {
@@ -1246,6 +1451,144 @@ mod tests {
             AgentEvent::PartUpsert { part, .. } => assert_eq!(part.id, "p1"),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn accepts_legacy_event_and_nested_payload_envelopes() {
+        let legacy = serde_json::json!({
+            "event": "session.inbox.delivered.3",
+            "properties": { "sessionID": "s1", "inboxID": "msg_legacy" }
+        });
+        match parse_event(&legacy).unwrap() {
+            AgentEvent::InboxDelivered {
+                session_id,
+                inbox_id,
+                ..
+            } => {
+                assert_eq!(session_id, "s1");
+                assert_eq!(inbox_id, "msg_legacy");
+            }
+            other => panic!("unexpected legacy event: {other:?}"),
+        }
+        let nested = serde_json::json!({
+            "payload": {
+                "payload": {
+                    "type": "session.inbox.cancelled.2",
+                    "data": { "sessionID": "s2", "inboxID": "msg_nested" }
+                }
+            }
+        });
+        match parse_event(&nested).unwrap() {
+            AgentEvent::InboxCancelled {
+                session_id,
+                inbox_id,
+                ..
+            } => {
+                assert_eq!(session_id, "s2");
+                assert_eq!(inbox_id, "msg_nested");
+            }
+            other => panic!("unexpected nested event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_inbox_enqueued_delivered_and_cancelled_lifecycle() {
+        let enqueued = parse_event(&serde_json::json!({
+            "type":"session.inbox.enqueued","created":20,
+            "data":{
+                "sessionID":"ses_1","inboxID":"msg_queue","delivery":"queue",
+                "item":{
+                    "id":"msg_queue","sessionID":"ses_1","type":"user","delivery":"queue",
+                    "payload":{
+                        "text":"queued prompt",
+                        "files":[
+                            {"name":"shot.png","mime":"image/png"},
+                            {"uri":"file:///tmp/notes.md"},
+                            {"uri":"data:image/png;base64,AAAA"}
+                        ]
+                    },
+                    "time":{"created":19}
+                }
+            }
+        }))
+        .unwrap();
+        match enqueued {
+            AgentEvent::InboxEnqueued {
+                session_id,
+                inbox_id,
+                input: Some(input),
+                at,
+            } => {
+                assert_eq!(session_id, "ses_1");
+                assert_eq!(inbox_id, "msg_queue");
+                assert_eq!(at, 20);
+                assert_eq!(input.kind, InboxInputKind::User);
+                assert_eq!(input.text, "queued prompt");
+                assert_eq!(input.attachments, ["shot.png", "notes.md"]);
+                assert_eq!(input.delivery.as_deref(), Some("queue"));
+            }
+            other => panic!("unexpected enqueued event: {other:?}"),
+        }
+
+        let synthetic = parse_event(&serde_json::json!({
+            "type":"session.inbox.enqueued","created":21,
+            "data":{
+                "sessionID":"ses_1","inboxID":"msg_plan",
+                "item":{"type":"synthetic","payload":{"text":"<system-reminder>Plan</system-reminder>","description":"Plan mode"}}
+            }
+        }))
+        .unwrap();
+        match synthetic {
+            AgentEvent::InboxEnqueued { input: Some(input), .. } => {
+                assert_eq!(input.kind, InboxInputKind::Synthetic);
+                assert_eq!(input.text, "<system-reminder>Plan</system-reminder>");
+                assert_eq!(input.delivery, None);
+            }
+            other => panic!("unexpected synthetic event: {other:?}"),
+        }
+
+        let delivered = parse_event(&serde_json::json!({
+            "type":"session.inbox.delivered","created":30,
+            "data":{"sessionID":"ses_1","inboxID":"msg_queue"}
+        }))
+        .unwrap();
+        match delivered {
+            AgentEvent::InboxDelivered {
+                session_id,
+                inbox_id,
+                input,
+                at,
+            } => {
+                assert_eq!(session_id, "ses_1");
+                assert_eq!(inbox_id, "msg_queue");
+                assert_eq!(input, None);
+                assert_eq!(at, 30);
+            }
+            other => panic!("unexpected delivered event: {other:?}"),
+        }
+
+        let embedded = parse_event(&serde_json::json!({
+            "type":"session.inbox.delivered","created":31,
+            "data":{
+                "sessionID":"ses_1","inboxID":"msg_embedded",
+                "item":{"type":"user","payload":{"text":"from event"}}
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            embedded,
+            AgentEvent::InboxDelivered { input: Some(ref input), .. } if input.text == "from event"
+        ));
+
+        let cancelled = parse_event(&serde_json::json!({
+            "type":"session.inbox.cancelled","created":32,
+            "data":{"sessionID":"ses_1","inboxID":"msg_queue"}
+        }))
+        .unwrap();
+        assert!(matches!(
+            cancelled,
+            AgentEvent::InboxCancelled { ref inbox_id, .. } if inbox_id == "msg_queue"
+        ));
     }
 
     #[test]

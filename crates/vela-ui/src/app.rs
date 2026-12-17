@@ -48,6 +48,8 @@ use crate::theme::{
 
 const SIDEBAR_MIN_WIDTH: f32 = AURORA_SIDEBAR_WIDTH;
 const SIDEBAR_MAX_WIDTH: f32 = 520.0;
+/// Minimum interval between picker-triggered model catalog refreshes.
+const PICKER_CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const CRISP_TAB_HEIGHT: f32 = 36.;
 const SIDEBAR_DEFAULT_WIDTH: f32 = AURORA_SIDEBAR_WIDTH;
 const AGENT_MIN_WIDTH: f32 = 280.0;
@@ -504,6 +506,16 @@ fn parse_slash_command(text: &str) -> Option<(String, String)> {
         rest[..boundary].to_owned(),
         rest[boundary..].trim_start().to_owned(),
     ))
+}
+
+/// Short basename for user-facing notices so toasts never echo raw paths.
+fn path_display_name(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or("Item")
+        .to_owned()
 }
 
 /// Source's `sessionLabel`: title, then the directory basename, then the
@@ -1187,6 +1199,12 @@ struct VelaApp {
     todos_collapsed: bool,
     usage: Option<SessionUsage>,
     active_id: Option<String>,
+    /// Open conversation tabs inside the current workspace. Subagent rows
+    /// open their child conversation alongside the parent instead of replacing
+    /// the only open conversation.
+    conversation_tabs: Vec<String>,
+    /// Internal navigation within `conversation_tabs` must not clear them.
+    conversation_tab_switch: bool,
     #[cfg(test)]
     test_workspace_directory: Option<String>,
     panels: crate::panels::Panels,
@@ -1438,6 +1456,10 @@ struct VelaApp {
     runtime_feedback: String,
     selected_agent: Option<String>,
     catalog_session: Option<String>,
+    /// Last time opening the model picker requested a catalog refresh.
+    catalog_picker_refresh: Option<Instant>,
+    #[cfg(test)]
+    catalog_refresh_requests: usize,
     provider_catalog: ProviderCatalog,
     provider_forms: HashMap<String, ProviderFormHandle>,
     provider_oauth_forms: HashMap<String, crate::provider_oauth::OAuthHandle>,
@@ -1500,6 +1522,10 @@ struct VelaApp {
     settings_open: bool,
     inbox_scroll: crate::scroll::AutoScrollHandle,
     inbox: Vec<InboxItem>,
+    /// Multi-message queue cards start collapsed; single cards need no state.
+    inbox_expanded: bool,
+    /// Inline edit of one queued row, if any.
+    inbox_edit: Option<inbox::InboxEdit>,
     /// Last runtime queue seen per session. The engine refreshes on demand;
     /// keeping the snapshot avoids an empty queue strip during a swap.
     inbox_cache: HashMap<String, Vec<InboxItem>>,
@@ -2380,6 +2406,9 @@ impl VelaApp {
             runtime_feedback: String::new(),
             selected_agent: None,
             catalog_session: None,
+            catalog_picker_refresh: None,
+            #[cfg(test)]
+            catalog_refresh_requests: 0,
             provider_catalog: ProviderCatalog::default(),
             provider_forms: HashMap::new(),
             provider_oauth_forms: HashMap::new(),
@@ -2430,6 +2459,8 @@ impl VelaApp {
             settings_open: false,
             inbox_scroll: crate::scroll::AutoScrollHandle::default(),
             inbox: Vec::new(),
+            inbox_expanded: false,
+            inbox_edit: None,
             inbox_cache: HashMap::new(),
             inbox_session: None,
             forms,
@@ -2452,6 +2483,8 @@ impl VelaApp {
             agent_mode: false,
             sidebar_before_agent_mode: None,
             hidden_agent_anchor: None,
+            conversation_tabs: Vec::new(),
+            conversation_tab_switch: false,
             panel_tile_lists: HashMap::new(),
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
             crisp_more: HashSet::new(),
@@ -2804,10 +2837,6 @@ impl VelaApp {
                                 );
                                 self.stick = true;
                             }
-                            let opened = directory.clone();
-                            self.toasts.update(cx, |toasts, cx| {
-                                toasts.push(format!("Opened {opened}"), false, cx)
-                            });
                         }
                         Err(error) => {
                             if let Some((_, text, files)) = self.pending_prompt_after_session
@@ -3358,7 +3387,7 @@ impl VelaApp {
                     }
                     if let Some(error) = error.as_ref() {
                         self.toasts.update(cx, |toasts, cx| {
-                            toasts.push(format!("Failed to save {}: {error}", owner.rel), true, cx);
+                            toasts.push(format!("Failed to save file: {error}"), true, cx);
                         });
                     }
                     if owner.workspace == self.document_workspace() {
@@ -3437,6 +3466,13 @@ impl VelaApp {
                 }
                 if self.active_id.as_deref() == Some(session_id.as_str()) {
                     self.inbox = items;
+                    if self.inbox_edit.as_ref().is_some_and(|edit| {
+                        !edit.local
+                            && edit.session_id == session_id
+                            && !self.inbox.iter().any(|item| item.id == edit.item_id)
+                    }) {
+                        self.inbox_edit = None;
+                    }
                 }
                 cx.notify();
             }
@@ -3809,6 +3845,7 @@ impl VelaApp {
         self.sessions = Arc::new(self.engine.sessions());
         self.refresh_session_filter();
         self.catalog_session = None;
+        self.catalog_picker_refresh = None;
         self.models.clear();
         self.agents.clear();
         self.selected_model = None;
@@ -3901,11 +3938,10 @@ impl VelaApp {
             self.start_file_workspace(path, cx);
             return;
         }
-        if let Some(existing) = self
-            .sessions
-            .iter()
-            .find(|session| session.directory == path)
-        {
+        if let Some(existing) = self.sessions.iter().find(|session| {
+            session_sidebar::session_visible_in_sidebar(session)
+                && session.directory == path
+        }) {
             let id = existing.id.clone();
             self.open_session(id, cx);
         } else {
@@ -3946,9 +3982,6 @@ impl VelaApp {
                         ));
                         app.open_session(file.session_id, cx);
                         app.sidebar_tab = SidebarTab::Files;
-                        app.toasts.update(cx, |toasts, cx| {
-                            toasts.push(format!("Opened {}", file.path), false, cx)
-                        });
                     }
                     Err(error) => {
                         app.error = Some(format!("Could not open file: {error}"));
@@ -4035,14 +4068,22 @@ impl VelaApp {
                     }
                     None => {
                         self.toasts.update(cx, |toasts, cx| {
-                            toasts.push(format!("{path} is not available"), true, cx)
+                            toasts.push(
+                                format!("{} is not available", path_display_name(&path)),
+                                true,
+                                cx,
+                            )
                         });
                     }
                 }
                 continue;
             }
             self.toasts.update(cx, |toasts, cx| {
-                toasts.push(format!("{path} is not available"), true, cx)
+                toasts.push(
+                    format!("{} is not available", path_display_name(&path)),
+                    true,
+                    cx,
+                )
             });
         }
     }
@@ -4508,6 +4549,10 @@ impl VelaApp {
         if self.agent_tui.menu.as_deref() == Some(session) {
             self.agent_tui.menu = None;
         }
+        if self.agent_tui.subagent_menu.as_deref() == Some(session) {
+            self.agent_tui.subagent_menu = None;
+            self.agent_tui.subagent_hover = None;
+        }
     }
 
     pub(super) fn forget_panel_widgets(&mut self, session: &str) {
@@ -4565,6 +4610,7 @@ impl VelaApp {
     fn finish_close_panel(&mut self, session: String, cx: &mut Context<Self>) {
         self.flush_autosave(cx);
         self.clear_agent_menu_for(&session);
+        self.conversation_tabs.retain(|tab| tab != &session);
         let was_active = self.active_id.as_deref() == Some(session.as_str());
         if self.settings.compaction_baselines.remove(&session).is_some() {
             self.persist_preferences(cx);
@@ -4650,7 +4696,55 @@ impl VelaApp {
         self.show_session(id, true, cx);
     }
 
+    /// Open a subagent conversation as a new tab in the active workspace while
+    /// keeping the parent conversation in its own tab.
+    fn open_subagent_tab(
+        &mut self,
+        child_id: String,
+        root_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(current) = self.active_id.clone()
+            && self.conversation_tabs.is_empty()
+        {
+            self.conversation_tabs.push(current);
+        }
+        if root_id != child_id
+            && !self.conversation_tabs.iter().any(|id| id == &root_id)
+        {
+            self.conversation_tabs.insert(0, root_id);
+        }
+        if !self.conversation_tabs.iter().any(|id| id == &child_id) {
+            self.conversation_tabs.push(child_id.clone());
+        }
+        self.agent_tui.subagent_menu = None;
+        self.agent_tui.subagent_hover = None;
+        self.agent_tui.menu = None;
+        self.conversation_tab_switch = true;
+        self.show_session(child_id, true, cx);
+        self.conversation_tab_switch = false;
+    }
+
+    pub(super) fn activate_conversation_tab(
+        &mut self,
+        id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_id.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        if !self.conversation_tabs.iter().any(|tab| tab == &id) {
+            self.conversation_tabs.push(id.clone());
+        }
+        self.conversation_tab_switch = true;
+        self.show_session(id, true, cx);
+        self.conversation_tab_switch = false;
+    }
+
     fn show_session(&mut self, id: String, replace_active: bool, cx: &mut Context<Self>) {
+        if !self.conversation_tab_switch {
+            self.conversation_tabs.clear();
+        }
         if self.is_crisp() {
             self.crisp_history.visit(self.active_id.as_deref(), &id);
         }
@@ -4779,7 +4873,11 @@ impl VelaApp {
         self.clear_provider_forms(cx);
         self.picker = None;
         self.inbox = self.inbox_cache.get(&id).cloned().unwrap_or_default();
+        self.inbox_expanded = false;
+        self.inbox_edit = None;
         self.inbox_session = None;
+        self.agent_tui.subagent_menu = None;
+        self.agent_tui.subagent_hover = None;
         self.sass = self.engine.sass_watch_state(&id);
         self.preview_notice = None;
         self.preview_menu = None;
@@ -8633,10 +8731,26 @@ impl VelaApp {
         true
     }
 
-    /// Request the catalog the first time a page that lists models opens.
+    /// Ask for a fresh catalog when a page that lists models opens.
+    ///
+    /// This is deliberately not gated on `models` being empty. OpenCode can
+    /// answer one `/api/model` call with an empty or partially warmed catalog,
+    /// and provider authorization can change outside Vela (for example in the
+    /// OpenCode app), so a non-empty list can still be stale. Repeated
+    /// openings are throttled so toggling the picker cannot spam the runtime;
+    /// session/provider loads still request immediately.
     fn ensure_catalog(&mut self) {
-        if !self.models.is_empty() {
+        let now = Instant::now();
+        if self
+            .catalog_picker_refresh
+            .is_some_and(|last| now.duration_since(last) < PICKER_CATALOG_REFRESH_INTERVAL)
+        {
             return;
+        }
+        self.catalog_picker_refresh = Some(now);
+        #[cfg(test)]
+        {
+            self.catalog_refresh_requests += 1;
         }
         if let Some(session) = self.active_id.clone() {
             self.engine.load_catalog(session);
@@ -8998,17 +9112,20 @@ impl VelaApp {
         }
         let files = self.take_prompt_files(&text);
         self.request_turn_anchor(&id, &text);
-        let delivery = self
-            .phase
-            .is_active()
-            .then_some(self.settings.follow_up_behavior);
-        if delivery == Some(vela_engine::message_queue::FollowUpBehavior::Queue) {
-            // The submitted prompt moves out of the composer immediately, so
-            // say where it went instead of leaving only the small queue strip.
-            let preview = inbox::first_line(&text);
-            self.toasts
-                .update(cx, |toasts, cx| toasts.push(format!("Queued: {preview}"), false, cx));
-        }
+        // If queued work already exists, a new prompt joins behind it even when
+        // the transcript's phase briefly appears idle between turns. Sending
+        // without a delivery would let OpenCode's default "steer" priority jump
+        // the queue whenever no steerable turn is active.
+        let has_pending_queue = self.inbox.iter().any(|item| {
+            item.session_id == id && item.delivery != "steer"
+        }) || self.has_local_queue();
+        let delivery = if self.phase.is_active() {
+            Some(self.settings.follow_up_behavior)
+        } else if has_pending_queue {
+            Some(vela_engine::message_queue::FollowUpBehavior::Queue)
+        } else {
+            None
+        };
         self.engine
             .prompt_with_behavior(id.clone(), text, files, delivery);
         self.engine.set_draft(id.clone(), String::new());
@@ -9184,6 +9301,16 @@ impl VelaApp {
                 .unwrap_or(0);
             self.choose_agent(self.agents[next].clone(), cx);
             self.picker_anchors.pending = None;
+            cx.stop_propagation();
+            return;
+        }
+        if keystroke.key == "enter"
+            && !keystroke.modifiers.shift
+            && (keystroke.modifiers.platform || keystroke.modifiers.control)
+            && self.active_id.is_some()
+            && (!self.inbox.is_empty() || self.has_local_queue())
+        {
+            self.steer_all_queued(window, cx);
             cx.stop_propagation();
             return;
         }
@@ -10122,6 +10249,7 @@ impl VelaApp {
         } else {
             self.render_aurora_empty_state()
         };
+        let conversation_tabs = self.render_conversation_tabs(cx);
         div()
             .debug_selector(|| "aurora-conversation-column".into())
             .flex_1()
@@ -10130,6 +10258,7 @@ impl VelaApp {
             .w_full()
             .flex()
             .flex_col()
+            .child(conversation_tabs)
             .child(body)
             .child(self.render_aurora_composer_slot(window, cx))
             .into_any_element()
@@ -11126,7 +11255,11 @@ impl VelaApp {
                 if let Some(session) = activate.as_ref() {
                     app.activate_panel(session.clone(), cx);
                 }
-                app.reopen_session(target.clone(), cx);
+                if app.conversation_tabs.iter().any(|id| id == &target) {
+                    app.activate_conversation_tab(target.clone(), cx);
+                } else {
+                    app.reopen_session(target.clone(), cx);
+                }
             }));
         button = if compact {
             button.size(px(18.)).rounded(px(4.)).text_color(theme.faint)
@@ -11180,12 +11313,12 @@ impl VelaApp {
         let local_header = show_header || tui_session.is_some();
         let mut options = active_session.as_deref().filter(|_| local_header)
             .map(|session| self.render_agent_panel_options(session, cx));
-        let mut timer = (local_header && self.phase.is_active())
-            .then(|| turn_started_at_blocks(&self.blocks))
-            .flatten()
-            .map(|started| turn_timer_element(started, "agent-turn-timer".into(), &theme, !cx.reduce_motion()));
+        let mut subagent_pill = active_session.as_deref().filter(|_| local_header)
+            .map(|session| self.render_subagent_switcher(session, cx));
+        let has_header_controls = options.is_some() || subagent_pill.is_some();
         let body = if let Some(session) = tui_session.as_deref() {
             let header_options = options.take();
+            let header_pill = subagent_pill.take();
             // The header is painted after the terminal so its popup menu stays
             // above the TUI; the body reserves the same 34px row.
             let header = div()
@@ -11201,7 +11334,7 @@ impl VelaApp {
                 .bg(theme.agent)
                 .border_b_1()
                 .border_color(theme.border)
-                .when_some(timer.take(), |row, timer| row.child(timer))
+                .when_some(header_pill, |row, pill| row.child(pill))
                 .when_some(header_options, |row, options| row.child(options));
             div()
                 .relative()
@@ -11249,6 +11382,7 @@ impl VelaApp {
                         .into_any_element()
                 });
             let composer_measurement = cx.weak_entity();
+            let conversation_tabs = self.render_conversation_tabs(cx);
             div()
                 .relative()
                 .flex_1()
@@ -11259,8 +11393,9 @@ impl VelaApp {
                 // The header paints last so its menu stays above the list.
                 // Keep its space outside the scroll range, including when
                 // the first visible row is midway through a wrapped prompt.
-                .when(timer.is_some() || options.is_some(), |body| body.pt(px(34.)))
+                .when(has_header_controls, |body| body.pt(px(34.)))
                 .when_some(notice, |body, notice| body.child(notice))
+                .child(conversation_tabs)
                 .child(self.render_transcript(window, cx))
                 .child(self.forms.clone())
                 .child(composer_column(
@@ -11270,7 +11405,7 @@ impl VelaApp {
                 .child(self.render_picker(cx))
                 // Source keeps the agent header visible in both shell layouts:
                 // its options menu is part of the panel, not the window chrome.
-                .when(timer.is_some() || options.is_some(), |body| {
+                .when(has_header_controls, |body| {
                     let mut row = div()
                         .absolute()
                         .top_0()
@@ -11281,8 +11416,8 @@ impl VelaApp {
                         .flex()
                         .items_center()
                         .gap(px(7.));
-                    if let Some(timer) = timer.take() {
-                        row = row.child(timer);
+                    if let Some(pill) = subagent_pill.take() {
+                        row = row.child(pill);
                     }
                     if let Some(options) = options.take() {
                         row = row.child(options);
@@ -11316,6 +11451,9 @@ impl VelaApp {
                 }
                 if app.agent_tui.menu.is_some() {
                     app.close_agent_panel_menu(cx);
+                    cx.stop_propagation();
+                } else if app.subagent_menu_open() {
+                    app.close_subagent_menu(cx);
                     cx.stop_propagation();
                 } else if app.usage_open {
                     app.usage_open = false;
@@ -12740,7 +12878,7 @@ impl VelaApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 let (message, failed) = match result {
-                    Ok(()) => (format!("Saved message to {}", path.display()), false),
+                    Ok(()) => ("Message saved".to_owned(), false),
                     Err(error) => (format!("Could not save message: {error}"), true),
                 };
                 app.toasts.update(cx, |toasts, cx| toasts.push(message, failed, cx));
@@ -17038,6 +17176,7 @@ if let Some(anchor) = self.picker_anchors.take_pending() {
                 let newest = self
                     .sessions
                     .iter()
+                    .filter(|session| session_sidebar::session_visible_in_sidebar(session))
                     .max_by_key(|session| session.updated_at)
                     .map(|session| session.id.clone());
                 if let Some(id) = newest {
@@ -17372,6 +17511,11 @@ if let Some(anchor) = self.picker_anchors.take_pending() {
                     cx.stop_propagation();
                     return;
                 }
+                if event.keystroke.key == "escape" && this.subagent_menu_open() {
+                    this.close_subagent_menu(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape" && this.usage_open {
                     this.usage_open = false;
                     cx.notify();
@@ -17530,79 +17674,6 @@ fn aurora_greeting() -> &'static str {
         12..=17 => "Good afternoon",
         _ => "Good evening",
     }
-}
-
-/// The composer footer's effort label: `None` is the reference's "Default".
-fn format_turn_elapsed(elapsed_ms: i64) -> String {
-    let total = (elapsed_ms.max(0) / 1000) as u64;
-    let hours = total / 3600;
-    let minutes = (total % 3600) / 60;
-    let seconds = total % 60;
-    if hours > 0 {
-        format!("{hours}h {minutes:02}m")
-    } else if minutes > 0 {
-        format!("{minutes}m {seconds:02}s")
-    } else {
-        format!("{seconds}s")
-    }
-}
-
-/// Source's `findTurnStartedAt`: the latest user message's creation time, or
-/// the trailing assistant's when no user message is present.
-fn turn_started_at_blocks(blocks: &[Block]) -> Option<i64> {
-    let mut user = None;
-    let mut assistant = None;
-    for block in blocks {
-        match block.kind {
-            BlockKind::User => user = Some(block.created_at),
-            BlockKind::Assistant => assistant = Some(block.created_at),
-            _ => {}
-        }
-    }
-    user.or(assistant).filter(|at| *at > 0)
-}
-
-/// Source's header `TurnTimer`: an accent pill with a pulsing dot.
-fn turn_timer_element(started_at: i64, selector: String, theme: &Theme, animate: bool) -> AnyElement {
-    let elapsed = crate::browser_downloads::now_ms() - started_at;
-    div()
-        .id("agent-turn-timer")
-        .role(Role::Label)
-        .debug_selector(move || selector.clone())
-        .aria_label("Time since the current turn's prompt was sent")
-        .flex_shrink_0()
-        .ml(px(8.))
-        .px(px(9.))
-        .py(px(2.))
-        .rounded(px(999.))
-        .bg(theme.accent.opacity(0.12))
-        .text_color(theme.accent)
-        .text_size(px(11.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .child({
-            use gpui::AnimationExt;
-            let dot = div()
-                .size(px(5.))
-                .rounded(px(999.))
-                .bg(theme.accent);
-            if animate {
-                dot.with_animation(
-                    "agent-turn-timer-dot",
-                    gpui::Animation::new(Duration::from_millis(1200)).repeat(),
-                    |dot, progress| {
-                        let pulse = 1. - (2. * progress - 1.).abs();
-                        dot.opacity(0.45 + 0.55 * pulse)
-                    },
-                ).into_any_element()
-            } else {
-                dot.into_any_element()
-            }
-        })
-        .child(SharedString::from(format_turn_elapsed(elapsed)))
-        .into_any_element()
 }
 
 /// Source's permission dock button labels, in order.
@@ -23018,7 +23089,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn workspace_open_toasts_the_resolved_directory(cx: &mut gpui::TestAppContext) {
+    fn workspace_open_stays_silent_instead_of_toasting_the_path(cx: &mut gpui::TestAppContext) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -23042,9 +23113,12 @@ mod tests {
         });
         let texts = app.read_with(cx, |app, cx| app.toasts.read_with(cx, |toasts, _| toasts.texts()));
         assert!(
-            texts.iter().any(|text| text == "Opened /work/demo"),
-            "workspace open toasts the resolved directory"
+            texts.is_empty(),
+            "opening a workspace must not pop up a path toast: {texts:?}"
         );
+        assert_eq!(path_display_name("/Users/me/project/file.txt"), "file.txt");
+        assert_eq!(path_display_name("/Users/me/project/"), "project");
+        assert_eq!(path_display_name("/"), "Item");
         runtime.block_on(engine.shutdown_and_wait());
     }
 
@@ -26212,14 +26286,26 @@ mod tests {
         cx.run_until_parked();
         assert!(app.read_with(cx, |app, _| app.panels.contains("ses_open")));
         assert_eq!(app.read_with(cx, |app, _| app.filtered_sessions.len()), 2);
-        let more = cx
-            .debug_bounds("session-menu:ses_open")
-            .expect("open conversation exposes its options control");
-        cx.simulate_click(more.center(), gpui::Modifiers::default());
+        assert!(
+            cx.debug_bounds("session-menu:ses_open").is_none(),
+            "session rows no longer render an inline triple-dot menu"
+        );
+        assert!(
+            cx.debug_bounds("archive-session:ses_open").is_none(),
+            "session rows no longer render an inline archive button"
+        );
+        let row = cx
+            .debug_bounds("session-row-ses_open")
+            .expect("open conversation row");
+        cx.simulate_mouse_down(
+            row.center(),
+            gpui::MouseButton::Right,
+            gpui::Modifiers::default(),
+        );
         draw(cx);
         let close = cx
             .debug_bounds("session-menu-close")
-            .expect("open conversation exposes the close action in its menu");
+            .expect("right-click row menu exposes the close action");
         cx.simulate_click(close.center(), gpui::Modifiers::default());
         draw(cx);
         assert!(!app.read_with(cx, |app, _| app.panels.contains("ses_open")));
@@ -27736,6 +27822,107 @@ mod tests {
         runtime.block_on(engine.shutdown_and_wait());
     }
 
+    /// OpenCode can answer `/api/model` from a still-warming catalog, so the
+    /// model picker may hold a partial/free-only snapshot. Opening the picker
+    /// must request a fresh catalog even when `models` is non-empty, and the
+    /// settled response must reveal OpenCode Go's DeepSeek model.
+    #[gpui::test]
+    fn combined_picker_open_refreshes_a_stale_partial_catalog(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (engine, app, cx) = combined_picker_app(cx, &runtime);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        let free = combined_picker_model(
+            "opencode",
+            "deepseek-v4.1-flash-free",
+            "DeepSeek V4.1 Flash Free",
+            None,
+            Vec::new(),
+        );
+        app.update(cx, |app, _| {
+            app.models = vec![free.clone()];
+            app.selected_model = Some(free.clone());
+            app.catalog_session = Some("ses_picker".into());
+            app.catalog_picker_refresh = None;
+            app.catalog_refresh_requests = 0;
+            app.model_search = "deepseek".into();
+        });
+        draw(cx);
+
+        let trigger = cx.debug_bounds("model-picker").expect("model trigger");
+        cx.simulate_click(trigger.center(), gpui::Modifiers::default());
+        draw(cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.catalog_refresh_requests, 1,
+                "opening the picker refreshes a non-empty cached catalog"
+            );
+        });
+        let root_model = cx.debug_bounds("picker-root-model").expect("root model row");
+        cx.simulate_click(root_model.center(), gpui::Modifiers::default());
+        draw(cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.catalog_refresh_requests, 1,
+                "the model page in the same opening reuses the throttled refresh"
+            );
+        });
+        assert!(
+            cx.debug_bounds("model-row-opencode-go::deepseek-v4.1-flash").is_none(),
+            "the stale partial catalog does not show the subscription model yet"
+        );
+
+        // The pending engine catalog request resolves with the settled list.
+        let subscribed = combined_picker_model(
+            "opencode-go",
+            "deepseek-v4.1-flash",
+            "DeepSeek V4.1 Flash",
+            None,
+            Vec::new(),
+        );
+        app.update(cx, |app, cx| {
+            app.on_update(
+                EngineUpdate::Catalog {
+                    session_id: "ses_picker".into(),
+                    models: vec![free.clone(), subscribed],
+                    agents: Vec::new(),
+                    default_model: app.selected_model.clone(),
+                    error: None,
+                },
+                cx,
+            );
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("model-row-opencode-go::deepseek-v4.1-flash")
+                .is_some(),
+            "the refreshed catalog exposes opencode-go::deepseek-v4.1-flash"
+        );
+        assert!(cx.debug_bounds("collapse-models-opencode-go").is_some());
+
+        // Closing and reopening immediately stays inside the refresh cooldown.
+        app.update(cx, |app, cx| app.dismiss_picker(cx));
+        draw(cx);
+        let trigger = cx.debug_bounds("model-picker").expect("model trigger");
+        cx.simulate_click(trigger.center(), gpui::Modifiers::default());
+        draw(cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.catalog_refresh_requests, 1,
+                "rapid picker toggles must not request a catalog each time"
+            );
+        });
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
     #[gpui::test]
     fn combined_picker_effort_page_lists_variants_and_selects(cx: &mut gpui::TestAppContext) {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -28104,58 +28291,8 @@ mod tests {
         runtime.block_on(engine.shutdown_and_wait());
     }
 
-    #[test]
-    fn turn_elapsed_formatting_matches_source() {
-        assert_eq!(format_turn_elapsed(0), "0s");
-        assert_eq!(format_turn_elapsed(999), "0s");
-        assert_eq!(format_turn_elapsed(59_999), "59s");
-        assert_eq!(format_turn_elapsed(60_000), "1m 00s");
-        assert_eq!(format_turn_elapsed(90_500), "1m 30s");
-        assert_eq!(format_turn_elapsed(3_600_000), "1h 00m");
-        assert_eq!(format_turn_elapsed(3_661_000), "1h 01m");
-        assert_eq!(format_turn_elapsed(-5_000), "0s");
-    }
-
-    #[test]
-    fn turn_start_prefers_the_latest_user_message_then_the_assistant() {
-        let block = |kind, created_at| Block {
-            id: "b".into(),
-            message_id: "m".into(),
-            part_id: "b".into(),
-            kind,
-            text: String::new().into(),
-            detail: String::new().into(),
-            output: String::new().into(),
-            progress: Arc::from(""),
-            interrupted: false,
-            status: ToolStatus::None,
-            streaming: false,
-            agent: None,
-            model: None,
-            created_at,
-            completed_at: None,
-            child_session_id: None,
-            files: Vec::new(),
-            sub_calls: Vec::new(),
-            attachments: Vec::new(),
-        };
-        assert_eq!(
-            turn_started_at_blocks(&[block(BlockKind::User, 1_000), block(BlockKind::User, 2_000), block(BlockKind::Assistant, 3_000)]),
-            Some(2_000)
-        );
-        assert_eq!(
-            turn_started_at_blocks(&[block(BlockKind::Assistant, 1_500)]),
-            Some(1_500)
-        );
-        assert_eq!(
-            turn_started_at_blocks(&[block(BlockKind::User, 0), block(BlockKind::Assistant, 0)]),
-            None,
-            "a missing creation time renders no timer"
-        );
-    }
-
     #[gpui::test]
-    fn agent_header_turn_timer_renders_only_while_running(cx: &mut gpui::TestAppContext) {
+    fn agent_header_has_no_turn_timer_while_running(cx: &mut gpui::TestAppContext) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -28205,8 +28342,8 @@ mod tests {
         });
         draw(cx);
         assert!(
-            cx.debug_bounds("agent-turn-timer").is_some(),
-            "busy turns show Source's header timer"
+            cx.debug_bounds("agent-turn-timer").is_none(),
+            "busy turns must not show a header turn timer"
         );
         app.update(cx, |app, _| {
             app.phase = SessionPhase::Idle;
@@ -28219,12 +28356,12 @@ mod tests {
         });
         draw(cx);
         assert!(
-            cx.debug_bounds("agent-turn-timer").is_some(),
-            "Source keeps the busy turn timer in the agent header overlay"
+            cx.debug_bounds("agent-turn-timer").is_none(),
+            "the header overlay must not restore the turn timer"
         );
         assert!(
             cx.debug_bounds("agent-panel-options-ses_timer").is_some(),
-            "Source keeps the panel-options control in the Default shell header"
+            "the panel-options control remains in the Default shell header"
         );
         assert!(
             cx.debug_bounds("default-conversation-root")
@@ -28582,7 +28719,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn local_queue_chips_reorder_by_pointer_and_keyboard(cx: &mut gpui::TestAppContext) {
+    fn local_queue_chips_collapse_expand_and_remove_by_pointer(cx: &mut gpui::TestAppContext) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -28651,24 +28788,43 @@ mod tests {
                 app.clone().into_any_element()
             });
         };
-        let press_enter = |cx: &mut gpui::VisualTestContext| {
-            let keystroke = gpui::Keystroke::parse("enter").expect("enter");
-            cx.simulate_event(gpui::KeyDownEvent {
-                keystroke: keystroke.clone(),
-                is_held: false,
-                prefer_character_input: false,
-            });
-            cx.simulate_event(gpui::KeyUpEvent { keystroke });
-        };
         draw(cx);
         assert!(cx.debug_bounds("queued-message-list").is_some());
-        let down = cx.debug_bounds("queue-1-q1").expect("move down control");
-        cx.simulate_click(down.center(), gpui::Modifiers::default());
-        wait_order(&["q2", "q1", "q3"]);
+        assert!(cx.debug_bounds("queue-toggle").is_some());
+        assert!(
+            cx.debug_bounds("queue-preview-q1").is_none(),
+            "a multi-message queue starts collapsed"
+        );
+        let toggle = cx.debug_bounds("queue-toggle").expect("queue toggle");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
         draw(cx);
-        press_enter(cx);
-        wait_order(&["q2", "q3", "q1"]);
+        assert!(cx.debug_bounds("queue-preview-q1").is_some());
+        assert!(cx.debug_bounds("queue-preview-q3").is_some());
+        assert!(cx.debug_bounds("queue-edit-q1").is_some());
+        assert!(cx.debug_bounds("queue-steer-q1").is_some());
+        assert!(cx.debug_bounds("queue-remove-q1").is_some());
+        assert!(cx.debug_bounds("queue-0-q1").is_none());
+        assert!(cx.debug_bounds("queue-1-q1").is_none());
+
+        let toggle = cx.debug_bounds("queue-toggle").expect("queue toggle");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
         draw(cx);
+        assert!(
+            cx.debug_bounds("queue-preview-q1").is_none(),
+            "clicking the expanded header collapses the rows again"
+        );
+        let toggle = cx.debug_bounds("queue-toggle").expect("queue toggle");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+        draw(cx);
+        let remove = cx
+            .debug_bounds("queue-remove-q2")
+            .expect("remove control");
+        cx.simulate_click(remove.center(), gpui::Modifiers::default());
+        wait_order(&["q1", "q3"]);
+        draw(cx);
+        assert!(cx.debug_bounds("queue-preview-q2").is_none());
+        assert!(cx.debug_bounds("queue-preview-q1").is_some());
+        assert!(cx.debug_bounds("queue-preview-q3").is_some());
         runtime.block_on(engine.shutdown_and_wait());
     }
 
@@ -28740,6 +28896,14 @@ mod tests {
         };
         draw(cx);
         assert!(cx.debug_bounds("queued-message-list").is_some());
+        assert!(cx.debug_bounds("queue-toggle").is_some());
+        assert!(
+            cx.debug_bounds("queue-preview-runtime1").is_none(),
+            "a multi-message queue opens collapsed"
+        );
+        let toggle = cx.debug_bounds("queue-toggle").expect("queue toggle");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+        draw(cx);
         let runtime_preview = cx
             .debug_bounds("queue-preview-runtime1")
             .expect("runtime preview");
@@ -28754,7 +28918,15 @@ mod tests {
         assert!(cx.debug_bounds("queue-edit-local1").is_some());
         assert!(cx.debug_bounds("queue-steer-local1").is_some());
         assert!(cx.debug_bounds("queue-remove-local1").is_some());
-        assert!(cx.debug_bounds("queue-1-local1").is_some());
+        assert!(cx.debug_bounds("queue-1-local1").is_none());
+        assert_eq!(
+            app.read_with(cx, |app, app_cx| app
+                .composer_input
+                .read(app_cx)
+                .placeholder_text()
+                .to_owned()),
+            composer::QUEUE_STEER_HINT
+        );
 
         let steer = cx
             .debug_bounds("queue-steer-runtime2")
@@ -28778,13 +28950,225 @@ mod tests {
         draw(cx);
         assert_eq!(
             app.read_with(cx, |app, _| app.composer.clone()),
-            "Runtime one"
+            "",
+            "inline editing never moves the queued message into the composer"
         );
-        assert_eq!(
-            app.read_with(cx, |app, _| app.inbox.len()),
-            0,
-            "the previously steered chip was already removed"
+        assert!(cx.debug_bounds("queue-edit-row-runtime1").is_some());
+        assert!(cx.debug_bounds("queue-edit-input").is_some());
+        assert!(cx.debug_bounds("queue-edit-confirm-runtime1").is_some());
+        assert!(cx.debug_bounds("queue-edit-cancel-runtime1").is_some());
+        assert!(cx.debug_bounds("queue-preview-runtime1").is_none());
+        assert!(
+            cx.debug_bounds("queue-preview-local1").is_some(),
+            "other queued rows stay visible while one is edited"
         );
+
+        let cancel = cx
+            .debug_bounds("queue-edit-cancel-runtime1")
+            .expect("cancel edit");
+        cx.simulate_click(cancel.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("queue-edit-input").is_none());
+        assert!(cx.debug_bounds("queue-preview-runtime1").is_some());
+        assert_eq!(app.read_with(cx, |app, _| app.inbox.len()), 1);
+
+        let edit = cx
+            .debug_bounds("queue-edit-runtime1")
+            .expect("runtime edit");
+        cx.simulate_click(edit.center(), gpui::Modifiers::default());
+        draw(cx);
+        let edit_input = app.read_with(cx, |app, _| {
+            app.inbox_edit
+                .as_ref()
+                .expect("inline edit state")
+                .input
+                .clone()
+        });
+        app.update(cx, |_, cx| {
+            edit_input.update(cx, |input, cx| input.set_text("Edited runtime".into(), cx));
+        });
+        draw(cx);
+        let confirm = cx
+            .debug_bounds("queue-edit-confirm-runtime1")
+            .expect("confirm edit");
+        cx.simulate_click(confirm.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("queue-edit-input").is_none());
+        assert!(
+            app.read_with(cx, |app, _| app
+                .inbox
+                .iter()
+                .all(|item| item.id != "runtime1")),
+            "confirming the edit removes the old runtime queue entry"
+        );
+        assert!(app.read_with(cx, |app, _| app.inbox_edit.is_none()));
+        assert_eq!(app.read_with(cx, |app, _| app.composer.clone()), "");
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn aurora_composer_renders_runtime_inbox_queue_strip(cx: &mut gpui::TestAppContext) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1155.), px(775.)));
+        app.update(cx, |app, _| {
+            enter_aurora(app);
+            app.active_id = Some("ses_queue".into());
+            app.test_workspace_directory = Some("/workspace".into());
+            app.inbox = vec![InboxItem {
+                id: "runtime1".into(),
+                session_id: "ses_queue".into(),
+                text: "Runtime one".into(),
+                delivery: "queue".into(),
+                kind: "queued".into(),
+                attachment_count: 0,
+            }];
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1155.), px(775.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        let slot = cx
+            .debug_bounds("aurora-composer-slot")
+            .expect("Aurora composer slot");
+        let card = cx
+            .debug_bounds("aurora-composer-card")
+            .expect("Aurora composer card");
+        let list = cx
+            .debug_bounds("queued-message-list")
+            .expect("queue strip below the Aurora composer");
+        let preview = cx
+            .debug_bounds("queue-preview-runtime1")
+            .expect("runtime inbox preview");
+        assert!(cx.debug_bounds("queue-edit-runtime1").is_some());
+        assert!(cx.debug_bounds("queue-steer-runtime1").is_some());
+        assert!(cx.debug_bounds("queue-remove-runtime1").is_some());
+        assert!(
+            slot.top() <= card.top() && card.bottom() <= slot.bottom(),
+            "composer card stays inside the Aurora composer slot"
+        );
+        assert!(
+            list.bottom() <= card.top(),
+            "queue strip sits above the Aurora composer card"
+        );
+        assert!(
+            slot.top() <= list.top() && list.bottom() <= slot.bottom(),
+            "queue strip stays inside the Aurora composer slot: slot {slot:?} list {list:?}"
+        );
+        assert!(
+            preview.top() >= list.top() && preview.bottom() <= list.bottom(),
+            "runtime preview renders inside the queue list"
+        );
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn queue_chips_gate_runtime_actions_on_runtime_capabilities(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let directory = data.path().to_string_lossy().into_owned();
+        let key = format!("{directory}\nses_queue");
+        std::fs::write(
+            data.path().join("message-queues.json"),
+            serde_json::json!({
+                "version": 3,
+                "queues": {
+                    key: [
+                        {"id":"local1","text":"Local one","files":[],"created_at":1}
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let engine = Engine::spawn(
+            vela_engine::EngineConfig {
+                data_dir: Some(data.path().to_path_buf()),
+                ..Default::default()
+            },
+            runtime.handle(),
+        );
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        app.update(cx, |app, _| {
+            app.active_id = Some("ses_queue".into());
+            app.test_workspace_directory = Some(directory.clone());
+            app.loading = false;
+            app.workspace_closed = false;
+            app.runtime_capabilities = RuntimeCapabilities::opencode(true);
+            app.runtime_capabilities.inbox_steer = false;
+            app.runtime_capabilities.inbox_cancel = false;
+            app.inbox = vec![InboxItem {
+                id: "runtime1".into(),
+                session_id: "ses_queue".into(),
+                text: "Runtime one".into(),
+                delivery: "queue".into(),
+                kind: "queued".into(),
+                attachment_count: 0,
+            }];
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        assert!(cx.debug_bounds("queued-message-list").is_some());
+        assert!(cx.debug_bounds("queue-toggle").is_some());
+        let toggle = cx.debug_bounds("queue-toggle").expect("queue toggle");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("queue-preview-runtime1").is_some());
+        assert!(cx.debug_bounds("queue-edit-runtime1").is_none());
+        assert!(cx.debug_bounds("queue-steer-runtime1").is_none());
+        assert!(cx.debug_bounds("queue-remove-runtime1").is_none());
+        assert!(cx.debug_bounds("queue-1-runtime1").is_none());
+        assert!(cx.debug_bounds("queue-preview-local1").is_some());
+        assert!(cx.debug_bounds("queue-edit-local1").is_some());
+        assert!(cx.debug_bounds("queue-steer-local1").is_some());
+        assert!(cx.debug_bounds("queue-remove-local1").is_some());
+
+        app.update(cx, |app, cx| {
+            app.runtime_capabilities.inbox_steer = true;
+            app.runtime_capabilities.inbox_cancel = false;
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("queue-preview-runtime1").is_some());
+        assert!(cx.debug_bounds("queue-steer-runtime1").is_some());
+        assert!(cx.debug_bounds("queue-edit-runtime1").is_none());
+        assert!(cx.debug_bounds("queue-remove-runtime1").is_none());
+
+        app.update(cx, |app, cx| {
+            app.runtime_capabilities.inbox_steer = false;
+            app.runtime_capabilities.inbox_cancel = true;
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("queue-preview-runtime1").is_some());
+        assert!(cx.debug_bounds("queue-steer-runtime1").is_none());
+        assert!(cx.debug_bounds("queue-edit-runtime1").is_some());
+        assert!(cx.debug_bounds("queue-remove-runtime1").is_some());
         runtime.block_on(engine.shutdown_and_wait());
     }
 
@@ -34353,6 +34737,805 @@ mod tests {
         assert!(cx.debug_bounds("image-viewer").is_some());
         assert!(cx.debug_bounds("image-viewer-image").is_some());
         runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn steer_all_shortcut_and_inline_edit_keys_restore_the_composer(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        app.update(cx, |app, _| {
+            app.ui_shell = UiShell::Default;
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.connection = ConnectionState::Ready;
+            app.test_workspace_directory = Some("/workspace".into());
+            app.active_id = Some("ses_queue".into());
+            app.panels
+                .open(crate::panels::PanelState::new("ses_queue", "Queue"))
+                .unwrap();
+            app.panels.activate("ses_queue");
+            app.runtime_capabilities = RuntimeCapabilities::opencode(true);
+            app.inbox = vec![InboxItem {
+                id: "runtime1".into(),
+                session_id: "ses_queue".into(),
+                text: "Runtime one".into(),
+                delivery: "queue".into(),
+                kind: "queued".into(),
+                attachment_count: 0,
+            }];
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1200.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        draw(cx);
+        assert!(cx.debug_bounds("queued-message-list").is_some());
+        assert!(cx.debug_bounds("queue-toggle").is_none());
+        assert!(cx.debug_bounds("queue-preview-runtime1").is_some());
+        let placeholder = app.read_with(cx, |app, app_cx| {
+            app.composer_input
+                .read(app_cx)
+                .placeholder_text()
+                .to_owned()
+        });
+        assert_eq!(placeholder, composer::QUEUE_STEER_HINT);
+        cx.update(|window, cx| {
+            let focus = app.read(cx).composer_focus.clone();
+            window.focus(&focus, cx);
+        });
+        cx.simulate_keystrokes("cmd-enter");
+        draw(cx);
+        assert!(
+            app.read_with(cx, |app, _| app.inbox.is_empty()),
+            "Cmd/Ctrl+Enter steers every queued runtime message"
+        );
+        let placeholder = app.read_with(cx, |app, app_cx| {
+            app.composer_input
+                .read(app_cx)
+                .placeholder_text()
+                .to_owned()
+        });
+        assert_eq!(
+            placeholder,
+            composer::COMPOSER_PLACEHOLDER,
+            "the queue hint disappears once the queue is empty"
+        );
+
+        app.update(cx, |app, cx| {
+            app.inbox = vec![InboxItem {
+                id: "runtime1".into(),
+                session_id: "ses_queue".into(),
+                text: "Runtime one".into(),
+                delivery: "queue".into(),
+                kind: "queued".into(),
+                attachment_count: 0,
+            }];
+            cx.notify();
+        });
+        draw(cx);
+        let edit = cx.debug_bounds("queue-edit-runtime1").expect("runtime edit");
+        cx.simulate_click(edit.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("queue-edit-input").is_some());
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert!(cx.debug_bounds("queue-edit-input").is_none());
+        assert!(cx.debug_bounds("queue-preview-runtime1").is_some());
+        assert_eq!(app.read_with(cx, |app, _| app.inbox.len()), 1);
+
+        let edit = cx.debug_bounds("queue-edit-runtime1").expect("runtime edit");
+        cx.simulate_click(edit.center(), gpui::Modifiers::default());
+        draw(cx);
+        let edit_input = app.read_with(cx, |app, _| {
+            app.inbox_edit
+                .as_ref()
+                .expect("inline edit state")
+                .input
+                .clone()
+        });
+        app.update(cx, |_, cx| {
+            edit_input.update(cx, |input, cx| {
+                input.set_text("Edited runtime".into(), cx);
+            });
+        });
+        draw(cx);
+        cx.simulate_keystrokes("cmd-enter");
+        draw(cx);
+        assert!(cx.debug_bounds("queue-edit-input").is_none());
+        assert!(app.read_with(cx, |app, _| app.inbox.is_empty()));
+        assert_eq!(app.read_with(cx, |app, _| app.composer.clone()), "");
+        let placeholder = app.read_with(cx, |app, app_cx| {
+            app.composer_input
+                .read(app_cx)
+                .placeholder_text()
+                .to_owned()
+        });
+        assert_eq!(placeholder, composer::COMPOSER_PLACEHOLDER);
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn sidebar_hides_child_sessions_and_spins_on_busy_rows(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1280.), px(800.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1280.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            app.ui_shell = UiShell::Default;
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.connection = ConnectionState::Ready;
+            app.sidebar_open = true;
+            app.agent_panel_open = true;
+            app.settings_open = false;
+            app.agent_mode = false;
+            app.active_id = Some("ses_root".into());
+            app.test_workspace_directory = Some("/workspace".into());
+            app.panels
+                .open(crate::panels::PanelState::new("ses_root", "Root"))
+                .unwrap();
+            app.panels.activate("ses_root");
+            app.sessions = Arc::new(vec![
+                SessionSummary {
+                    id: "ses_root".into(),
+                    title: "Root session".into(),
+                    directory: "/workspace".into(),
+                    updated_at: 20,
+                    parent_id: None,
+                    agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
+                },
+                SessionSummary {
+                    id: "ses_child".into(),
+                    title: "Child session".into(),
+                    directory: "/workspace".into(),
+                    updated_at: 30,
+                    parent_id: Some("ses_root".into()),
+                    agent: Some("build".into()),
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
+                },
+            ]);
+            app.refresh_session_filter();
+            app.phase = SessionPhase::Busy;
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("session-row-ses_root").is_some());
+        assert!(
+            cx.debug_bounds("session-row-ses_child").is_none(),
+            "subagent child sessions stay out of workspace session lists"
+        );
+        assert!(
+            cx.debug_bounds("session-busy-ses_root").is_some(),
+            "the active processing session shows its sidebar spinner"
+        );
+        app.update(cx, |app, cx| {
+            app.phase = SessionPhase::Idle;
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("session-busy-ses_root").is_none());
+        assert!(cx.debug_bounds("session-row-ses_child").is_none());
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn crisp_busy_spinner_sits_in_the_left_gutter_without_shifting_titles(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = Engine::spawn(vela_engine::EngineConfig::default(), runtime.handle());
+        let settings = engine.settings();
+        let pending = Rc::new(std::cell::RefCell::new(PendingOpenPaths::default()));
+        let engine_for_app = engine.clone();
+        let (app, cx) = cx.add_window_view(move |_, cx| {
+            VelaApp::new(engine_for_app, settings, None, pending, cx)
+        });
+        cx.simulate_resize(size(px(1280.), px(800.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1280.), px(800.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, cx| {
+            app.set_shell(UiShell::Crisp, cx);
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.connection = ConnectionState::Ready;
+            app.sidebar_open = true;
+            app.sidebar_tab = SidebarTab::Sessions;
+            app.agent_panel_open = false;
+            app.settings_open = false;
+            app.agent_mode = false;
+            app.active_id = Some("ses_busy".into());
+            app.sessions = Arc::new(vec![
+                SessionSummary {
+                    id: "ses_busy".into(),
+                    title: "Orchestrating subagent work across the workspace".into(),
+                    directory: "/workspace".into(),
+                    updated_at: 2,
+                    parent_id: None,
+                    agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
+                },
+                SessionSummary {
+                    id: "ses_idle".into(),
+                    title: "Microphone and audio capture settings".into(),
+                    directory: "/workspace".into(),
+                    updated_at: 1,
+                    parent_id: None,
+                    agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
+                },
+            ]);
+            app.refresh_session_filter();
+            app.phase = SessionPhase::Busy;
+        });
+        draw(cx);
+        draw(cx);
+        let sidebar = cx.debug_bounds("sidebar-root").expect("sidebar");
+        let busy_title = cx
+            .debug_bounds("session-title:ses_busy")
+            .expect("busy title");
+        let idle_title = cx
+            .debug_bounds("session-title:ses_idle")
+            .expect("idle title");
+        let spinner = cx
+            .debug_bounds("session-busy-ses_busy")
+            .expect("busy ring spinner");
+        assert_eq!(
+            busy_title.left(),
+            idle_title.left(),
+            "busy rows must keep the title aligned with idle rows"
+        );
+        let title_inset = f32::from(busy_title.left() - sidebar.left());
+        assert!(
+            (title_inset - 38.).abs() <= 2.,
+            "crisp title inset was {title_inset}"
+        );
+        let spinner_left = f32::from(spinner.left() - sidebar.left());
+        assert!(
+            (spinner_left - 15.).abs() <= 2.,
+            "spinner sat at {spinner_left} instead of the left gutter"
+        );
+        assert!(
+            spinner.right() <= busy_title.left(),
+            "spinner {:?} overlapped the title {:?}",
+            spinner,
+            busy_title
+        );
+        assert!(
+            f32::from(spinner.size.width) <= 16.,
+            "spinner diameter was {}",
+            f32::from(spinner.size.width)
+        );
+        assert!(
+            cx.debug_bounds("session-menu:ses_busy").is_none(),
+            "the inline triple-dot row menu is removed"
+        );
+        assert!(
+            cx.debug_bounds("archive-session:ses_busy").is_none(),
+            "the inline archive button is removed"
+        );
+        assert!(
+            cx.debug_bounds("pin-session:ses_busy").is_some(),
+            "the pin control remains on the row"
+        );
+        app.update(cx, |app, cx| {
+            app.phase = SessionPhase::Idle;
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("session-busy-ses_busy").is_none());
+        runtime.block_on(engine.shutdown_and_wait());
+    }
+
+    #[gpui::test]
+    fn subagent_switcher_switches_to_children_and_spins_while_active(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        let now = crate::browser_downloads::now_ms();
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            app.ui_shell = UiShell::Default;
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.connection = ConnectionState::Ready;
+            app.test_workspace_directory = Some("/workspace".into());
+            app.agent_panel_open = true;
+            app.settings_open = false;
+            app.agent_mode = false;
+            app.active_id = Some("ses_root".into());
+            app.panels
+                .open(crate::panels::PanelState::new("ses_root", "Root"))
+                .unwrap();
+            app.panels.activate("ses_root");
+            app.sessions = Arc::new(vec![
+                SessionSummary {
+                    id: "ses_root".into(),
+                    title: "Root conversation".into(),
+                    directory: "/workspace".into(),
+                    updated_at: now - 30_000,
+                    parent_id: None,
+                    agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
+                },
+                SessionSummary {
+                    id: "ses_child".into(),
+                    title: "Harmless 20-second test session".into(),
+                    directory: "/workspace".into(),
+                    updated_at: now - 22_000,
+                    parent_id: Some("ses_root".into()),
+                    agent: Some("build".into()),
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
+                },
+                SessionSummary {
+                    id: "ses_child2".into(),
+                    title: "Harmless temporary subagent".into(),
+                    directory: "/workspace".into(),
+                    updated_at: now - 60_000,
+                    parent_id: Some("ses_root".into()),
+                    agent: Some("review".into()),
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
+                },
+            ]);
+            app.blocks = Arc::new(vec![
+                Block {
+                    id: "subagent-tag".into(),
+                    message_id: "msg".into(),
+                    part_id: "part".into(),
+                    kind: BlockKind::System,
+                    text: "<subagent id=\"ses_child\" state=\"running\"></subagent>".into(),
+                    detail: "".into(),
+                    output: "".into(),
+                    progress: "".into(),
+                    interrupted: false,
+                    status: ToolStatus::None,
+                    streaming: false,
+                    agent: None,
+                    model: None,
+                    created_at: 0,
+                    completed_at: None,
+                    child_session_id: None,
+                    files: Vec::new(),
+                    sub_calls: Vec::new(),
+                    attachments: Vec::new(),
+                },
+                Block {
+                    id: "task-child2".into(),
+                    message_id: "msg".into(),
+                    part_id: "task".into(),
+                    kind: BlockKind::Tool,
+                    text: "{\"agent\":\"review\",\"description\":\"Harmless temporary subagent\"}"
+                        .into(),
+                    detail: "task".into(),
+                    output: "".into(),
+                    progress: "".into(),
+                    interrupted: false,
+                    status: ToolStatus::Success,
+                    streaming: false,
+                    agent: None,
+                    model: None,
+                    created_at: now - 24_000,
+                    completed_at: Some(now),
+                    child_session_id: Some("ses_child2".into()),
+                    files: Vec::new(),
+                    sub_calls: Vec::new(),
+                    attachments: Vec::new(),
+                },
+            ]);
+            app.refresh_session_filter();
+            app.phase = SessionPhase::Busy;
+        });
+        draw(cx);
+        let pill = cx
+            .debug_bounds("subagent-switcher")
+            .expect("subagent switcher pill");
+        assert!(
+            cx.debug_bounds("subagent-switcher-spinner").is_some(),
+            "the pill shows a perimeter spinner while the parent is active"
+        );
+        cx.simulate_click(pill.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("subagent-menu").is_some());
+        assert!(cx.debug_bounds("subagent-menu-environment-heading").is_some());
+        let environment = cx
+            .debug_bounds("subagent-menu-environment")
+            .expect("environment row");
+        assert!(cx.debug_bounds("subagent-menu-subagents-heading").is_some());
+        assert!(cx.debug_bounds("subagent-menu-count").is_some());
+        assert!(
+            cx.debug_bounds("subagent-menu-status-running-ses_child").is_some(),
+            "the running child row shows a working spinner"
+        );
+        assert!(
+            cx.debug_bounds("subagent-menu-status-complete-ses_child2").is_some(),
+            "the completed child row shows a green check"
+        );
+        assert!(
+            cx.debug_bounds("subagent-menu-meta-ses_child").is_some(),
+            "working child rows show elapsed time"
+        );
+        assert!(cx.debug_bounds("subagent-menu-meta-ses_child2").is_some());
+        let completed_child = cx
+            .debug_bounds("subagent-menu-item-ses_child2")
+            .expect("completed child row");
+        cx.simulate_mouse_move(
+            completed_child.center(),
+            None,
+            gpui::Modifiers::default(),
+        );
+        draw(cx);
+        assert!(
+            cx.debug_bounds("subagent-tooltip").is_some(),
+            "hovering a child row shows its detail tooltip"
+        );
+        assert!(cx.debug_bounds("subagent-tooltip-title").is_some());
+        assert!(cx.debug_bounds("subagent-tooltip-status").is_some());
+        assert!(cx.debug_bounds("subagent-tooltip-age").is_some());
+        assert!(cx.debug_bounds("subagent-tooltip-name").is_some());
+        assert!(
+            cx.debug_bounds("subagent-tooltip-duration").is_some(),
+            "the tooltip shows the task duration"
+        );
+        assert!(
+            app.read_with(cx, |app, _| app.agent_tui.subagent_hover.clone())
+                .as_deref()
+                == Some("ses_child2")
+        );
+        cx.simulate_mouse_move(point(px(4.), px(4.)), None, gpui::Modifiers::default());
+        draw(cx);
+        assert!(
+            cx.debug_bounds("subagent-tooltip").is_none(),
+            "leaving the row hides the tooltip"
+        );
+        let child = cx
+            .debug_bounds("subagent-menu-item-ses_child")
+            .expect("child session row");
+        cx.simulate_click(child.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.active_id.clone()),
+            Some("ses_child".into())
+        );
+        assert!(cx.debug_bounds("subagent-menu").is_none());
+        assert!(cx.debug_bounds("subagent-switcher").is_some());
+        assert!(
+            cx.debug_bounds("conversation-tabs").is_some(),
+            "opening a subagent shows the main-session breadcrumb"
+        );
+        assert!(cx.debug_bounds("conversation-main-session").is_some());
+        assert!(cx.debug_bounds("conversation-current-session").is_some());
+        let switcher = cx
+            .debug_bounds("conversation-switcher")
+            .expect("subagent selector chevron");
+        cx.simulate_click(switcher.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(
+            cx.debug_bounds("subagent-menu").is_some(),
+            "the breadcrumb selector opens the subagent switcher menu"
+        );
+        let main_session = cx
+            .debug_bounds("conversation-main-session")
+            .expect("main session pill");
+        cx.simulate_click(main_session.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.active_id.clone()),
+            Some("ses_root".into())
+        );
+        assert!(
+            cx.debug_bounds("conversation-tabs").is_none(),
+            "the breadcrumb is only shown while a subagent conversation is active"
+        );
+        let pill = cx
+            .debug_bounds("subagent-switcher")
+            .expect("subagent switcher pill");
+        cx.simulate_click(pill.center(), gpui::Modifiers::default());
+        draw(cx);
+        let child = cx
+            .debug_bounds("subagent-menu-item-ses_child")
+            .expect("child session row");
+        cx.simulate_click(child.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.active_id.clone()),
+            Some("ses_child".into())
+        );
+        assert!(cx.debug_bounds("conversation-main-session").is_some());
+
+        app.update(cx, |app, _| {
+            app.phase = SessionPhase::Idle;
+            app.blocks = Arc::new(Vec::new());
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("subagent-switcher-spinner").is_none(),
+            "the spinner clears once the conversation is idle"
+        );
+        let pill = cx
+            .debug_bounds("subagent-switcher")
+            .expect("subagent switcher pill");
+        cx.simulate_click(pill.center(), gpui::Modifiers::default());
+        draw(cx);
+        let environment = cx
+            .debug_bounds("subagent-menu-environment")
+            .unwrap_or(environment);
+        cx.simulate_click(environment.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.active_id.clone()),
+            Some("ses_root".into())
+        );
+        let _ = &runtime;
+    }
+
+    #[gpui::test]
+    fn subagent_switcher_spinner_requires_running_subagent_not_busy_parent(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        let now = crate::browser_downloads::now_ms();
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, _| {
+            app.ui_shell = UiShell::Default;
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.connection = ConnectionState::Ready;
+            app.test_workspace_directory = Some("/workspace".into());
+            app.agent_panel_open = true;
+            app.settings_open = false;
+            app.agent_mode = false;
+            app.active_id = Some("ses_root".into());
+            app.panels
+                .open(crate::panels::PanelState::new("ses_root", "Root"))
+                .unwrap();
+            app.panels.activate("ses_root");
+            app.sessions = Arc::new(vec![
+                SessionSummary {
+                    id: "ses_root".into(),
+                    title: "Root conversation".into(),
+                    directory: "/workspace".into(),
+                    updated_at: now - 30_000,
+                    parent_id: None,
+                    agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
+                },
+                SessionSummary {
+                    id: "ses_child".into(),
+                    title: "Completed subagent".into(),
+                    directory: "/workspace".into(),
+                    updated_at: now - 60_000,
+                    parent_id: Some("ses_root".into()),
+                    agent: Some("build".into()),
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
+                },
+            ]);
+            app.blocks = Arc::new(Vec::new());
+            app.refresh_session_filter();
+            app.phase = SessionPhase::Busy;
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("subagent-switcher").is_some(),
+            "the subagent count pill remains visible"
+        );
+        assert!(
+            cx.debug_bounds("subagent-switcher-spinner").is_none(),
+            "a busy parent conversation with no running subagent must not spin the switcher"
+        );
+        app.update(cx, |app, _| {
+            app.blocks = Arc::new(vec![Block {
+                id: "subagent-tag".into(),
+                message_id: "msg".into(),
+                part_id: "part".into(),
+                kind: BlockKind::System,
+                text: "<subagent id=\"ses_child\" state=\"running\"></subagent>".into(),
+                detail: "".into(),
+                output: "".into(),
+                progress: "".into(),
+                interrupted: false,
+                status: ToolStatus::None,
+                streaming: false,
+                agent: None,
+                model: None,
+                created_at: now,
+                completed_at: None,
+                child_session_id: None,
+                files: Vec::new(),
+                sub_calls: Vec::new(),
+                attachments: Vec::new(),
+            }]);
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("subagent-switcher-spinner").is_some(),
+            "a running subagent still animates the switcher"
+        );
+        let _ = &runtime;
+    }
+
+    #[gpui::test]
+    fn crisp_subagent_pill_is_a_compact_hairline_button(cx: &mut gpui::TestAppContext) {
+        let _guard = AuroraThemeGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        let now = crate::browser_downloads::now_ms();
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), |_, _| {
+                app.clone().into_any_element()
+            });
+        };
+        app.update(cx, |app, cx| {
+            app.set_shell(UiShell::Crisp, cx);
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.connection = ConnectionState::Ready;
+            app.test_workspace_directory = Some("/workspace".into());
+            app.sidebar_open = true;
+            app.agent_panel_open = true;
+            app.settings_open = false;
+            app.agent_mode = false;
+            app.active_id = Some("ses_root".into());
+            app.panels
+                .open(crate::panels::PanelState::new("ses_root", "Root"))
+                .unwrap();
+            app.panels.activate("ses_root");
+            app.sessions = Arc::new(vec![
+                SessionSummary {
+                    id: "ses_root".into(),
+                    title: "Root conversation".into(),
+                    directory: "/workspace".into(),
+                    updated_at: now - 30_000,
+                    parent_id: None,
+                    agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
+                },
+                SessionSummary {
+                    id: "ses_child".into(),
+                    title: "Completed subagent".into(),
+                    directory: "/workspace".into(),
+                    updated_at: now - 60_000,
+                    parent_id: Some("ses_root".into()),
+                    agent: Some("build".into()),
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
+                },
+            ]);
+            app.refresh_session_filter();
+            app.phase = SessionPhase::Idle;
+        });
+        draw(cx);
+        cx.run_until_parked();
+        let pill = cx
+            .debug_bounds("subagent-switcher")
+            .expect("Crisp subagent switcher pill");
+        let terminal = cx.debug_bounds("rail-ea85").expect("terminal header control");
+        let changes = cx.debug_bounds("rail-eae1").expect("changes header control");
+        let height = f32::from(pill.size.height);
+        let width = f32::from(pill.size.width);
+        assert!(
+            (height - 20.).abs() <= 0.5,
+            "Crisp subagent pill must be 20px tall, was {height}"
+        );
+        assert!(
+            (78. ..=88.).contains(&width),
+            "Crisp subagent pill should be about 30% narrower than the 117px chip, was {width}"
+        );
+        for (name, control) in [("terminal", terminal), ("changes", changes)] {
+            let delta = f32::from(pill.center().y - control.center().y).abs();
+            assert!(
+                delta <= 0.5,
+                "subagent pill center {:.1} must align with {name} control center {:.1} (delta {delta})",
+                f32::from(pill.center().y),
+                f32::from(control.center().y)
+            );
+        }
+        let _ = (&runtime, cx);
+    }
+
+    #[gpui::test]
+    fn agent_panel_session_choices_hide_subagent_children(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (app, cx) = agent_tui_test_app(cx, &runtime);
+        app.update(cx, |app, _| {
+            app.ui_shell = UiShell::Default;
+            app.bootstrapped = true;
+            app.loading = false;
+            app.workspace_closed = false;
+            app.active_id = Some("ses_root".into());
+            app.panels
+                .open(crate::panels::PanelState::new("ses_root", "Root"))
+                .unwrap();
+            app.hidden_agent_anchor =
+                Some(crate::panels::PanelState::new("ses_child", "Child"));
+            app.panels.activate("ses_root");
+            app.sessions = Arc::new(vec![
+                SessionSummary {
+                    id: "ses_root".into(),
+                    title: "Root".into(),
+                    directory: "/workspace".into(),
+                    updated_at: 10,
+                    parent_id: None,
+                    agent: None,
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
+                },
+                SessionSummary {
+                    id: "ses_child".into(),
+                    title: "Child".into(),
+                    directory: "/workspace".into(),
+                    updated_at: 20,
+                    parent_id: Some("ses_root".into()),
+                    agent: Some("build".into()),
+                    runtime: vela_core::runtime::RuntimeId::OpenCode,
+                },
+            ]);
+        });
+        let choices = app.read_with(cx, |app, _| app.agent_panel_session_choices());
+        assert!(
+            choices.iter().any(|(id, _, _)| id == "ses_root"),
+            "root sessions stay available in pickers: {choices:?}"
+        );
+        assert!(
+            choices.iter().all(|(id, _, _)| id != "ses_child"),
+            "subagent child sessions stay out of session pickers: {choices:?}"
+        );
+        let _ = (&runtime, cx);
     }
 
 }

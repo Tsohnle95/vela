@@ -15,6 +15,7 @@ mod file_workspace;
 pub mod git;
 pub mod harness;
 pub mod imports;
+mod inbox_tracker;
 mod legacy_pins;
 pub mod message_queue;
 pub mod migration;

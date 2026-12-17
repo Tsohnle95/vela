@@ -371,13 +371,14 @@ impl VelaApp {
                     && self.agent_panel_mode(id) != AgentPanelMode::Tui
             })
             .map(|id| self.render_agent_panel_options(id, cx));
-        let timer = self
-            .phase
-            .is_active()
-            .then(|| turn_started_at_blocks(&self.blocks))
-            .flatten()
-            .filter(|_| options.is_some())
-            .map(|t| turn_timer_element(t, "agent-turn-timer".into(), &theme, !cx.reduce_motion()));
+        let subagent_pill = active
+            .as_deref()
+            .filter(|id| {
+                self.agent_panel_open
+                    && !self.agent_mode
+                    && self.agent_panel_mode(id) != AgentPanelMode::Tui
+            })
+            .map(|id| self.render_subagent_switcher(id, cx));
         let compact = self.crisp_compact_header;
         let (files, pages) = self.crisp_tab_counts();
         let groups = !self.agent_mode && files + pages > 0;
@@ -562,7 +563,7 @@ impl VelaApp {
             })
             .child(div().flex_1())
             .when(groups, |bar| bar.child(switcher).child(div().flex_1()))
-            .when(!compact, |bar| bar.children(timer))
+            .when_some(subagent_pill, |bar, pill| bar.child(pill))
             .children(options)
             .child(tools)
             .into_any_element()

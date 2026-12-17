@@ -31,6 +31,9 @@ struct HarnessState {
     location_forms_requests: Arc<AtomicUsize>,
     /// Session-scoped requests that used an ID OpenCode rejects.
     invalid_session_requests: Arc<Mutex<Vec<String>>>,
+    /// `/api/model` request count. The first response is the partial catalog
+    /// OpenCode serves while a directory's provider list is warming up.
+    model_calls: Arc<AtomicUsize>,
     events: broadcast::Sender<Value>,
 }
 
@@ -47,6 +50,7 @@ impl HarnessState {
             message_requests: Arc::default(),
             location_forms_requests: Arc::default(),
             invalid_session_requests: Arc::default(),
+            model_calls: Arc::default(),
             events,
         }
     }
@@ -161,6 +165,31 @@ async fn harness_permissions() -> Json<Value> {
     Json(json!([]))
 }
 
+async fn harness_models(State(state): State<HarnessState>) -> Json<Value> {
+    let call = state.model_calls.fetch_add(1, Ordering::SeqCst) + 1;
+    let mut models = vec![json!({
+        "id": "deepseek-v4.1-flash-free",
+        "providerID": "opencode",
+        "name": "DeepSeek V4.1 Flash Free"
+    })];
+    if call > 1 {
+        models.push(json!({
+            "id": "deepseek-v4.1-flash",
+            "providerID": "opencode-go",
+            "name": "DeepSeek V4.1 Flash"
+        }));
+    }
+    Json(json!({ "data": models }))
+}
+
+async fn harness_default_model() -> Json<Value> {
+    Json(json!({ "data": null }))
+}
+
+async fn harness_agents() -> Json<Value> {
+    Json(json!({ "data": [{ "id": "build", "name": "Build" }] }))
+}
+
 async fn harness_event_stream(
     State(state): State<HarnessState>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
@@ -202,6 +231,9 @@ async fn start_harness_server(
         .route("/api/form", get(harness_location_forms))
         .route("/api/permission/request", get(harness_permissions))
         .route("/api/event", get(harness_event_stream))
+        .route("/api/model", get(harness_models))
+        .route("/api/model/default", get(harness_default_model))
+        .route("/api/agent", get(harness_agents))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -302,6 +334,66 @@ async fn default_harness_connects_opencode_and_reports_its_manifest() {
         probe_capabilities(&engine, 70).await,
         RuntimeCapabilities::opencode(true),
         "the default selection publishes the connected OpenCode manifest"
+    );
+    engine.shutdown_and_wait().await;
+    server.abort();
+}
+
+
+/// OpenCode's per-directory provider catalog warms asynchronously: the first
+/// `/api/model` response can omit subscription providers. One load must poll
+/// through that partial snapshot and publish only the settled catalog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn catalog_load_waits_out_opencode_provider_warmup() {
+    let state = HarnessState::new();
+    let (address, server) = start_harness_server(state.clone()).await;
+    let temp = tempfile::tempdir().unwrap();
+    let engine = spawn_harness_engine(temp.path(), address, None);
+    wait_for(Duration::from_secs(10), || {
+        engine.connection() == vela_engine::ConnectionState::Ready
+            && state.streams.load(Ordering::SeqCst) == 1
+            && engine
+                .sessions()
+                .iter()
+                .any(|session| session.id == "ses_persisted")
+    })
+    .await;
+    engine.open_session("ses_persisted");
+    wait_for(Duration::from_secs(5), || {
+        engine.view("ses_persisted").is_some()
+    })
+    .await;
+
+    let mut updates = engine.subscribe();
+    engine.load_catalog("ses_persisted");
+    let (models, error) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineUpdate::Catalog { models, error, .. }) = updates.recv().await {
+                break (models, error);
+            }
+        }
+    })
+    .await
+    .expect("the catalog update arrives");
+    assert!(error.is_none(), "{error:?}");
+    assert!(
+        state.model_calls.load(Ordering::SeqCst) >= 3,
+        "the load must poll through the partial snapshot and confirm the settled one"
+    );
+    assert!(
+        models.iter().any(|model| {
+            model.provider_id == "opencode-go" && model.id == "deepseek-v4.1-flash"
+        }),
+        "the settled catalog includes the OpenCode Go subscription model, not the warmed-up partial list: {:?}",
+        models
+            .iter()
+            .map(|model| format!("{}::{}", model.provider_id, model.id))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        models
+            .iter()
+            .any(|model| model.id == "deepseek-v4.1-flash-free")
     );
     engine.shutdown_and_wait().await;
     server.abort();
@@ -1245,7 +1337,10 @@ struct TestState {
     deletes_to_fail: Arc<AtomicUsize>,
     switches: Arc<Mutex<Vec<(String, Value)>>>,
     inbox_actions: Arc<Mutex<Vec<(String, Value)>>>,
+    inbox_requests: Arc<AtomicUsize>,
+    inbox_available: Arc<AtomicBool>,
     steer_to_fail: Arc<AtomicBool>,
+    steer_to_conflict: Arc<AtomicBool>,
     provider_keys: Arc<Mutex<Vec<Value>>>,
     provider_removals: Arc<Mutex<Vec<String>>>,
     created_workspaces: Arc<Mutex<Vec<String>>>,
@@ -1279,7 +1374,10 @@ async fn end_to_end_replay_stream_prompt_and_permission() {
         deletes_to_fail: Arc::new(AtomicUsize::new(1)),
         switches: Arc::default(),
         inbox_actions: Arc::default(),
+        inbox_requests: Arc::default(),
+        inbox_available: Arc::default(),
         steer_to_fail: Arc::default(),
+        steer_to_conflict: Arc::default(),
         provider_keys: Arc::default(),
         provider_removals: Arc::default(),
         created_workspaces: Arc::default(),
@@ -1809,13 +1907,76 @@ async fn end_to_end_replay_stream_prompt_and_permission() {
     let sent = state.prompts.lock().unwrap()[0].clone();
     assert_eq!(sent["text"], "ship it");
     assert_eq!(sent["delivery"], "queue");
+    assert!(
+        engine.view("ses_test").is_some_and(|view| {
+            view.blocks().iter().all(|block| {
+                block.text.as_ref() != "ship it" || !block.message_id.starts_with("local:")
+            })
+        }),
+        "a queued prompt must not appear in the transcript before runtime delivery"
+    );
+    // Settle the queued item through the real inbox lifecycle so the later
+    // immediate-prompt assertion has no pending queue to join.
+    state
+        .events
+        .send(json!({
+            "type": "session.inbox.enqueued",
+            "data": {
+                "sessionID": "ses_test",
+                "inboxID": "ship-inbox",
+                "delivery": "queue",
+                "item": {
+                    "id": "ship-inbox",
+                    "type": "user",
+                    "delivery": "queue",
+                    "payload": { "text": "ship it" }
+                }
+            }
+        }))
+        .unwrap();
+    state
+        .events
+        .send(json!({
+            "type": "session.inbox.delivered",
+            "data": { "sessionID": "ses_test", "inboxID": "ship-inbox" }
+        }))
+        .unwrap();
+    wait_for(Duration::from_secs(5), || {
+        engine.view("ses_test").is_some_and(|view| {
+            view.blocks().iter().any(|block| {
+                block.kind == BlockKind::User
+                    && block.message_id.as_ref() == "ship-inbox"
+                    && block.text.as_ref() == "ship it"
+            })
+        })
+    })
+    .await;
+
+    engine.prompt("ses_test", "send now");
+    wait_for(Duration::from_secs(5), || {
+        state.prompts.lock().unwrap().len() == 2
+    })
+    .await;
+    let immediate = state.prompts.lock().unwrap()[1].clone();
+    assert_eq!(immediate["text"], "send now");
+    assert!(immediate.get("delivery").is_none());
+    wait_for(Duration::from_secs(5), || {
+        engine.view("ses_test").is_some_and(|view| {
+            view.blocks().iter().any(|block| {
+                block.kind == BlockKind::User
+                    && block.message_id.starts_with("local:")
+                    && block.text.as_ref() == "send now"
+            })
+        })
+    })
+    .await;
 
     // Staged paths must survive both immediate file-only delivery and queueing.
     let attached = temp.path().join("Unicode 🌍.png");
     std::fs::write(&attached, b"disposable attachment").unwrap();
     let attached_uri = url::Url::from_file_path(&attached).unwrap().to_string();
     for queued in [false, true] {
-        let expected_count = if queued { 3 } else { 2 };
+        let expected_count = if queued { 4 } else { 3 };
         engine.prompt_with_files(
             "ses_test",
             "",
@@ -1840,6 +2001,37 @@ async fn end_to_end_replay_stream_prompt_and_permission() {
             queued.then_some("queue")
         );
     }
+    // Settle the file-only queued prompt through the inbox lifecycle so the
+    // later recovery prompts run without a pending queue ahead of them.
+    let before = state.inbox_requests.load(Ordering::SeqCst);
+    state
+        .events
+        .send(json!({
+            "type": "session.inbox.enqueued",
+            "data": {
+                "sessionID": "ses_test",
+                "inboxID": "queued-files",
+                "delivery": "queue",
+                "item": {
+                    "id": "queued-files",
+                    "type": "user",
+                    "delivery": "queue",
+                    "payload": { "text": "" }
+                }
+            }
+        }))
+        .unwrap();
+    state
+        .events
+        .send(json!({
+            "type": "session.inbox.cancelled",
+            "data": { "sessionID": "ses_test", "inboxID": "queued-files" }
+        }))
+        .unwrap();
+    wait_for(Duration::from_secs(5), || {
+        state.inbox_requests.load(Ordering::SeqCst) > before
+    })
+    .await;
 
     // Failed queue delivery must recover the complete prompt durably, with no
     // cross-workspace leakage, then remove it only after a successful retry.
@@ -1893,6 +2085,61 @@ async fn end_to_end_replay_stream_prompt_and_permission() {
     assert_eq!(retry["text"], "Recover this\n🌍");
     assert_eq!(retry["files"][0]["uri"], attached_uri);
     assert!(retry.get("delivery").is_none());
+
+    // Failed steer delivery must also fall back to the durable local queue and
+    // retry as a normal immediate prompt.
+    state.prompts_to_fail.store(1, Ordering::SeqCst);
+    let steer_count = state.prompts.lock().unwrap().len();
+    engine.prompt_with_behavior(
+        "ses_test",
+        "Steer recovery",
+        vec![vela_opencode::PromptFile {
+            path: attached.to_string_lossy().into_owned(),
+            name: None,
+            mention: None,
+        }],
+        Some(vela_engine::message_queue::FollowUpBehavior::Steer),
+    );
+    wait_for(Duration::from_secs(5), || {
+        state.prompts.lock().unwrap().len() == steer_count + 1
+            && !engine.local_queue("/tmp/vela-test", "ses_test").is_empty()
+    })
+    .await;
+    let steer = state.prompts.lock().unwrap().last().unwrap().clone();
+    assert_eq!(steer["text"], "Steer recovery");
+    assert_eq!(steer["delivery"], "steer");
+    let steered = engine.local_queue("/tmp/vela-test", "ses_test");
+    assert_eq!(steered.len(), 1);
+    assert_eq!(steered[0].text, "Steer recovery");
+    assert_eq!(steered[0].files[0].path, attached.to_string_lossy());
+    state.prompts_to_fail.store(1, Ordering::SeqCst);
+    engine.retry_queued(
+        "/tmp/vela-test".into(),
+        "ses_test".into(),
+        steered[0].id.clone(),
+    );
+    wait_for(Duration::from_secs(5), || {
+        state.prompts.lock().unwrap().len() == steer_count + 2
+            && !engine.local_queue("/tmp/vela-test", "ses_test").is_empty()
+    })
+    .await;
+    let steered_retry_id = engine.local_queue("/tmp/vela-test", "ses_test")[0]
+        .id
+        .clone();
+    engine.retry_queued(
+        "/tmp/vela-test".into(),
+        "ses_test".into(),
+        steered_retry_id,
+    );
+    wait_for(Duration::from_secs(5), || {
+        state.prompts.lock().unwrap().len() == steer_count + 3
+            && engine.local_queue("/tmp/vela-test", "ses_test").is_empty()
+    })
+    .await;
+    let steer_retry = state.prompts.lock().unwrap().last().unwrap().clone();
+    assert_eq!(steer_retry["text"], "Steer recovery");
+    assert_eq!(steer_retry["files"][0]["uri"], attached_uri);
+    assert!(steer_retry.get("delivery").is_none());
 
     // Current V2 execution lifecycle events may arrive before any step event.
     // They must drive the public view used by the composer's Send/Stop state.
@@ -2613,6 +2860,7 @@ async fn end_to_end_replay_stream_prompt_and_permission() {
     .await;
 
     // Queue chips: list, cancel, and steer all round-trip through the engine.
+    state.inbox_available.store(true, Ordering::SeqCst);
     engine.refresh_inbox("ses_test");
     wait_for(Duration::from_secs(5), || {
         let mut seen = false;
@@ -2626,6 +2874,8 @@ async fn end_to_end_replay_stream_prompt_and_permission() {
         seen
     })
     .await;
+    let mut steer_updates = engine.subscribe();
+    let before_steer_refresh = state.inbox_requests.load(Ordering::SeqCst);
     engine.steer_inbox("ses_test", "inbox-1");
     wait_for(Duration::from_secs(5), || {
         state
@@ -2634,9 +2884,59 @@ async fn end_to_end_replay_stream_prompt_and_permission() {
             .unwrap()
             .iter()
             .any(|(kind, value)| kind == "steer" && value["delivery"] == "steer")
+            && state.inbox_requests.load(Ordering::SeqCst) > before_steer_refresh
     })
     .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    while let Ok(update) = steer_updates.try_recv() {
+        if let EngineUpdate::Inbox {
+            items,
+            error: None,
+            ..
+        } = update
+        {
+            assert!(
+                !items.iter().any(|item| item.id == "inbox-1"),
+                "a steered item must not reappear in the queue from a follow-up refresh: {items:?}"
+            );
+        }
+    }
+    // A 409 means the queued item already left the pending queue (delivered,
+    // cancelled, or already steer). Recover the inbox/history instead of
+    // surfacing a false failure notice/toast.
+    let before_actions = state.inbox_actions.lock().unwrap().len();
+    let before_history = state.message_requests.load(Ordering::SeqCst);
+    let mut conflict_updates = engine.subscribe();
+    state.steer_to_conflict.store(true, Ordering::SeqCst);
+    engine.steer_inbox("ses_test", "inbox-1");
+    wait_for(Duration::from_secs(5), || {
+        state.inbox_actions.lock().unwrap().len() > before_actions
+            && state.message_requests.load(Ordering::SeqCst) > before_history
+    })
+    .await;
+    state.steer_to_conflict.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    while let Ok(update) = conflict_updates.try_recv() {
+        assert!(
+            !matches!(
+                update,
+                EngineUpdate::Error(ref message)
+                    if message.contains("Queued prompt could not be sent")
+            ),
+            "a stale steer conflict must not surface as an engine error"
+        );
+    }
+    assert!(
+        engine.view("ses_test").is_some_and(|view| {
+            view.blocks().iter().all(|block| {
+                !(block.kind == BlockKind::System
+                    && block.text.contains("Queued prompt could not be sent"))
+            })
+        }),
+        "a stale steer conflict must not add a transcript failure notice"
+    );
     state.steer_to_fail.store(true, Ordering::SeqCst);
+    let mut restore_updates = engine.subscribe();
     engine.steer_inbox("ses_test", "inbox-1");
     wait_for(Duration::from_secs(5), || {
         engine.view("ses_test").is_some_and(|view| {
@@ -2647,6 +2947,28 @@ async fn end_to_end_replay_stream_prompt_and_permission() {
         })
     })
     .await;
+    let mut restored = false;
+    for _ in 0..100 {
+        while let Ok(update) = restore_updates.try_recv() {
+            if let EngineUpdate::Inbox {
+                items,
+                error: None,
+                ..
+            } = update
+                && items.iter().any(|item| item.id == "inbox-1")
+            {
+                restored = true;
+            }
+        }
+        if restored {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        restored,
+        "a failed steer must restore the pending queue chip"
+    );
     state.steer_to_fail.store(false, Ordering::SeqCst);
     engine.cancel_inbox("ses_test", "inbox-1");
     wait_for(Duration::from_secs(5), || {
@@ -3828,7 +4150,11 @@ async fn switch_agent(
     Json(json!({}))
 }
 
-async fn inbox() -> Json<Value> {
+async fn inbox(State(state): State<TestState>) -> Json<Value> {
+    state.inbox_requests.fetch_add(1, Ordering::SeqCst);
+    if !state.inbox_available.load(Ordering::SeqCst) {
+        return Json(json!({ "data": [] }));
+    }
     Json(json!({
         "data": [{
             "id": "inbox-1",
@@ -3863,6 +4189,17 @@ async fn steer_inbox(
         .lock()
         .unwrap()
         .push(("steer".into(), body));
+    if state.steer_to_conflict.load(Ordering::SeqCst) {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            Json(json!({
+                "tag": "ConflictError",
+                "message": format!("Pending input cannot change to steer: {iid}"),
+                "resource": iid
+            })),
+        )
+            .into_response();
+    }
     if state.steer_to_fail.load(Ordering::SeqCst) {
         return (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -3930,7 +4267,7 @@ async fn prompt(
         )
             .into_response();
     }
-    Json(json!({ "id": "inbox" })).into_response()
+    Json(json!({})).into_response()
 }
 
 async fn interrupt(Path(_id): Path<String>) -> impl IntoResponse {

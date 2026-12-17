@@ -39,6 +39,10 @@ pub(super) struct AgentTuiState {
     pub views: HashMap<String, AgentTuiView>,
     pub notices: HashMap<String, String>,
     pub menu: Option<String>,
+    /// Session whose agent-header Subagents switcher menu is open.
+    pub subagent_menu: Option<String>,
+    /// Child row currently hovered in the switcher menu (shows details).
+    pub subagent_hover: Option<String>,
 }
 
 impl AgentTuiState {
@@ -213,6 +217,138 @@ fn agent_session_choice_detail(is_visible: bool, tiled: bool) -> &'static str {
     }
 }
 
+fn subagent_status_icon(
+    running: bool,
+    theme: &Theme,
+    debug_selector: String,
+    id_suffix: String,
+    animation_id: String,
+) -> AnyElement {
+    let status_id = format!("subagent-status-{id_suffix}");
+    if running {
+        use gpui::AnimationExt;
+        div()
+            .id(SharedString::from(status_id))
+            .debug_selector(move || debug_selector.clone())
+            .w(px(14.))
+            .h(px(14.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                glyph("working-spinner", 13., theme.faint).with_animation(
+                    SharedString::from(animation_id),
+                    gpui::Animation::new(Duration::from_millis(700)).repeat(),
+                    |svg, progress| {
+                        svg.with_transformation(gpui::Transformation::rotate(
+                            gpui::percentage(progress),
+                        ))
+                    },
+                ),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .id(SharedString::from(status_id))
+            .debug_selector(move || debug_selector.clone())
+            .size(px(14.))
+            .flex_shrink_0()
+            .rounded(px(999.))
+            .bg(theme.green)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(glyph("check", 9., gpui::rgb(0xffffff)))
+            .into_any_element()
+    }
+}
+
+/// Paint one short accent segment clockwise around a rounded-rect border.
+/// `progress` is a `0..1` animation phase; the pill's regular border remains
+/// the static track underneath.
+fn paint_perimeter_spinner(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    progress: f32,
+    color: gpui::Rgba,
+    corner_radius: f32,
+) {
+    const INSET: f32 = 0.75;
+    let x0 = f32::from(bounds.origin.x) + INSET;
+    let y0 = f32::from(bounds.origin.y) + INSET;
+    let width = (f32::from(bounds.size.width) - INSET * 2.).max(2.);
+    let height = (f32::from(bounds.size.height) - INSET * 2.).max(2.);
+    let radius = corner_radius.min(width / 2.).min(height / 2.);
+    let straight_width = (width - 2. * radius).max(0.);
+    let straight_height = (height - 2. * radius).max(0.);
+    let arc = std::f32::consts::FRAC_PI_2 * radius;
+    let total = 2. * straight_width + 2. * straight_height + 4. * arc;
+    if total <= 0. {
+        return;
+    }
+    let point_at = |distance: f32| -> (f32, f32) {
+        let mut d = distance.rem_euclid(total);
+        if d < straight_width {
+            return (x0 + radius + d, y0);
+        }
+        d -= straight_width;
+        if d < arc {
+            let angle = -std::f32::consts::FRAC_PI_2
+                + (d / arc) * std::f32::consts::FRAC_PI_2;
+            let cx = x0 + width - radius;
+            let cy = y0 + radius;
+            return (cx + radius * angle.cos(), cy + radius * angle.sin());
+        }
+        d -= arc;
+        if d < straight_height {
+            return (x0 + width, y0 + radius + d);
+        }
+        d -= straight_height;
+        if d < arc {
+            let angle = (d / arc) * std::f32::consts::FRAC_PI_2;
+            let cx = x0 + width - radius;
+            let cy = y0 + height - radius;
+            return (cx + radius * angle.cos(), cy + radius * angle.sin());
+        }
+        d -= arc;
+        if d < straight_width {
+            return (x0 + width - radius - d, y0 + height);
+        }
+        d -= straight_width;
+        if d < arc {
+            let angle = std::f32::consts::FRAC_PI_2
+                + (d / arc) * std::f32::consts::FRAC_PI_2;
+            let cx = x0 + radius;
+            let cy = y0 + height - radius;
+            return (cx + radius * angle.cos(), cy + radius * angle.sin());
+        }
+        d -= arc;
+        if d < straight_height {
+            return (x0, y0 + height - radius - d);
+        }
+        d -= straight_height;
+        let angle = std::f32::consts::PI + (d / arc) * std::f32::consts::FRAC_PI_2;
+        let cx = x0 + radius;
+        let cy = y0 + radius;
+        (cx + radius * angle.cos(), cy + radius * angle.sin())
+    };
+    let segment = (total * 0.22).clamp(8., total * 0.6);
+    let start = progress.rem_euclid(1.0) * total;
+    let steps = 40;
+    let mut path = gpui::PathBuilder::stroke(px(1.6));
+    let (sx, sy) = point_at(start);
+    path.move_to(point(px(sx), px(sy)));
+    for step in 1..=steps {
+        let distance = start + segment * (step as f32 / steps as f32);
+        let (x, y) = point_at(distance);
+        path.line_to(point(px(x), px(y)));
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
 impl VelaApp {
     pub(super) fn saved_agent_panel_mode(&self, session: &str) -> AgentPanelMode {
         AgentPanelMode::from_saved(self.settings.agent_panel_modes.get(session))
@@ -235,9 +371,22 @@ impl VelaApp {
         if self.agent_panel_menu_open(session) {
             self.agent_tui.menu = None;
         } else {
+            self.agent_tui.subagent_menu = None;
             self.agent_tui.menu = Some(session.to_owned());
         }
         cx.notify();
+    }
+
+    /// Subagent child sessions stay out of session pickers; they are reachable
+    /// through the parent conversation's Subagents switcher instead.
+    fn is_child_session_id(&self, id: &str) -> bool {
+        self.sessions
+            .iter()
+            .any(|session| session.id == id && session.parent_id.is_some())
+            || self
+                .engine
+                .view(id)
+                .is_some_and(|view| view.summary().parent_id.is_some())
     }
 
     /// Source's `sessionChoices`: open views first, then this window's panels,
@@ -246,7 +395,7 @@ impl VelaApp {
         let mut seen = std::collections::HashSet::new();
         let mut choices = Vec::new();
         for id in self.engine.open_session_ids() {
-            if !seen.insert(id.clone()) {
+            if self.is_child_session_id(&id) || !seen.insert(id.clone()) {
                 continue;
             }
             let directory = self
@@ -258,7 +407,7 @@ impl VelaApp {
             choices.push((id.clone(), self.panel_title(&id), directory));
         }
         for panel in self.panels.entries() {
-            if !seen.insert(panel.session.clone()) {
+            if self.is_child_session_id(&panel.session) || !seen.insert(panel.session.clone()) {
                 continue;
             }
             let directory = self
@@ -270,6 +419,7 @@ impl VelaApp {
             choices.push((panel.session.clone(), panel.title.clone(), directory));
         }
         if let Some(anchor) = &self.hidden_agent_anchor
+            && !self.is_child_session_id(&anchor.session)
             && seen.insert(anchor.session.clone())
         {
             let directory = self
@@ -319,6 +469,854 @@ impl VelaApp {
         if self.agent_tui.menu.take().is_some() {
             cx.notify();
         }
+    }
+
+    pub(super) fn close_subagent_menu(&mut self, cx: &mut Context<Self>) {
+        let had_menu = self.agent_tui.subagent_menu.take().is_some();
+        let had_hover = self.agent_tui.subagent_hover.take().is_some();
+        if had_menu || had_hover {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn subagent_menu_open(&self) -> bool {
+        self.agent_tui.subagent_menu.is_some()
+    }
+
+    /// Workspace conversation breadcrumb shown while a subagent conversation
+    /// is active: the main session pill on the left swaps back to the main
+    /// conversation, followed by `/` and the bold active subagent title with
+    /// a selector chevron for the subagent switcher menu.
+    pub(super) fn render_conversation_tabs(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::default();
+        let Some(active) = self.active_id.clone() else {
+            return div().into_any_element();
+        };
+        let active_summary = self
+            .sessions
+            .iter()
+            .find(|candidate| candidate.id == active)
+            .cloned()
+            .or_else(|| self.engine.view(&active).map(|view| view.summary()));
+        let parent_hint = self
+            .session_parent(&active)
+            .map(|(parent, _)| parent)
+            .or_else(|| {
+                active_summary
+                    .as_ref()
+                    .and_then(|candidate| candidate.parent_id.clone())
+            });
+        let active_is_child = active_summary
+            .as_ref()
+            .is_some_and(|candidate| candidate.parent_id.is_some())
+            || parent_hint.is_some();
+        if !active_is_child {
+            return div().into_any_element();
+        }
+        let root_id = if active_summary
+            .as_ref()
+            .is_some_and(|candidate| candidate.parent_id.is_some())
+        {
+            crate::subagent::root_session_id(&self.sessions, &active)
+        } else if let Some(parent) = parent_hint.clone() {
+            parent
+        } else {
+            crate::subagent::root_session_id(&self.sessions, &active)
+        };
+        if root_id.is_empty() || root_id == active {
+            return div().into_any_element();
+        }
+        let main_title = self.panel_title(&root_id);
+        let current_title = self.panel_title(&active);
+        let menu_open = self.agent_tui.subagent_menu.as_deref() == Some(active.as_str());
+        let main_target = root_id.clone();
+        let menu_owner = active.clone();
+        let main_aria = format!("Switch to main session {main_title}");
+        div()
+            .id("conversation-tabs")
+            .debug_selector(|| "conversation-tabs".into())
+            .role(Role::Navigation)
+            .aria_label("Conversation breadcrumb")
+            .w_full()
+            .h(px(36.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(8.))
+            .bg(theme.agent)
+            .border_b_1()
+            .border_color(theme.border)
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("conversation-main-session")
+                    .debug_selector(|| "conversation-main-session".into())
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(main_aria))
+                    .h(px(28.))
+                    .min_w_0()
+                    .max_w(px(210.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .bg(theme.selected)
+                    .text_color(theme.dim)
+                    .text_size(px(12.5))
+                    .line_height(px(16.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(theme.text))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        cx.stop_propagation();
+                        app.agent_tui.subagent_menu = None;
+                        app.agent_tui.subagent_hover = None;
+                        app.agent_tui.menu = None;
+                        app.activate_conversation_tab(main_target.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(SharedString::from(main_title)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(13.))
+                    .text_color(theme.faint)
+                    .child("/"),
+            )
+            .child(
+                div()
+                    .id("conversation-current-session")
+                    .debug_selector(|| "conversation-current-session".into())
+                    .role(Role::Label)
+                    .aria_label(SharedString::from(current_title.clone()))
+                    .min_w_0()
+                    .max_w(px(260.))
+                    .truncate()
+                    .text_size(px(12.5))
+                    .line_height(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text)
+                    .child(SharedString::from(current_title)),
+            )
+            .child(
+                div()
+                    .id("conversation-switcher")
+                    .debug_selector(|| "conversation-switcher".into())
+                    .role(Role::Button)
+                    .aria_label("Switch subagent")
+                    .aria_expanded(menu_open)
+                    .size(px(20.))
+                    .flex_shrink_0()
+                    .rounded(px(5.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_color(theme.faint)
+                    .hover(|style| style.bg(theme.selected).text_color(theme.text))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        cx.stop_propagation();
+                        if app.agent_tui.subagent_menu.as_deref()
+                            == Some(menu_owner.as_str())
+                        {
+                            app.agent_tui.subagent_menu = None;
+                            app.agent_tui.subagent_hover = None;
+                        } else {
+                            app.agent_tui.menu = None;
+                            app.agent_tui.subagent_hover = None;
+                            app.agent_tui.subagent_menu = Some(menu_owner.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(crate::icons::inherited_glyph("chevron-up", 9.))
+                    .child(crate::icons::inherited_glyph("chevron-down", 9.)),
+            )
+            .into_any_element()
+    }
+
+    /// Session-family switcher pill for the agent header. Shows the parent and
+    /// every subagent child of the active conversation's root; while any
+    /// subagent work is active an accent segment travels around its border.
+    pub(super) fn render_subagent_switcher(
+        &mut self,
+        session: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::default();
+        let active_summary = self
+            .sessions
+            .iter()
+            .find(|candidate| candidate.id == session)
+            .cloned()
+            .or_else(|| self.engine.view(session).map(|view| view.summary()));
+        let parent_hint = self
+            .session_parent(session)
+            .map(|(parent, _)| parent)
+            .or_else(|| {
+                active_summary
+                    .as_ref()
+                    .and_then(|candidate| candidate.parent_id.clone())
+            });
+        let active_is_child = active_summary
+            .as_ref()
+            .is_some_and(|candidate| candidate.parent_id.is_some())
+            || parent_hint.is_some();
+        let root_id = if active_summary
+            .as_ref()
+            .is_some_and(|candidate| candidate.parent_id.is_some())
+        {
+            crate::subagent::root_session_id(&self.sessions, session)
+        } else if let Some(parent) = parent_hint.clone() {
+            parent
+        } else {
+            crate::subagent::root_session_id(&self.sessions, session)
+        };
+        let mut children = crate::subagent::session_children(&self.sessions, &root_id);
+        if active_is_child && !children.iter().any(|child| child.id == session) {
+            let workspace = self.workspace_directory();
+            children.insert(
+                0,
+                vela_core::session::SessionSummary {
+                    id: session.to_owned(),
+                    title: self.panel_title(session),
+                    directory: workspace,
+                    updated_at: active_summary
+                        .as_ref()
+                        .map(|candidate| candidate.updated_at)
+                        .unwrap_or(0),
+                    parent_id: Some(root_id.clone()),
+                    agent: active_summary
+                        .as_ref()
+                        .and_then(|candidate| candidate.agent.clone()),
+                    runtime: active_summary
+                        .as_ref()
+                        .map(|candidate| candidate.runtime)
+                        .unwrap_or_default(),
+                },
+            );
+        }
+        if children.is_empty() && !active_is_child {
+            return div().into_any_element();
+        }
+        let count = children.len();
+        let menu_open = self.agent_tui.subagent_menu.as_deref() == Some(session);
+        let child_busy = children.iter().any(|child| {
+            self.engine
+                .view(&child.id)
+                .is_some_and(|view| view.phase().is_active())
+        }) || self.panels.entries().iter().any(|panel| {
+            panel.phase.is_active()
+                && children.iter().any(|child| child.id == panel.session)
+        });
+        let active = crate::subagent::subagent_processing(
+            &self.blocks,
+            active_is_child,
+            self.phase.is_active(),
+            child_busy,
+        );
+        let owner = session.to_owned();
+        // Crisp hairline pill: quiet 2% fill, 8% hairline, 20px tall so it
+        // reads level with the header's icon controls instead of towering
+        // over them. Width is tuned to ~30% narrower than the old chip while
+        // keeping the robot glyph, "Subagents" label and count visible.
+        const PILL_RADIUS: f32 = 6.;
+        let on_hover = String::from("subagent-pill");
+        let icon_hover = on_hover.clone();
+        let label_hover = on_hover.clone();
+        let count_hover = on_hover.clone();
+        let mut pill = div()
+            .id("subagent-switcher")
+            .debug_selector(|| "subagent-switcher".into())
+            .role(Role::Button)
+            .aria_label(SharedString::from(format!("Subagents, {count}")))
+            .aria_expanded(menu_open)
+            .group(on_hover)
+            .relative()
+            .h(px(20.))
+            .pl(px(2.))
+            .pr(px(3.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .rounded(px(PILL_RADIUS))
+            .border_1()
+            .border_color(theme.text.opacity(0.08))
+            .bg(theme.text.opacity(0.015))
+            .text_color(theme.faint)
+            .cursor_pointer()
+            .hover(move |style| {
+                style
+                    .bg(theme.text.opacity(0.04))
+                    .border_color(theme.text.opacity(0.16))
+                    .text_color(theme.text)
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |app, _, _, cx| {
+                cx.stop_propagation();
+                if app.agent_tui.subagent_menu.as_deref() == Some(owner.as_str()) {
+                    app.agent_tui.subagent_menu = None;
+                    app.agent_tui.subagent_hover = None;
+                } else {
+                    app.agent_tui.menu = None;
+                    app.agent_tui.subagent_hover = None;
+                    app.agent_tui.subagent_menu = Some(owner.clone());
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(theme.faint.opacity(0.86))
+                    .group_hover(icon_hover, move |style| {
+                        style.text_color(theme.text.opacity(0.88))
+                    })
+                    .child(crate::icons::inherited_glyph("robot", 12.)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(px(10.))
+                            .line_height(px(13.))
+                            .text_color(theme.dim)
+                            .group_hover(label_hover, move |style| {
+                                style.text_color(theme.text)
+                            })
+                            .child("Subagents"),
+                    )
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(px(10.))
+                            .line_height(px(13.))
+                            .text_color(theme.faint)
+                            .group_hover(count_hover, move |style| {
+                                style.text_color(theme.text)
+                            })
+                            .child(SharedString::from(count.to_string())),
+                    ),
+            );
+        if active {
+            use gpui::AnimationExt;
+            let paint_progress = Rc::new(std::cell::Cell::new(0.0_f32));
+            let anim_progress = paint_progress.clone();
+            let accent = theme.accent;
+            let overlay = div()
+                .debug_selector(|| "subagent-switcher-spinner".into())
+                .absolute()
+                .inset_0()
+                .child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            paint_perimeter_spinner(
+                                window,
+                                bounds,
+                                paint_progress.get(),
+                                accent,
+                                PILL_RADIUS,
+                            );
+                        },
+                    )
+                    .size_full(),
+                )
+                .with_animation(
+                    SharedString::from(format!("subagent-pill-spinner-{session}")),
+                    gpui::Animation::new(Duration::from_millis(1400)).repeat(),
+                    move |element, progress| {
+                        anim_progress.set(progress);
+                        element
+                    },
+                );
+            pill = pill.child(overlay);
+        }
+        let menu_top = 24.;
+        let mut root = div().relative().flex_shrink_0().child(pill);
+        if menu_open {
+            let root_summary = self
+                .sessions
+                .iter()
+                .find(|candidate| candidate.id == root_id)
+                .cloned()
+                .or_else(|| self.engine.view(&root_id).map(|view| view.summary()));
+            let root_directory = root_summary
+                .as_ref()
+                .map(|summary| summary.directory.clone())
+                .filter(|directory| !directory.is_empty())
+                .unwrap_or_else(|| self.workspace_directory());
+            let home = std::env::var("HOME").ok();
+            let (environment_name, environment_path) =
+                crate::subagent::environment_label(&root_directory, home.as_deref());
+            let now_ms = crate::browser_downloads::now_ms();
+            let mut menu = div()
+                .id("subagent-menu")
+                .debug_selector(|| "subagent-menu".into())
+                .role(Role::Menu)
+                .aria_label("Subagent sessions")
+                .absolute()
+                .top(px(menu_top))
+                .right(px(0.))
+                .w(px(300.))
+                .p(px(8.))
+                .bg(if theme.is_kitty() {
+                    theme::rgba(16, 22, 36, 0.96)
+                } else {
+                    theme.elevated
+                })
+                .border_1()
+                .border_color(theme.border)
+                .rounded(px(12.))
+                .shadow(theme.small_shadow())
+                .flex()
+                .flex_col()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .on_mouse_down_out(cx.listener(|app, _, _, cx| {
+                    app.close_subagent_menu(cx);
+                }));
+            menu = menu.child(
+                div()
+                    .debug_selector(|| "subagent-menu-environment-heading".into())
+                    .px(px(8.))
+                    .pt(px(2.))
+                    .pb(px(4.))
+                    .text_size(px(10.5))
+                    .line_height(px(14.))
+                    .text_color(theme.dim)
+                    .child("Environment"),
+            );
+            let environment_target = root_id.clone();
+            menu = menu.child(
+                div()
+                    .id("subagent-menu-environment")
+                    .debug_selector(|| "subagent-menu-environment".into())
+                    .role(Role::MenuItem)
+                    .aria_label(SharedString::from(format!(
+                        "Switch to workspace {environment_name}"
+                    )))
+                    .w_full()
+                    .h(px(32.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(12.5))
+                    .line_height(px(16.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.selected))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        cx.stop_propagation();
+                        app.agent_tui.subagent_menu = None;
+                        app.agent_tui.subagent_hover = None;
+                        app.agent_tui.menu = None;
+                        if app
+                            .conversation_tabs
+                            .iter()
+                            .any(|id| id == &environment_target)
+                        {
+                            app.activate_conversation_tab(
+                                environment_target.clone(),
+                                cx,
+                            );
+                        } else {
+                            app.reopen_session(environment_target.clone(), cx);
+                        }
+                    }))
+                    .child(glyph("folder", 14., theme.dim))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_color(theme.text)
+                                    .child(SharedString::from(environment_name.clone())),
+                            )
+                            .when(!environment_path.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(theme.faint)
+                                        .child("·"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(theme.faint)
+                                        .child(SharedString::from(environment_path.clone())),
+                                )
+                            }),
+                    ),
+            );
+            menu = menu.child(
+                div()
+                    .h(px(1.))
+                    .mx(px(4.))
+                    .my(px(6.))
+                    .bg(theme.border),
+            );
+            menu = menu.child(
+                div()
+                    .debug_selector(|| "subagent-menu-subagents-heading".into())
+                    .px(px(8.))
+                    .pt(px(1.))
+                    .pb(px(5.))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(15.))
+                            .text_color(theme.dim)
+                            .child("Subagents"),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "subagent-menu-count".into())
+                            .min_w(px(18.))
+                            .h(px(16.))
+                            .px(px(5.))
+                            .rounded(px(999.))
+                            .bg(theme.selected)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.))
+                            .line_height(px(12.))
+                            .text_color(theme.dim)
+                            .child(SharedString::from(count.to_string())),
+                    ),
+            );
+            for child in &children {
+                let is_current = child.id == session;
+                let title = if child.title.trim().is_empty() {
+                    child.id.clone()
+                } else {
+                    child.title.clone()
+                };
+                let item_id = child.id.clone();
+                let row_selector = format!("subagent-menu-item-{}", child.id);
+                let meta_selector = format!("subagent-menu-meta-{}", child.id);
+                let running = crate::subagent::child_processing(
+                    &self.blocks,
+                    &child.id,
+                    session,
+                    self.phase.is_active(),
+                    self.engine
+                        .view(&child.id)
+                        .is_some_and(|view| view.phase().is_active()),
+                    self.panels.entries().iter().any(|panel| {
+                        panel.session == child.id && panel.phase.is_active()
+                    }),
+                );
+                // Session summaries carry epoch milliseconds; ignore ordinal
+                // fixture timestamps rather than rendering a bogus age.
+                let meta = if child.updated_at >= 1_000_000_000_000 {
+                    crate::subagent::subagent_status_meta(
+                        running,
+                        child.updated_at,
+                        now_ms,
+                    )
+                } else {
+                    String::new()
+                };
+                let status_selector = if running {
+                    format!("subagent-menu-status-running-{}", child.id)
+                } else {
+                    format!("subagent-menu-status-complete-{}", child.id)
+                };
+                let status_icon = subagent_status_icon(
+                    running,
+                    &theme,
+                    status_selector,
+                    format!("row-{}", child.id),
+                    format!("subagent-menu-spinner-{}", child.id),
+                );
+                let root_target = root_id.clone();
+                let hover_id = child.id.clone();
+                let unhover_id = child.id.clone();
+                menu = menu.child(
+                    div()
+                        .id(SharedString::from(format!("subagent-menu-item-{}", child.id)))
+                        .debug_selector(move || row_selector.clone())
+                        .role(Role::MenuItem)
+                        .aria_label(SharedString::from(format!("Switch to {title}")))
+                        .aria_selected(is_current)
+                        .w_full()
+                        .h(px(32.))
+                        .px(px(8.))
+                        .rounded(px(7.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(12.5))
+                        .line_height(px(16.))
+                        .text_color(theme.text)
+                        .when(is_current, |row| row.bg(theme.selected))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.selected))
+                        .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
+                            if *hovered {
+                                if app.agent_tui.subagent_hover.as_deref()
+                                    != Some(hover_id.as_str())
+                                {
+                                    app.agent_tui.subagent_hover =
+                                        Some(hover_id.clone());
+                                    cx.notify();
+                                }
+                            } else if app.agent_tui.subagent_hover.as_deref()
+                                == Some(unhover_id.as_str())
+                            {
+                                app.agent_tui.subagent_hover = None;
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            cx.stop_propagation();
+                            app.open_subagent_tab(
+                                item_id.clone(),
+                                root_target.clone(),
+                                cx,
+                            );
+                        }))
+                        .child(status_icon)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(SharedString::from(title)),
+                        )
+                        .when(!meta.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .debug_selector(move || meta_selector.clone())
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.))
+                                    .line_height(px(15.))
+                                    .text_color(theme.faint)
+                                    .child(SharedString::from(meta)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(theme.faint)
+                                .child(crate::icons::inherited_glyph("chevron-right", 12.)),
+                        ),
+                );
+            }
+            root = root.child(menu);
+            if let Some(hovered) = self.agent_tui.subagent_hover.clone()
+                && let Some(index) = children.iter().position(|child| child.id == hovered)
+            {
+                let child = &children[index];
+                let title = if child.title.trim().is_empty() {
+                    child.id.clone()
+                } else {
+                    child.title.clone()
+                };
+                let running = crate::subagent::child_processing(
+                    &self.blocks,
+                    &child.id,
+                    session,
+                    self.phase.is_active(),
+                    self.engine
+                        .view(&child.id)
+                        .is_some_and(|view| view.phase().is_active()),
+                    self.panels.entries().iter().any(|panel| {
+                        panel.session == child.id && panel.phase.is_active()
+                    }),
+                );
+                let failed = self
+                    .engine
+                    .view(&child.id)
+                    .is_some_and(|view| view.phase() == SessionPhase::Error);
+                let status_text = crate::subagent::subagent_status_line(running, failed);
+                let status_color = if failed {
+                    theme.red
+                } else if running {
+                    theme.accent
+                } else {
+                    theme.green
+                };
+                let age = if child.updated_at >= 1_000_000_000_000 {
+                    crate::subagent::subagent_status_meta(false, child.updated_at, now_ms)
+                } else {
+                    String::new()
+                };
+                let name = child
+                    .agent
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|agent| !agent.is_empty())
+                    .unwrap_or("Subagent");
+                let tokens = self
+                    .engine
+                    .usage(&child.id)
+                    .map(|usage| usage.total_tokens())
+                    .filter(|total| *total > 0)
+                    .or_else(|| {
+                        self.engine
+                            .usage_totals_by_session()
+                            .into_iter()
+                            .find(|row| row.session_id == child.id)
+                            .map(|row| row.totals.total)
+                            .filter(|total| *total > 0)
+                    });
+                let duration_ms =
+                    crate::subagent::subagent_duration_ms(&self.blocks, &child.id, now_ms)
+                        .or_else(|| {
+                            self.engine.view(&root_id).and_then(|view| {
+                                crate::subagent::subagent_duration_ms(
+                                    &view.blocks(),
+                                    &child.id,
+                                    now_ms,
+                                )
+                            })
+                        })
+                        .or_else(|| {
+                            self.engine.view(&child.id).and_then(|view| {
+                                crate::subagent::transcript_duration_ms(&view.blocks())
+                            })
+                        });
+                let status_selector = if running {
+                    format!("subagent-tooltip-status-running-{}", child.id)
+                } else {
+                    format!("subagent-tooltip-status-complete-{}", child.id)
+                };
+                let tooltip = div()
+                    .id("subagent-tooltip")
+                    .debug_selector(|| "subagent-tooltip".into())
+                    .role(Role::Tooltip)
+                    .aria_label(SharedString::from(format!("{title}, {status_text}")))
+                    .absolute()
+                    .top(px(menu_top + 94. + 32. * index as f32 + 2.))
+                    .right(px(310.))
+                    .w(px(222.))
+                    .p(px(12.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(if theme.is_kitty() {
+                        theme::rgba(16, 22, 36, 0.96)
+                    } else {
+                        theme.elevated
+                    })
+                    .shadow(theme.medium_shadow())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .text_color(theme.dim)
+                    .child(
+                        div()
+                            .debug_selector(|| "subagent-tooltip-title".into())
+                            .text_size(px(13.))
+                            .line_height(px(17.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .line_clamp(2)
+                            .child(SharedString::from(title)),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "subagent-tooltip-status".into())
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(subagent_status_icon(
+                                running,
+                                &theme,
+                                status_selector,
+                                format!("tooltip-{}", child.id),
+                                format!("subagent-tooltip-spinner-{}", child.id),
+                            ))
+                            .child(
+                                div()
+                                    .text_color(status_color)
+                                    .child(SharedString::from(status_text)),
+                            ),
+                    )
+                    .when(!age.is_empty(), |tip| {
+                        tip.child(
+                            div()
+                                .debug_selector(|| "subagent-tooltip-age".into())
+                                .text_color(theme.faint)
+                                .child(SharedString::from(age)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .debug_selector(|| "subagent-tooltip-name".into())
+                            .text_color(theme.faint)
+                            .child(SharedString::from(format!("Name: {name}"))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .when_some(tokens, |row, tokens| {
+                                row.child(
+                                    div()
+                                        .debug_selector(|| "subagent-tooltip-tokens".into())
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .text_color(theme.faint)
+                                        .child(glyph("database", 13., theme.faint))
+                                        .child(SharedString::from(format!(
+                                            "{} tok",
+                                            crate::subagent::format_subagent_tokens(tokens)
+                                        ))),
+                                )
+                            })
+                            .when_some(duration_ms, |row, duration| {
+                                row.child(
+                                    div()
+                                        .debug_selector(|| "subagent-tooltip-duration".into())
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .text_color(theme.faint)
+                                        .child(glyph("clock", 13., theme.faint))
+                                        .child(SharedString::from(
+                                            crate::subagent::format_subagent_duration(
+                                                duration,
+                                            ),
+                                        )),
+                                )
+                            }),
+                    );
+                root = root.child(tooltip);
+            }
+        }
+        root.into_any_element()
     }
 
     pub(super) fn choose_agent_panel_mode(

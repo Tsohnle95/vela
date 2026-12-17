@@ -21,6 +21,18 @@ const ICONS: &[(&str, &[u8])] = &[
         "chevron-down",
         include_bytes!("../assets/icons/chevron-down.svg"),
     ),
+    (
+        "chevron-up",
+        include_bytes!("../assets/icons/chevron-up.svg"),
+    ),
+    (
+        "speech-bubble",
+        include_bytes!("../assets/icons/speech-bubble.svg"),
+    ),
+    ("trash", include_bytes!("../assets/icons/trash.svg")),
+    ("folder", include_bytes!("../assets/icons/folder.svg")),
+    ("database", include_bytes!("../assets/icons/database.svg")),
+    ("clock", include_bytes!("../assets/icons/clock.svg")),
     ("reasoning", include_bytes!("../assets/icons/reasoning.svg")),
     (
         "working-spinner",

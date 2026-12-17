@@ -7,11 +7,13 @@ use std::time::Duration;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use axum::response::sse::{Event, Sse};
 use axum::routing::{get, post};
 use axum::serve::ListenerExt;
 use axum::{Json, Router};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::broadcast;
 use vela_engine::{ConnectionState, Engine, EngineConfig, EngineUpdate};
 
@@ -22,7 +24,11 @@ struct ServerState {
     prompts: Arc<Mutex<Vec<Value>>>,
     appended_messages: Arc<Mutex<HashMap<String, Vec<Value>>>>,
     forms: Arc<Mutex<Vec<Value>>>,
+    message_requests: Arc<Mutex<usize>>,
     inbox_requests: Arc<Mutex<usize>>,
+    inbox_items: Arc<Mutex<HashMap<String, Vec<Value>>>>,
+    inbox_next_id: Arc<Mutex<usize>>,
+    inbox_fail: Arc<AtomicBool>,
     ids: Vec<String>,
     history: usize,
 }
@@ -48,6 +54,7 @@ async fn session(Path(id): Path<String>, State(state): State<ServerState>) -> Js
 }
 
 async fn messages(Path(id): Path<String>, State(state): State<ServerState>) -> Json<Value> {
+    *state.message_requests.lock().unwrap() += 1;
     let mut entries = Vec::new();
     if state.history > 0 {
         entries.extend((0..state.history).map(|index| {
@@ -77,13 +84,49 @@ async fn messages(Path(id): Path<String>, State(state): State<ServerState>) -> J
     Json(json!({"data":entries,"cursor":{}}))
 }
 
-async fn prompt(State(state): State<ServerState>, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+async fn prompt(
+    Path(id): Path<String>,
+    State(state): State<ServerState>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
     let fails = body["text"] == "recover queued prompt" && body["delivery"] == "queue";
-    state.prompts.lock().unwrap().push(body);
+    state.prompts.lock().unwrap().push(body.clone());
     if fails {
         (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"message":"Disposable prompt failure"})))
     } else {
-        (StatusCode::OK, Json(json!({"id":"fixture-inbox"})))
+        let sequence = {
+            let mut next = state.inbox_next_id.lock().unwrap();
+            let sequence = *next;
+            *next += 1;
+            sequence
+        };
+        let text = body["text"].as_str().unwrap_or_default();
+        let delivery = if body["delivery"] == "queue" { "queue" } else { "steer" };
+        let mut payload = json!({"text": text});
+        if let Some(files) = body
+            .get("files")
+            .filter(|files| files.as_array().is_some_and(|files| !files.is_empty()))
+        {
+            payload["files"] = files.clone();
+        }
+        let item = json!({
+            "id": format!("fixture-inbox-{sequence}"),
+            "sessionID": id,
+            "time": {"created": 1},
+            "type": "user",
+            "delivery": delivery,
+            "payload": payload,
+        });
+        if delivery == "queue" {
+            state
+                .inbox_items
+                .lock()
+                .unwrap()
+                .entry(id)
+                .or_default()
+                .push(item.clone());
+        }
+        (StatusCode::OK, Json(json!({"data": item})))
     }
 }
 
@@ -91,9 +134,26 @@ async fn permissions() -> Json<Value> {
     Json(json!([]))
 }
 
-async fn inbox(State(state): State<ServerState>) -> Json<Value> {
+async fn inbox(
+    Path(id): Path<String>,
+    State(state): State<ServerState>,
+) -> impl IntoResponse {
     *state.inbox_requests.lock().unwrap() += 1;
-    Json(json!([]))
+    if state.inbox_fail.load(Ordering::SeqCst) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"message":"Disposable inbox failure"})),
+        )
+            .into_response();
+    }
+    let items = state
+        .inbox_items
+        .lock()
+        .unwrap()
+        .get(&id)
+        .cloned()
+        .unwrap_or_default();
+    Json(json!(items)).into_response()
 }
 
 async fn forms(Path(id): Path<String>, State(state): State<ServerState>) -> Json<Value> {
@@ -135,7 +195,13 @@ pub struct Fixture {
     #[allow(dead_code)]
     pub forms: Arc<Mutex<Vec<Value>>>,
     #[allow(dead_code)]
+    message_requests: Arc<Mutex<usize>>,
+    #[allow(dead_code)]
     inbox_requests: Arc<Mutex<usize>>,
+    #[allow(dead_code)]
+    inbox_items: Arc<Mutex<HashMap<String, Vec<Value>>>>,
+    #[allow(dead_code)]
+    inbox_fail: Arc<AtomicBool>,
 }
 
 impl Fixture {
@@ -165,14 +231,22 @@ impl Fixture {
         let prompts = Arc::new(Mutex::new(Vec::new()));
         let appended_messages = Arc::new(Mutex::new(HashMap::new()));
         let pending_forms = Arc::new(Mutex::new(Vec::new()));
+        let message_requests = Arc::new(Mutex::new(0usize));
         let inbox_requests = Arc::new(Mutex::new(0usize));
+        let inbox_items = Arc::new(Mutex::new(HashMap::new()));
+        let inbox_next_id = Arc::new(Mutex::new(0usize));
+        let inbox_fail = Arc::new(AtomicBool::new(false));
         let state = ServerState {
             events: events.clone(),
             directory: if with_workspace { workspace.to_string_lossy().into_owned() } else { String::new() },
             prompts: prompts.clone(),
             appended_messages: appended_messages.clone(),
             forms: pending_forms.clone(),
+            message_requests: message_requests.clone(),
             inbox_requests: inbox_requests.clone(),
+            inbox_items: inbox_items.clone(),
+            inbox_next_id,
+            inbox_fail: inbox_fail.clone(),
             ids: ids.clone(),
             history,
         };
@@ -220,6 +294,7 @@ impl Fixture {
             &tokio::runtime::Handle::current(),
         );
         let mut startup_updates = engine.subscribe();
+        let message_requests_counter = message_requests.clone();
         let inbox_counter = inbox_requests.clone();
         wait_for(|| {
             engine.connection() == ConnectionState::Ready
@@ -259,13 +334,41 @@ impl Fixture {
             prompts,
             appended_messages,
             forms: pending_forms,
+            message_requests: message_requests_counter,
             inbox_requests: inbox_counter,
+            inbox_items,
+            inbox_fail,
         }
     }
 
     #[allow(dead_code)]
     pub fn inbox_requests(&self) -> usize {
         *self.inbox_requests.lock().unwrap()
+    }
+
+    #[allow(dead_code)]
+    pub fn fail_inbox(&self, fail: bool) {
+        self.inbox_fail.store(fail, Ordering::SeqCst);
+    }
+
+    #[allow(dead_code)]
+    pub fn put_inbox_item(&self, session: &str, item: Value) {
+        self.inbox_items
+            .lock()
+            .unwrap()
+            .entry(session.into())
+            .or_default()
+            .push(item);
+    }
+
+    #[allow(dead_code)]
+    pub fn send_raw(&self, event: Value) {
+        self.events.send(event).unwrap();
+    }
+
+    #[allow(dead_code)]
+    pub fn message_requests(&self) -> usize {
+        *self.message_requests.lock().unwrap()
     }
 
     pub fn send(&self, kind: &str, data: Value) {
@@ -298,6 +401,47 @@ impl Fixture {
         let message = json!({"sessionID":session,"id":id,"type":"user","text":text,"time":{"created":at}});
         self.appended_messages.lock().unwrap().entry(session.into()).or_default().push(message.clone());
         self.send("message.updated", message);
+    }
+
+    /// Deliver a queued runtime inbox item the way OpenCode V2 does: the
+    /// delivered event carries only `inboxID`; the durable user row appears in
+    /// history with that same ID and no `message.updated` event is emitted.
+    #[allow(dead_code)]
+    pub fn deliver_inbox(&self, session: &str, inbox_id: &str, text: &str, at: i64) {
+        if let Some(items) = self.inbox_items.lock().unwrap().get_mut(session) {
+            items.retain(|item| item.get("id").and_then(Value::as_str) != Some(inbox_id));
+        }
+        let message = json!({"id":inbox_id,"type":"user","text":text,"time":{"created":at}});
+        self.appended_messages.lock().unwrap().entry(session.into()).or_default().push(message);
+        self.events
+            .send(json!({
+                "type":"session.inbox.delivered",
+                "created":at,
+                "data":{"sessionID":session,"inboxID":inbox_id}
+            }))
+            .unwrap();
+    }
+
+    #[allow(dead_code)]
+    pub fn enqueue_inbox(&self, session: &str, inbox_id: &str, text: &str, delivery: &str) {
+        let item = json!({
+            "id": inbox_id,
+            "sessionID": session,
+            "time": {"created": 1},
+            "type": "user",
+            "delivery": delivery,
+            "payload": {"text": text},
+        });
+        self.inbox_items
+            .lock()
+            .unwrap()
+            .entry(session.into())
+            .or_default()
+            .push(item.clone());
+        self.send(
+            "session.inbox.enqueued",
+            json!({"sessionID":session,"inboxID":inbox_id,"delivery":delivery,"item":item}),
+        );
     }
 
     /// Targeted todo notifications overflow a genuinely lagged subscriber.

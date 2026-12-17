@@ -888,6 +888,9 @@ pub fn inbox_from_value(value: &Value) -> Option<InboxItem> {
         .or_else(|| value.get("text").and_then(Value::as_str))
         .unwrap_or_default()
         .to_string();
+    if vela_core::runtime::is_subagent_background_result(&text) {
+        return None;
+    }
     Some(InboxItem {
         id,
         session_id,
@@ -1148,6 +1151,29 @@ mod tests {
                 .attachment_count,
             0
         );
+    }
+
+    #[test]
+    fn subagent_background_results_never_become_inbox_items() {
+        assert!(
+            inbox_from_value(&json!({
+                "id":"inbox-sub", "sessionID":"session", "type":"user", "delivery":"queue",
+                "payload":{"text":"<background-result kind=\"subagent\" sessionID=\"ses_child\" state=\"completed\">done</background-result>"}
+            }))
+            .is_none()
+        );
+        let background = inbox_from_value(&json!({
+            "id":"inbox-bg", "sessionID":"session", "type":"user", "delivery":"queue",
+            "payload":{"text":"<background-result kind=\"background\" sessionID=\"ses_child\">summary</background-result>"}
+        }))
+        .expect("non-subagent background results remain visible");
+        assert!(background.text.starts_with("<background-result"));
+        let prompt = inbox_from_value(&json!({
+            "id":"inbox-user", "sessionID":"session", "type":"user", "delivery":"queue",
+            "payload":{"text":"Please inspect <background-result kind=\"subagent\"> in prose"}
+        }))
+        .expect("prose mentioning the tag stays");
+        assert_eq!(prompt.id, "inbox-user");
     }
 
     #[test]

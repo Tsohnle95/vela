@@ -46,9 +46,11 @@ pub type RuntimeFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Result of a [`Runtime`] operation.
 ///
 /// The seam carries a message-shaped error instead of an adapter error enum so
-/// the engine's existing user-facing strings and logging stay identical. The
-/// one typed distinction is [`RuntimeError::Unsupported`], which lets the UI
-/// separate "this runtime cannot do that" from a transport failure.
+/// the engine's existing user-facing strings and logging stay identical.
+/// [`RuntimeError::Unsupported`] lets the UI separate "this runtime cannot do
+/// that" from a transport failure; [`RuntimeError::Conflict`] identifies a
+/// stale/competing state transition (for example steering an inbox item that is
+/// no longer pending).
 pub type RuntimeResult<T> = Result<T, RuntimeError>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +59,8 @@ pub enum RuntimeError {
     Message(String),
     /// The connected runtime does not implement the requested operation.
     Unsupported(String),
+    /// The runtime rejected a state transition because the resource changed.
+    Conflict(String),
 }
 
 impl RuntimeError {
@@ -70,15 +74,26 @@ impl RuntimeError {
         Self::Unsupported(message.into())
     }
 
+    /// Build a conflict/stale-state error.
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::Conflict(message.into())
+    }
+
     pub fn is_unsupported(&self) -> bool {
         matches!(self, Self::Unsupported(_))
+    }
+
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Self::Conflict(_))
     }
 }
 
 impl std::fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Message(message) | Self::Unsupported(message) => f.write_str(message),
+            Self::Message(message) | Self::Unsupported(message) | Self::Conflict(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -155,7 +170,95 @@ pub struct RuntimeCapabilities {
     pub session_fork: bool,
     pub session_resume: bool,
     pub steering: bool,
+    /// Per-chip `Send now` for items in the runtime-owned inbox. Independent of
+    /// `steering`, which gates the follow-up steering preference.
+    pub inbox_steer: bool,
+    /// Per-chip Edit and Remove for items in the runtime-owned inbox.
+    /// Independent of `steering`, which gates the follow-up steering
+    /// preference.
+    pub inbox_cancel: bool,
     pub tui: bool,
+}
+
+/// True when `text` is a `<background-result kind="subagent" ...>` envelope.
+///
+/// Harnesses forward subagent completion notices through the same inbox/queue
+/// channel as user prompts. Those envelopes are internal control traffic and
+/// must never surface as queued messages. Only the leading opening tag counts:
+/// unrelated prose that mentions the tag later is preserved. Other
+/// `background-result` kinds stay visible.
+pub fn is_subagent_background_result(text: &str) -> bool {
+    const TAG: &[u8] = b"<background-result";
+    let trimmed = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let bytes = trimmed.as_bytes();
+    if bytes.len() <= TAG.len() || !bytes[..TAG.len()].eq_ignore_ascii_case(TAG) {
+        return false;
+    }
+    match bytes[TAG.len()] {
+        b if b.is_ascii_whitespace() => {}
+        b'>' | b'/' => return false,
+        _ => return false,
+    }
+    let Some(close) = trimmed[TAG.len()..].find('>') else {
+        return false;
+    };
+    let attrs = &trimmed[TAG.len()..TAG.len() + close];
+    let bytes = attrs.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        while index < bytes.len()
+            && (bytes[index].is_ascii_whitespace() || bytes[index] == b'/')
+        {
+            index += 1;
+        }
+        let name_start = index;
+        while index < bytes.len()
+            && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'-' | b'_'))
+        {
+            index += 1;
+        }
+        if name_start == index {
+            index += 1;
+            continue;
+        }
+        let name = &attrs[name_start..index];
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() || bytes[index] != b'=' {
+            continue;
+        }
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        let value = if index < bytes.len() && matches!(bytes[index], b'"' | b'\'') {
+            let quote = bytes[index];
+            index += 1;
+            let start = index;
+            while index < bytes.len() && bytes[index] != quote {
+                index += 1;
+            }
+            let value = &attrs[start..index];
+            if index < bytes.len() {
+                index += 1;
+            }
+            value
+        } else {
+            let start = index;
+            while index < bytes.len()
+                && !bytes[index].is_ascii_whitespace()
+                && bytes[index] != b'/'
+            {
+                index += 1;
+            }
+            &attrs[start..index]
+        };
+        if name.eq_ignore_ascii_case("kind") {
+            return value.eq_ignore_ascii_case("subagent");
+        }
+    }
+    false
 }
 
 impl RuntimeCapabilities {
@@ -170,6 +273,8 @@ impl RuntimeCapabilities {
             session_fork: true,
             session_resume: true,
             steering: false,
+            inbox_steer: true,
+            inbox_cancel: true,
             tui,
         }
     }
@@ -177,8 +282,8 @@ impl RuntimeCapabilities {
     /// Manifest for the DeepSeek Harness runtime.
     ///
     /// Models, approvals and session resume exist; composer attachments,
-    /// slash commands, agent presets, steering, TUI and provider-credential
-    /// editing do not (yet).
+    /// slash commands, agent presets, steering, runtime-inbox actions, TUI and
+    /// provider-credential editing do not (yet).
     pub const fn deepseek() -> Self {
         Self {
             attachments: false,
@@ -190,6 +295,8 @@ impl RuntimeCapabilities {
             session_fork: false,
             session_resume: true,
             steering: false,
+            inbox_steer: false,
+            inbox_cancel: false,
             tui: false,
         }
     }
@@ -209,6 +316,8 @@ impl RuntimeCapabilities {
             session_fork: false,
             session_resume: false,
             steering: false,
+            inbox_steer: false,
+            inbox_cancel: false,
             tui: false,
         }
     }
@@ -461,4 +570,66 @@ pub trait Runtime: Send + Sync + 'static {
         integration: &'a str,
         attempt: &'a str,
     ) -> RuntimeFuture<'a, RuntimeResult<()>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subagent_background_results_are_recognized_only_as_leading_envelopes() {
+        assert!(is_subagent_background_result(
+            r#"<background-result kind="subagent" sessionID="ses_1" state="completed">done</background-result>"#
+        ));
+        assert!(is_subagent_background_result(
+            "  \n<BACKGROUND-RESULT sessionID=\"ses_1\" KIND = 'Subagent'>\nbody"
+        ));
+        assert!(is_subagent_background_result(
+            "<background-result kind=subagent>body"
+        ));
+        assert!(!is_subagent_background_result(
+            r#"<background-result kind="background" sessionID="ses_1">summarized</background-result>"#
+        ));
+        assert!(!is_subagent_background_result(
+            r#"<background-result kind="command">done</background-result>"#
+        ));
+        assert!(!is_subagent_background_result(
+            "Please inspect <background-result kind=\"subagent\"> later"
+        ));
+        assert!(!is_subagent_background_result("plain queued prompt"));
+        assert!(!is_subagent_background_result(
+            "<background-results kind=\"subagent\">"
+        ));
+        assert!(!is_subagent_background_result(
+            "<background-result data-kind=\"subagent\">"
+        ));
+    }
+
+    #[test]
+    fn runtime_inbox_action_capabilities_are_distinct_from_steering() {
+        let opencode = RuntimeCapabilities::opencode(true);
+        assert!(opencode.inbox_steer);
+        assert!(opencode.inbox_cancel);
+        assert!(
+            !opencode.steering,
+            "the follow-up steering preference stays gated off for OpenCode"
+        );
+        assert!(RuntimeCapabilities::default().inbox_steer);
+        assert!(RuntimeCapabilities::default().inbox_cancel);
+
+        let deepseek = RuntimeCapabilities::deepseek();
+        assert!(!deepseek.inbox_steer);
+        assert!(!deepseek.inbox_cancel);
+        assert!(!RuntimeCapabilities::neutral().inbox_steer);
+        assert!(!RuntimeCapabilities::neutral().inbox_cancel);
+
+        assert_eq!(
+            RuntimeCapabilities::for_runtime(RuntimeId::OpenCode, false),
+            RuntimeCapabilities::opencode(false)
+        );
+        assert_eq!(
+            RuntimeCapabilities::for_runtime(RuntimeId::DeepSeek, true),
+            RuntimeCapabilities::deepseek()
+        );
+    }
 }

@@ -21,7 +21,13 @@ use crate::client::{Client, OpencodeError};
 
 impl From<OpencodeError> for RuntimeError {
     fn from(error: OpencodeError) -> Self {
-        Self::new(error.to_string())
+        let conflict = matches!(&error, OpencodeError::Status { status: 409, .. });
+        let message = error.to_string();
+        if conflict {
+            Self::conflict(message)
+        } else {
+            Self::new(message)
+        }
     }
 }
 
@@ -479,5 +485,26 @@ impl Runtime for Client {
                 .await
                 .map_err(RuntimeError::from)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_conflict_maps_to_runtime_conflict() {
+        let error = RuntimeError::from(OpencodeError::Status {
+            status: 409,
+            body: r#"{"tag":"ConflictError","message":"Pending input cannot change to steer"}"#
+                .into(),
+        });
+        assert!(error.is_conflict());
+        assert!(error.to_string().contains("HTTP 409"));
+        assert!(!RuntimeError::from(OpencodeError::Status {
+            status: 500,
+            body: "boom".into(),
+        })
+        .is_conflict());
     }
 }
